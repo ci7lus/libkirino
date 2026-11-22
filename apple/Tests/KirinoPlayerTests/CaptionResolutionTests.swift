@@ -117,6 +117,32 @@ final class CaptionResolutionTests: XCTestCase {
       display.presentation.clip(in: size, raster: size),
       CGRect(x: 148, y: 0, width: 704, height: 480))
   }
+  func testDisplayRasterFollowsVideoWhenViewportAspectChanges() throws {
+    let canvas = CGSize(width: 640, height: 360)
+    let viewport = CGSize(width: 640, height: 720)
+    let fit = try ready(.display, video(), size: canvas, scale: 1)
+    let fill = try ready(.display, video(), size: canvas, scale: 1, fit: .fill)
+    let fittedVideo = CGRect(x: 0, y: 180, width: 640, height: 360)
+    XCTAssertEqual(fit.presentation.frame(in: viewport, raster: canvas), fittedVideo)
+    XCTAssertEqual(fit.presentation.clip(in: viewport, raster: canvas), fittedVideo)
+    XCTAssertEqual(
+      fill.presentation.frame(in: viewport, raster: canvas),
+      CGRect(x: -320, y: 0, width: 1280, height: 720))
+    XCTAssertEqual(
+      fill.presentation.clip(in: viewport, raster: canvas),
+      CGRect(origin: .zero, size: viewport))
+
+    let croppedCanvas = CGSize(width: 1000, height: 480)
+    let croppedViewport = CGSize(width: 704, height: 960)
+    let croppedVideo = video(720, 480, aperture: CGRect(x: 8, y: 0, width: 704, height: 480))
+    let cropped = try ready(.display, croppedVideo, size: croppedCanvas, scale: 1)
+    XCTAssertEqual(
+      cropped.presentation.frame(in: croppedViewport, raster: croppedCanvas),
+      CGRect(x: -148, y: 240, width: 1000, height: 480))
+    XCTAssertEqual(
+      cropped.presentation.clip(in: croppedViewport, raster: croppedCanvas),
+      CGRect(x: 0, y: 240, width: 704, height: 480))
+  }
   @MainActor func testOverlayClipsCaptionRegionAtCleanApertureInLetterbox() throws {
     let geometry = try ready(
       .video, video(720, 480, aperture: CGRect(x: 8, y: 0, width: 704, height: 480)))
@@ -137,6 +163,24 @@ final class CaptionResolutionTests: XCTestCase {
     XCTAssertTrue(clip.masksToBounds)
     XCTAssertEqual(clip.frame, CGRect(x: 148, y: 0, width: 704, height: 480))
     XCTAssertEqual(clip.sublayers?.first?.frame, CGRect(x: -8, y: 0, width: 720, height: 480))
+  }
+  @MainActor func testOverlayReusesRegionLayersOnBoundsChange() throws {
+    let context = try XCTUnwrap(
+      CGContext(
+        data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    let raster = try XCTUnwrap(context.makeImage())
+    let image = CaptionImage(
+      start: .invalid, end: .invalid, size: CGSize(width: 400, height: 200),
+      regions: [.init(rect: CGRect(x: 40, y: 100, width: 80, height: 20), image: raster)])
+    let overlay = CaptionOverlay()
+    overlay.present(image, at: .invalid, generation: 0)
+    overlay.layout(in: CGRect(x: 0, y: 0, width: 400, height: 200))
+    let region = try XCTUnwrap(overlay.layer.sublayers?.first?.sublayers?.first)
+    overlay.layout(in: CGRect(x: 0, y: 0, width: 600, height: 300))
+    XCTAssertTrue(overlay.layer.sublayers?.first?.sublayers?.first === region)
+    XCTAssertEqual(region.frame, CGRect(x: 60, y: 150, width: 120, height: 30))
   }
   func testRoundingLimitsAndResize() throws {
     let a = try ready(.video, video(5, 2, sar: (3, 2)), size: CGSize(width: 20, height: 20))

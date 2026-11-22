@@ -87,6 +87,82 @@ import XCTest
       inputAssertEqual(await session.captionDisplayGeometry, nil)
       binding.detach()
     }
+    func testLiveResizePublishesOnlyTheFinalGeometry() async {
+      let session = await OutputActor.run {
+        PlaybackSession(
+          output: AppleOutput(backend: FakeOutput()), workerFactory: { MediaWorker() })
+      }
+      let window = NSWindow(
+        contentRect: CGRect(x: 0, y: 0, width: 320, height: 180), styleMask: [.borderless],
+        backing: .buffered, defer: false)
+      let otherWindow = NSWindow(
+        contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: false)
+      let host = NSView(frame: window.contentView!.bounds)
+      window.contentView!.addSubview(host)
+      let binding = CaptionDisplayBinding(session: session, view: host)
+      defer { binding.detach() }
+      host.layoutSubtreeIfNeeded()
+      await session.synchronizeCaptionDisplay()
+      let initial = CaptionDisplayGeometry(
+        pointSize: CGSize(width: 320, height: 180), backingScale: window.backingScaleFactor)
+      inputAssertEqual(await session.captionDisplayGeometry, initial)
+      let revision = session.captionDisplayRegistration.snapshot.revision
+
+      let notifications = NotificationCenter.default
+      notifications.post(name: NSWindow.willStartLiveResizeNotification, object: window)
+      for size in [CGSize(width: 400, height: 240), CGSize(width: 520, height: 300)] {
+        host.setFrameSize(size)
+        host.layoutSubtreeIfNeeded()
+        await session.synchronizeCaptionDisplay()
+        inputAssertEqual(await session.captionDisplayGeometry, initial)
+      }
+      notifications.post(name: NSWindow.didEndLiveResizeNotification, object: otherWindow)
+      await session.synchronizeCaptionDisplay()
+      inputAssertEqual(await session.captionDisplayGeometry, initial)
+      XCTAssertEqual(session.captionDisplayRegistration.snapshot.revision, revision)
+
+      notifications.post(name: NSWindow.didEndLiveResizeNotification, object: window)
+      await session.synchronizeCaptionDisplay()
+      inputAssertEqual(
+        await session.captionDisplayGeometry,
+        CaptionDisplayGeometry(
+          pointSize: CGSize(width: 520, height: 300),
+          backingScale: window.backingScaleFactor))
+      XCTAssertEqual(session.captionDisplayRegistration.snapshot.revision, revision + 1)
+    }
+
+    func testJoiningALiveResizeWaitsForTheFinalGeometry() async {
+      let session = await OutputActor.run {
+        PlaybackSession(
+          output: AppleOutput(backend: FakeOutput()), workerFactory: { MediaWorker() })
+      }
+      let window = ResizingTestWindow(
+        contentRect: CGRect(x: 0, y: 0, width: 320, height: 180), styleMask: [.borderless],
+        backing: .buffered, defer: false)
+      window.resizing = true
+      let host = NSView(frame: window.contentView!.bounds)
+      window.contentView!.addSubview(host)
+      let binding = CaptionDisplayBinding(session: session, view: host)
+      defer { binding.detach() }
+      host.layoutSubtreeIfNeeded()
+      await session.synchronizeCaptionDisplay()
+      inputAssertEqual(await session.captionDisplayGeometry, nil)
+
+      host.setFrameSize(CGSize(width: 400, height: 240))
+      host.layoutSubtreeIfNeeded()
+      window.resizing = false
+      NotificationCenter.default.post(
+        name: NSWindow.didEndLiveResizeNotification, object: window)
+      await session.synchronizeCaptionDisplay()
+      inputAssertEqual(
+        await session.captionDisplayGeometry?.pointSize, CGSize(width: 400, height: 240))
+    }
+
+    private final class ResizingTestWindow: NSWindow {
+      var resizing = false
+      override var inLiveResize: Bool { resizing }
+    }
+
     func testScreenNotificationsJudgeTheScreenAgain() async throws {
       let session = await PlaybackSession()
       let window = NSWindow(

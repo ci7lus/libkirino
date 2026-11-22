@@ -557,13 +557,13 @@ final class CaptionTimeline: @unchecked Sendable {
 
 @MainActor public final class CaptionOverlay {
   private lazy var rootLayer = CALayer()
+  private var regionContainer: CALayer?
   public var layer: CALayer { rootLayer }
   private var presentation = CaptionPresentationGeometry()
   public private(set) var image: CaptionImage?
   public private(set) var position: PlaybackTime?
   public private(set) var generation: UInt64 = 0
   private(set) var hdrGain: Double?
-  private var hdrContents: (image: CaptionImage, regions: [CGImage])?
   public var isVisible: Bool { !layer.isHidden }
   nonisolated public init() {}
   public func setVisible(_ visible: Bool) { layer.isHidden = !visible }
@@ -571,7 +571,7 @@ final class CaptionTimeline: @unchecked Sendable {
     guard generation >= self.generation else { return }
     self.generation = generation
     image = nil
-    hdrContents = nil
+    regionContainer = nil
     position = nil
     layer.sublayers = nil
   }
@@ -579,16 +579,13 @@ final class CaptionTimeline: @unchecked Sendable {
   func setHDRGain(_ gain: Double?) {
     guard gain != hdrGain else { return }
     hdrGain = gain
-    hdrContents = nil
+    regionContainer = nil
     layout(in: layer.bounds)
   }
   private func hdrRegions(of image: CaptionImage) -> [CGImage]? {
     guard let hdrGain else { return nil }
-    if let hdrContents, hdrContents.image === image { return hdrContents.regions }
     let regions = image.regions.compactMap { Self.extended($0.image, gain: hdrGain) }
-    guard regions.count == image.regions.count else { return nil }
-    hdrContents = (image, regions)
-    return regions
+    return regions.count == image.regions.count ? regions : nil
   }
   /// The gain applies to premultiplied components, so edge alpha and black stay as drawn.
   static func extended(_ source: CGImage, gain: Double) -> CGImage? {
@@ -619,7 +616,7 @@ final class CaptionTimeline: @unchecked Sendable {
     presentation: CaptionPresentationGeometry?
   ) {
     guard generation == self.generation else { return }
-    if image !== self.image { hdrContents = nil }
+    if image !== self.image { regionContainer = nil }
     self.image = image
     self.presentation = presentation ?? CaptionPresentationGeometry()
     position = time
@@ -628,6 +625,7 @@ final class CaptionTimeline: @unchecked Sendable {
   public func layout(in bounds: CGRect) {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
+    defer { CATransaction.commit() }
     layer.masksToBounds = true
     // Region rects have a top-left origin. AppKit layers start at the bottom left and
     // need flipping; UIKit layers already start at the top left.
@@ -636,27 +634,35 @@ final class CaptionTimeline: @unchecked Sendable {
     #endif
     layer.frame = bounds
     layer.bounds = CGRect(origin: .zero, size: bounds.size)
-    layer.sublayers = nil
-    if let image, image.size.width > 0, image.size.height > 0 {
-      let frame = presentation.frame(in: bounds.size, raster: image.size)
-      let clip = presentation.clip(in: bounds.size, raster: image.size)
-      let container = CALayer()
-      container.frame = clip
-      container.masksToBounds = true
-      let hdr = hdrRegions(of: image)
-      container.sublayers = image.regions.enumerated().map { index, region in
-        let child = CALayer()
-        child.contents = hdr?[index] ?? region.image
-        child.wantsExtendedDynamicRangeContent = hdr != nil
-        child.frame = CGRect(
-          x: frame.minX - clip.minX + region.rect.minX * frame.width / image.size.width,
-          y: frame.minY - clip.minY + region.rect.minY * frame.height / image.size.height,
-          width: region.rect.width * frame.width / image.size.width,
-          height: region.rect.height * frame.height / image.size.height)
-        return child
-      }
-      layer.sublayers = [container]
+    guard let image, image.size.width > 0, image.size.height > 0 else {
+      layer.sublayers = nil
+      return
     }
-    CATransaction.commit()
+    let container = regionContainer ?? makeRegionContainer(for: image)
+    let frame = presentation.frame(in: bounds.size, raster: image.size)
+    let clip = presentation.clip(in: bounds.size, raster: image.size)
+    container.frame = clip
+    let scaleX = frame.width / image.size.width
+    let scaleY = frame.height / image.size.height
+    for (region, child) in zip(image.regions, container.sublayers ?? []) {
+      child.frame = CGRect(
+        x: frame.minX - clip.minX + region.rect.minX * scaleX,
+        y: frame.minY - clip.minY + region.rect.minY * scaleY,
+        width: region.rect.width * scaleX, height: region.rect.height * scaleY)
+    }
+  }
+  private func makeRegionContainer(for image: CaptionImage) -> CALayer {
+    let container = CALayer()
+    container.masksToBounds = true
+    let hdr = hdrRegions(of: image)
+    container.sublayers = image.regions.enumerated().map { index, region in
+      let child = CALayer()
+      child.contents = hdr?[index] ?? region.image
+      child.wantsExtendedDynamicRangeContent = hdr != nil
+      return child
+    }
+    if hdrGain == nil || hdr != nil { regionContainer = container }
+    layer.sublayers = [container]
+    return container
   }
 }

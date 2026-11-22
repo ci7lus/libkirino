@@ -178,11 +178,11 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
     let image = CaptionImage(
       start: .invalid, end: .invalid, size: CGSize(width: 128, height: 128),
       regions: [.init(rect: CGRect(x: 32, y: 40, width: 32, height: 24), image: red)])
-    let geometry = ResolvedCaptionGeometry(
-      target: CaptionTarget(
-        pixelWidth: 128, pixelHeight: 128,
-        videoRect: CGRect(x: 0, y: 16, width: 128, height: 96)),
-      presentation: .init(viewportCanvas: true))
+    guard
+      case .ready(let geometry) = CaptionResolutionResolver.resolve(
+        resolution: .display, fit: .fit, video: .init(width: 64, height: 48),
+        display: .init(pointSize: image.size, backingScale: 1))
+    else { return XCTFail("display caption geometry is unavailable") }
     let receipt = AppliedCaptionSnapshot(
       scope: CaptionScope(generation: 1, revision: 1), sequence: 1, image: image,
       position: nil,

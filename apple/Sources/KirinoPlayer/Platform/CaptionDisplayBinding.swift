@@ -78,6 +78,9 @@ private final class CaptionDisplayLease: @unchecked Sendable {
   private var sequence: UInt64 = 0
   private var scheduled = false
   #if os(macOS)
+    private weak var geometryWindow: NSWindow?
+    private var committedGeometry: CaptionDisplayGeometry?
+
     public convenience init(session: PlaybackSession, view: NSView) {
       self.init(session: session, host: view)
     }
@@ -98,6 +101,10 @@ private final class CaptionDisplayLease: @unchecked Sendable {
     tracker?.removeFromSuperview()
     tracker = nil
     host = nil
+    #if os(macOS)
+      geometryWindow = nil
+      committedGeometry = nil
+    #endif
     notifySession()
   }
   private func connect(to view: CaptionHostView) {
@@ -122,15 +129,30 @@ private final class CaptionDisplayLease: @unchecked Sendable {
     let geometry: CaptionDisplayGeometry?
     let dynamicRange: DisplayDynamicRange
     #if os(macOS)
-      geometry = host.window.map {
-        CaptionDisplayGeometry(
-          pointSize: host.bounds.size, backingScale: $0.backingScaleFactor)
+      let window = host.window
+      if window !== geometryWindow {
+        geometryWindow = window
+        committedGeometry = nil
       }
+      let isLiveResizing = tracker?.isLiveResizing == true
+      if !isLiveResizing {
+        committedGeometry = window.map {
+          CaptionDisplayGeometry(
+            pointSize: host.bounds.size, backingScale: $0.backingScaleFactor)
+        }
+      }
+      geometry = committedGeometry
       dynamicRange =
-        host.window?.screen.map {
+        window?.screen.map {
           DisplayDynamicRange(
             potentialHeadroom: $0.maximumPotentialExtendedDynamicRangeColorComponentValue)
         } ?? .unknown
+      if isLiveResizing {
+        let published = lease.registration.snapshot
+        guard geometry != published.geometry || dynamicRange != published.dynamicRange else {
+          return
+        }
+      }
     #else
       geometry = host.window.map { _ in
         CaptionDisplayGeometry(
@@ -177,8 +199,9 @@ private final class CaptionDisplayLease: @unchecked Sendable {
 #if os(macOS)
   @MainActor private final class CaptionTrackingView: NSView {
     var changed: (() -> Void)?
+    private(set) var isLiveResizing = false
     private var screenObservers: [NSObjectProtocol] = []
-    private var windowObserver: NSObjectProtocol?
+    private var windowObservers: [NSObjectProtocol] = []
     override init(frame: NSRect) {
       super.init(frame: frame)
       screenObservers.append(
@@ -189,7 +212,7 @@ private final class CaptionDisplayLease: @unchecked Sendable {
     }
     required init?(coder: NSCoder) { nil }
     isolated deinit {
-      for observer in screenObservers + [windowObserver].compactMap({ $0 }) {
+      for observer in screenObservers + windowObservers {
         NotificationCenter.default.removeObserver(observer)
       }
     }
@@ -205,11 +228,27 @@ private final class CaptionDisplayLease: @unchecked Sendable {
     }
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
-      windowObserver.map { NotificationCenter.default.removeObserver($0) }
-      windowObserver = window.map {
-        NotificationCenter.default.addObserver(
-          forName: NSWindow.didChangeScreenNotification, object: $0, queue: .main
-        ) { [weak self] _ in MainActor.assumeIsolated { self?.changed?() } }
+      let center = NotificationCenter.default
+      for observer in windowObservers { center.removeObserver(observer) }
+      windowObservers.removeAll()
+      isLiveResizing = window?.inLiveResize ?? false
+      if let window {
+        windowObservers = [
+          center.addObserver(
+            forName: NSWindow.didChangeScreenNotification, object: window, queue: .main
+          ) { [weak self] _ in MainActor.assumeIsolated { self?.changed?() } },
+          center.addObserver(
+            forName: NSWindow.willStartLiveResizeNotification, object: window, queue: .main
+          ) { [weak self] _ in MainActor.assumeIsolated { self?.isLiveResizing = true } },
+          center.addObserver(
+            forName: NSWindow.didEndLiveResizeNotification, object: window, queue: .main
+          ) { [weak self] _ in
+            MainActor.assumeIsolated {
+              self?.isLiveResizing = false
+              self?.changed?()
+            }
+          },
+        ]
       }
       changed?()
     }

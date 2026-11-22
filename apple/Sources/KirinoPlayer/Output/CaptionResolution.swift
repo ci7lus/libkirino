@@ -44,32 +44,41 @@ struct CaptionVideoGeometry: Sendable, Equatable {
 }
 
 struct CaptionPresentationGeometry: Sendable, Equatable {
+  struct DisplayRaster: Sendable, Equatable {
+    let videoSize: CGSize
+    let videoFrame: CGRect
+  }
+
   var normalizedAperture = CGRect(x: 0, y: 0, width: 1, height: 1)
   var fit = CaptionFit.fit
-  var viewportCanvas = false
-  var viewportClip: CGRect?
+  var displayRaster: DisplayRaster?
   func clip(in viewport: CGSize, raster: CGSize) -> CGRect {
-    if let c = viewportClip {
-      return CGRect(
-        x: c.minX * viewport.width, y: c.minY * viewport.height,
-        width: c.width * viewport.width,
-        height: c.height * viewport.height)
-    }
-    let f = frame(in: viewport, raster: raster)
+    let f = videoFrame(in: viewport, videoSize: displayRaster?.videoSize ?? raster)
     return CGRect(
       x: f.minX + normalizedAperture.minX * f.width, y: f.minY + normalizedAperture.minY * f.height,
       width: normalizedAperture.width * f.width, height: normalizedAperture.height * f.height
     ).intersection(CGRect(origin: .zero, size: viewport))
   }
   func frame(in viewport: CGSize, raster: CGSize) -> CGRect {
-    guard viewport.width > 0, viewport.height > 0, raster.width > 0, raster.height > 0 else {
+    let video = videoFrame(in: viewport, videoSize: displayRaster?.videoSize ?? raster)
+    guard let displayRaster else { return video }
+    // Map the raster canvas through the video frame so the old raster follows a
+    // differently shaped viewport while the next raster size is deferred.
+    let source = displayRaster.videoFrame
+    let scaleX = video.width / source.width
+    let scaleY = video.height / source.height
+    return CGRect(
+      x: video.minX - source.minX * scaleX, y: video.minY - source.minY * scaleY,
+      width: raster.width * scaleX, height: raster.height * scaleY)
+  }
+  private func videoFrame(in viewport: CGSize, videoSize: CGSize) -> CGRect {
+    guard viewport.width > 0, viewport.height > 0, videoSize.width > 0, videoSize.height > 0 else {
       return .zero
     }
-    if viewportCanvas { return CGRect(origin: .zero, size: viewport) }
     let crop = CGRect(
-      x: normalizedAperture.minX * raster.width, y: normalizedAperture.minY * raster.height,
-      width: normalizedAperture.width * raster.width,
-      height: normalizedAperture.height * raster.height)
+      x: normalizedAperture.minX * videoSize.width, y: normalizedAperture.minY * videoSize.height,
+      width: normalizedAperture.width * videoSize.width,
+      height: normalizedAperture.height * videoSize.height)
     let scale =
       fit == .fit
       ? min(viewport.width / crop.width, viewport.height / crop.height)
@@ -77,7 +86,7 @@ struct CaptionPresentationGeometry: Sendable, Equatable {
     return CGRect(
       x: (viewport.width - crop.width * scale) / 2 - crop.minX * scale,
       y: (viewport.height - crop.height * scale) / 2 - crop.minY * scale,
-      width: raster.width * scale, height: raster.height * scale)
+      width: videoSize.width * scale, height: videoSize.height * scale)
   }
 }
 struct ResolvedCaptionGeometry: Sendable, Equatable {
@@ -173,27 +182,20 @@ enum CaptionResolutionResolver {
     guard pixels.width >= 1, pixels.height >= 1,
       let canvas = fitted(width: pixels.width, height: pixels.height, oversize: oversize)
     else { return .failed(.limit) }
-    let width = canvas.width
-    let height = canvas.height
-    let frame = presentation.frame(
-      in: CGSize(width: width, height: height),
-      raster: CGSize(width: layout.width, height: layout.height))
+    let videoSize = CGSize(width: layout.width, height: layout.height)
+    let frame = presentation.frame(in: canvas, raster: videoSize)
     let rect = CGRect(
       x: frame.minX.rounded(), y: frame.minY.rounded(), width: frame.width.rounded(),
       height: frame.height.rounded())
     let target = CaptionTarget(
-      pixelWidth: Int32(width), pixelHeight: Int32(height), videoRect: rect)
+      pixelWidth: Int32(canvas.width), pixelHeight: Int32(canvas.height), videoRect: rect)
     guard target.isValid else { return .failed(.limit) }
-    let crop = presentation.clip(
-      in: CGSize(width: width, height: height),
-      raster: CGSize(width: layout.width, height: layout.height))
-    let clip = CGRect(
-      x: crop.minX / width, y: crop.minY / height, width: crop.width / width,
-      height: crop.height / height)
     return .ready(
       .init(
         target: target,
-        presentation: .init(fit: fit, viewportCanvas: true, viewportClip: clip))
+        presentation: .init(
+          normalizedAperture: normalized, fit: fit,
+          displayRaster: .init(videoSize: videoSize, videoFrame: frame)))
     )
   }
 }

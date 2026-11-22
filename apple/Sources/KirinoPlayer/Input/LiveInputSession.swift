@@ -12,6 +12,24 @@ public struct LiveInputConfiguration: Sendable {
     self.liveReaderBytes = liveReaderBytes
     self.dvrIngressBytes = dvrIngressBytes
   }
+  public init(
+    forDVR configuration: DVRConfiguration, inputBufferBytes: Int = 65536,
+    liveReaderBytes: Int = 262144, dvrIngressBytes: Int = 262144
+  ) throws {
+    _ = try configuration.native
+    var total = configuration.resourceLimits.maxTotalBytes
+    for bytes in [inputBufferBytes, liveReaderBytes, dvrIngressBytes] {
+      let (sum, overflow) = total.addingReportingOverflow(bytes)
+      guard bytes > 0, !overflow else {
+        throw DVRFailure.precondition(
+          .invalidConfiguration, operation: .configuration, stage: .configuration)
+      }
+      total = sum
+    }
+    self.init(
+      maxTotalBytes: total, inputBufferBytes: inputBufferBytes,
+      liveReaderBytes: liveReaderBytes, dvrIngressBytes: dvrIngressBytes)
+  }
 }
 public struct LiveInputStatistics: Sendable {
   public let activeHTTPRequests: Int

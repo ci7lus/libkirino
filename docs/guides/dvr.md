@@ -17,8 +17,44 @@ HTTP録画のキャッシュはライブの固定DVR窓ではありません。�
 ## 容量を指定する
 
 過去容量`pastBufferBytes`をP、未来容量`futureBufferBytes`をFとすると、ライブの履歴容量はP+F、HTTP録画の過去キャッシュはPです。P=0ではFにかかわらずDVRと過去キャッシュを無効にします。負値、正値で188バイト未満の値、加算のオーバーフローは拒否します。TSは188バイト単位へ切り下げます。容量は時間長を保証しません。  
+`DVRResourceLimits`は履歴以外に索引、初期化情報、リーダー、保存ジョブ、書き込みキュー、書き出し中の保持、スナップショットにも上限を設けます。総量はプロセス全体のRSS制限ではなく、管理する保持容量と予約量の制限です。ライブ入力側にも別の受信・購読キューの予算があります。
+
+```swift
+import Foundation
+import KirinoPlayer
+
+func makeDVR() throws -> DVRSession {
+    let buffers = PlaybackBufferConfiguration(
+        pastBufferBytes: 32 * 1024 * 1024,
+        futureBufferBytes: 16 * 1024 * 1024)
+    let limits = try DVRResourceLimits().recommended(for: buffers)
+    return try DVRSession(configuration: DVRConfiguration(
+        buffers: buffers, resourceLimits: limits))
+}
+```
+
+`recommended(for:)`はTS/MMT共通の推奨総量を計算し、他の個別上限は維持します。無効な個別上限を修復する処理ではありません。MMTの履歴パーサー用の予約も必要なため、P+Fだけを総上限に指定しないでください。
 
 ## 共有受信で再生する
+
+次の関数は利用側で作ったライブ入力と再生セッションを受け取ります。入力のHTTP要求には`.live`を指定してください。
+
+```swift
+func prepareLive(
+    input: LiveInputSession,
+    playback: PlaybackSession
+) async throws -> DVRSession {
+    let dvr = try makeDVR()
+    try await dvr.start(input)
+    do {
+        _ = try await playback.prepare(input)
+        return dvr
+    } catch {
+        _ = await dvr.cancel()
+        throw error
+    }
+}
+```
 
 `PlaybackSession.prepare(_:buffering:resourceLimits:service:)`でライブの`PlaybackSourceContext`を準備すると、共有入力とDVRをまとめて作成できます。その場合の所有者は`playback.dvrSession`です。HTTP録画にも同じオーバーロードで過去キャッシュを指定できます。  
 P=0の`DVRSession.start(_:)`は履歴用のバックグラウンド受信を始めません。再生側や録画側の受信権とは独立しています。最後の受信権を解放すると受信を取り消し、終了を待ちます。

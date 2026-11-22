@@ -54,8 +54,20 @@ HTTPで録画を開くときは、終端を指定しない`Range`リクエスト
 明示的に作った`LiveInputSession`は1つの受信処理に対応します。受信を共有する単位はURLに関わらずインスタンスです。`PlaybackSession.prepare`と`DVRSession.start`には同じハンドルを渡してください。  
 再生の一時停止や停止で再生側の利用者が離れ、DVRの完了や取り消しで録画側の利用者が離れます。  
 受信を閉じるのは最後の利用者が離れたときです。処理が遅い利用者のキューには上限があり、失敗は利用者ごとに扱います。  
+`LiveInputConfiguration(forDVR:inputBufferBytes:liveReaderBytes:dvrIngressBytes:)`は、DVR設定を検査し、その`maxTotalBytes`と3つのキュー容量の和を共有入力の総上限にします。既定のキュー容量は順に65,536、262,144、262,144バイトです。  
+受信開始時にデータがまとまって届く場合は、`dvrIngressBytes`を調整できます。  
+実際のDVRスコープはDVRの総上限を共有入力へ一度だけ予約します。この設定なら、DVRと両方の利用者のキューが同じ親上限に入ります。
+
+```swift
+let buffers = PlaybackBufferConfiguration(pastBufferBytes: 256 << 20, futureBufferBytes: 128 << 20)
+let limits = try DVRResourceLimits().recommended(for: buffers)
+let dvrConfiguration = DVRConfiguration(buffers: buffers, resourceLimits: limits)
+let input = try LiveInputSession(request: request,
+    configuration: LiveInputConfiguration(forDVR: dvrConfiguration))
+```
 
 `prepare(_:buffering:resourceLimits:service:)`はHTTPライブ向けにこれらの所有者を作り、自身が所有する`dvrSession`を公開します。停止または入力の差し替えで、内部の所有者を終了します。  
+内部の共有入力にも`forDVR`と同じ加算を使います。指定したDVR総上限とキュー容量の選択を維持します。  
 明示的に共有した所有者の寿命は引き続き呼び出し側が管理します。過去の保持容量がゼロの場合は、DVRの所有者もバックグラウンドでの録画も作りません。ローカルファイルは常に`FileInput`を使い、履歴用リングバッファーは確保しません。  
 HTTP録画では、同じオーバーロードが過去の受信バイトだけを保持するキャッシュを有効にします。  
 ライブDVRの録画キュー用の予約は要求しません。シーク時には、再開に必要な初期化情報、RAP、プリロールがすべてそろうかを先に確認します。キャッシュが使える場合は再生ワーカーを差し替え、保持した生バイト列の先頭部分を読み直し、固定した受信位置で進行中の受信と1回だけつなぎます。この間はHTTP接続の取り消しやオープン、ヘッダーの再取得を行いません。入力の所有者はワーカーを取り消したあとも存続し、上限付きHTTP入力キューで受信量を調整します。キャッシュが使えない場合は、確定済みの表現の同一性を示す情報を使って開き直し、RangeとIf-Rangeによるシーク手順に進みます。  

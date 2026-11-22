@@ -2884,16 +2884,10 @@ public actor PlaybackSession {
     {
       let queueBytes = max(
         limits.inputBufferBytes, min(4 * 1024 * 1024, resourceLimits.maxTotalBytes / 16))
-      let (parent, overflow) = resourceLimits.maxTotalBytes.addingReportingOverflow(
-        queueBytes * 2 + limits.inputBufferBytes)
-      guard !overflow else {
-        throw DVRFailure.precondition(
-          .invalidConfiguration, operation: .configuration, stage: .configuration)
-      }
       let input = try LiveInputSession(
         request: request,
         configuration: .init(
-          maxTotalBytes: parent,
+          forDVR: configuration,
           inputBufferBytes: limits.inputBufferBytes, liveReaderBytes: queueBytes,
           dvrIngressBytes: queueBytes),
         connectionTimeout: Double(limits.maxPrepareMilliseconds) / 1000)

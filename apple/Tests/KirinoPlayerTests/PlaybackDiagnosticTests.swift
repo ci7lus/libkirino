@@ -31,9 +31,11 @@ final class PlaybackDiagnosticTests: XCTestCase, @unchecked Sendable {
     let input = try LiveInputSession(
       request: .init(url: URL(string: "http://127.0.0.1/unused")!, kind: .live),
       configuration: .init(maxTotalBytes: 8 << 20))
+    var limits = DVRResourceLimits(maxTotalBytes: 4 << 20)
+    limits.jobs = 0
     let configuration = DVRConfiguration(
       buffers: .init(pastBufferBytes: 188 * 64, futureBufferBytes: 188 * 64),
-      resourceLimits: .init(maxTotalBytes: 4 << 20))
+      resourceLimits: limits)
     let owner = try DVRSession(configuration: configuration)
     let scope = try NativeDVRScope(configuration: configuration, input: input)
     let data = dvrTransport()

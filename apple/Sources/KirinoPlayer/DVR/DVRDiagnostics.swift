@@ -43,6 +43,7 @@ public struct DVRResourceKind: RawRepresentable, Sendable, Equatable {
   public let rawValue: UInt32
   public init(rawValue: UInt32) { self.rawValue = rawValue }
   public static let total = Self(rawValue: KIRINO_DVR_RESOURCE_TOTAL.rawValue)
+  public static let history = Self(rawValue: KIRINO_DVR_RESOURCE_HISTORY.rawValue)
   public static let snapshot = Self(rawValue: KIRINO_DVR_RESOURCE_SNAPSHOT.rawValue)
   public static let index = Self(rawValue: KIRINO_DVR_RESOURCE_INDEX.rawValue)
   public static let readerCount = Self(rawValue: KIRINO_DVR_RESOURCE_READER_COUNT.rawValue)

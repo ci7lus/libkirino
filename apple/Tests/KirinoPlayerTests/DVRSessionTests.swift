@@ -113,10 +113,12 @@ final class DVRSessionTests: XCTestCase, @unchecked Sendable {
       request: HTTPRequest(url: server.url, kind: .live),
       configuration: .init(maxTotalBytes: 8 * 1024 * 1024))
     let playback = try await input.attach(.livePlayback)
+    var limits = DVRResourceLimits(maxTotalBytes: 4 * 1024 * 1024)
+    limits.jobs = 0
     let dvr = try DVRSession(
       configuration: .init(
         buffers: .init(pastBufferBytes: 188 * 64, futureBufferBytes: 188 * 64),
-        resourceLimits: .init(maxTotalBytes: 4 * 1024 * 1024)))
+        resourceLimits: limits))
     try await dvr.start(input)
     XCTAssertEqual(server.requests.count, 1)
     _ = try await dvr.finish()
@@ -133,10 +135,12 @@ final class DVRSessionTests: XCTestCase, @unchecked Sendable {
     let input = try LiveInputSession(
       request: HTTPRequest(url: server.url, kind: .live),
       configuration: .init(maxTotalBytes: 8 * 1024 * 1024))
+    var limits = DVRResourceLimits(maxTotalBytes: 4 * 1024 * 1024)
+    limits.jobs = 0
     let dvr = try DVRSession(
       configuration: .init(
         buffers: .init(pastBufferBytes: 188 * 64, futureBufferBytes: 0),
-        resourceLimits: .init(maxTotalBytes: 4 * 1024 * 1024)))
+        resourceLimits: limits))
     try await dvr.start(input)
     var snapshot = try await dvr.snapshot()
     let deadline = ContinuousClock.now + .seconds(2)
@@ -168,10 +172,12 @@ final class DVRSessionTests: XCTestCase, @unchecked Sendable {
       request: HTTPRequest(
         url: server.url, kind: .live,
         headers: { await gate.headers() }), configuration: .init(maxTotalBytes: 8 * 1024 * 1024))
+    var limits = DVRResourceLimits(maxTotalBytes: 4 * 1024 * 1024)
+    limits.jobs = 0
     let dvr = try DVRSession(
       configuration: .init(
         buffers: .init(pastBufferBytes: 188 * 64, futureBufferBytes: 188 * 64),
-        resourceLimits: .init(maxTotalBytes: 4 * 1024 * 1024)))
+        resourceLimits: limits))
     let starting = Task { try await dvr.start(input) }
     while await gate.calls == 0 { await Task.yield() }
     let cancellation = Task { await dvr.cancel() }

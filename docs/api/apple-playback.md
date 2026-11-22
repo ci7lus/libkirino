@@ -401,7 +401,29 @@ for await event in events {
 
 ## DVR内の位置を指定した再生とライブ復帰
 
+```swift
+let buffers = PlaybackBufferConfiguration(pastBufferBytes: 16 * 1024 * 1024,
+                                         futureBufferBytes: 8 * 1024 * 1024)
+let limits = try DVRResourceLimits().recommended(for: buffers)
+_ = try await session.prepare(PlaybackSourceContext(.http(request)), buffering: buffers,
+                              resourceLimits: limits)
+try await session.play()
+if let dvr = await session.dvrSession {
+    let snapshot = try await session.enterDVR(dvr)
+    if let range = snapshot.ranges.first {
+        let result = try await session.playDVR(dvr, at: range.begin)
+        print(result.requested.time, result.accessPoint.time, result.actual.time)
+    }
+    _ = try await session.returnToLive(mode: .catchUp(rate: 2))
+}
+```
+
 ライブラリがライブ入力とDVRをまとめて準備する場合、受信の開始と再生の準備がともに成功すると`.ready`に進みます。DVRを開始できなければ、その入力の準備を取り消し、`prepare()`が起動時のエラーを投げます。  
+`DVRResourceLimits.recommended(for:)`は、ネイティブの見積もりで`maxTotalBytes`だけを置き換えたコピーを返します。  
+元の総上限だけを見積もりから除外し、他の容量・件数・設定と元の値は維持します。それ以外の負数やオーバーフローは拒否します。  
+通常の`DVRConfiguration`と`prepare`は指定総量を増やしません。推奨値はTS/MMTの両方を見込む上限で、全量を事前確保しません。  
+履歴の容量だけを使い切っても、受信端からのライブ録画1件に必要な予算を残します。履歴上限は`DVRResourceKind.history`、総上限は`.total`で区別します。  
+保持中の結果や他のハンドル、同時ジョブ数、OSの割り当て、I/Oによる失敗は引き続き返します。  
 DVRに入ると、実際に提示していた位置を固定します。  
 範囲を指定した再生とシークは、新しい位置指定リーダーと、世代・ワーカー・プリロールの調整処理を使います。  
 結果は要求した位置、ソースのランダムアクセスポイント、実際に提示した位置を区別します。  
@@ -422,6 +444,8 @@ DVRを一時停止した後で通常の`play()`を呼ぶと、ライブに復帰
 録画が動作中の場合は単一の受信処理を維持し、その現在の末尾から履歴を取り直します。以前の書き出しのために固定した範囲と結果は維持します。  
 ライブのMMT/TLVも同じAPIを使います。最初の受信バイトで形式を識別すると`DVRStatus.transport`が`.tlv`を報告し、`capabilities.buffering`は`.active`のままです。  
 履歴には完全な生のTLVパケットと専用のMMTパーサーがあります。  
+MMTパーサーの48 MiBは、入力形式の判別後に`DVRResourceLimits.maxTotalBytes`の内側で一度だけ予約します。  
+過去と未来の入力バイト、索引、録画用の予算も同じ総上限に含まれます。  
 ある時点を再生できるのは、その時点までに必要なIPヘッダーの文脈とMPTがすべて過去の保持範囲に残っている間だけです。  
 過去の保持範囲が小さいと、バイト列が残っていても再生できる区間が見つからないことがあります。  
 ライブ入力が断続的に集中して履歴のインデックス作成に追いつかない場合は、DVRの入力キューがあふれることがあります。この場合は取り込みキューの障害で記録を終了し、ライブ再生は続けます。  

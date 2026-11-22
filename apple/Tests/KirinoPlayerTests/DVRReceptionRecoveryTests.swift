@@ -558,7 +558,7 @@ private final class FailedCaptureHarness: @unchecked Sendable {
     input = try LiveInputSession(
       request: .init(url: server.url, kind: .live, headers: { await gate.headers() }),
       configuration: .init(maxTotalBytes: (largeBudget ? 240 : 8) << 20, dvrIngressBytes: 512))
-    var limits = DVRResourceLimits(maxTotalBytes: (largeBudget ? 224 : 4) << 20)
+    var limits = DVRResourceLimits(maxTotalBytes: (largeBudget ? 224 : 6) << 20)
     limits.indexBytes = 1 << 20
     dvr = try DVRSession(
       configuration: .init(
@@ -570,7 +570,7 @@ private final class FailedCaptureHarness: @unchecked Sendable {
     let live = Task { try await input.attach(.livePlayback) }
     let capture = Task { try await dvr.start(input) }
     let deadline = ContinuousClock.now + .seconds(3)
-    let target = ((largeBudget ? 224 : 4) << 20) + 262144 + 65536 + 512
+    let target = ((largeBudget ? 224 : 6) << 20) + 262144 + 65536 + 512
     while await input.statistics().reservedBytes < target, ContinuousClock.now < deadline {
       await Task.yield()
     }

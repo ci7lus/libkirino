@@ -22,6 +22,22 @@ public struct DVRResourceLimits: Sendable {
   public var writerQueueBytes = 1024 * 1024
   public var snapshotBytes = 2 * 1024 * 1024
   public init(maxTotalBytes: Int = 128 * 1024 * 1024) { self.maxTotalBytes = maxTotalBytes }
+
+  public func recommended(for buffers: PlaybackBufferConfiguration) throws -> DVRResourceLimits {
+    var copy = self
+    copy.maxTotalBytes = Int.max
+    var native = try DVRConfiguration(buffers: buffers, resourceLimits: copy).native
+    var total: UInt64 = 0
+    var detail = KirinoDVRFailureDetail()
+    let result = kirino_dvr_recommended_total_bytes(&native, &total, &detail)
+    try checkDVRResult(result, operation: .configuration, stage: .configuration, detail: detail)
+    guard let bytes = Int(exactly: total) else {
+      throw DVRFailure.precondition(
+        .invalidConfiguration, operation: .configuration, stage: .configuration)
+    }
+    copy.maxTotalBytes = bytes
+    return copy
+  }
 }
 public struct DVRConfiguration: Sendable {
   public let buffers: PlaybackBufferConfiguration

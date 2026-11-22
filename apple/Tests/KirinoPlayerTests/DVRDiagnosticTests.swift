@@ -10,10 +10,11 @@ final class DVRDiagnosticTests: XCTestCase, @unchecked Sendable {
     let server = try HTTPFixtureServer(.unauthorized, body: dvrTransport())
     let input = try LiveInputSession(
       request: .init(url: server.url, kind: .live), configuration: .init(maxTotalBytes: 8 << 20))
+    var limits = DVRResourceLimits(maxTotalBytes: 4 << 20)
+    limits.jobs = 0
     let dvr = try DVRSession(
       configuration: .init(
-        buffers: .init(pastBufferBytes: 188 * 64, futureBufferBytes: 0),
-        resourceLimits: .init(maxTotalBytes: 4 << 20)))
+        buffers: .init(pastBufferBytes: 188 * 64, futureBufferBytes: 0), resourceLimits: limits))
     addTeardownBlock {
       _ = await dvr.cancel()
       server.stop()
@@ -68,6 +69,7 @@ final class DVRDiagnosticTests: XCTestCase, @unchecked Sendable {
       (KIRINO_DVR_RESOURCE_INDEX, KIRINO_DVR_UNIT_COUNT),
       (KIRINO_DVR_RESOURCE_INDEX, KIRINO_DVR_UNIT_BYTES),
       (KIRINO_DVR_RESOURCE_TOTAL, KIRINO_DVR_UNIT_BYTES),
+      (KIRINO_DVR_RESOURCE_HISTORY, KIRINO_DVR_UNIT_BYTES),
     ] {
       var native = historyAllocationFailureStatus()
       native.reason = KIRINO_DVR_LIMIT
@@ -186,6 +188,7 @@ final class DVRDiagnosticTests: XCTestCase, @unchecked Sendable {
       configuration: .init(maxTotalBytes: 8 << 20))
     var limits = DVRResourceLimits(maxTotalBytes: 4 << 20)
     limits.snapshotBytes = 1
+    limits.jobs = 0
     let dvr = try DVRSession(
       configuration: .init(
         buffers: .init(
@@ -249,10 +252,12 @@ final class DVRDiagnosticTests: XCTestCase, @unchecked Sendable {
     let input = try LiveInputSession(
       request: .init(url: server.url, kind: .live, headers: { await gate.headers() }),
       configuration: .init(maxTotalBytes: 8 << 20, dvrIngressBytes: 1))
+    var limits = DVRResourceLimits(maxTotalBytes: 4 << 20)
+    limits.jobs = 0
     let dvr = try DVRSession(
       configuration: .init(
         buffers: .init(pastBufferBytes: 188 * 64, futureBufferBytes: 188 * 64),
-        resourceLimits: .init(maxTotalBytes: 4 << 20)))
+        resourceLimits: limits))
     let capture = Task { try await dvr.start(input) }
     let playing = Task { try await input.attach(.livePlayback) }
     addTeardownBlock {
@@ -289,10 +294,12 @@ final class DVRDiagnosticTests: XCTestCase, @unchecked Sendable {
     let server = try HTTPFixtureServer(.persistentDelayed, body: dvrTransport())
     let input = try LiveInputSession(
       request: .init(url: server.url, kind: .live), configuration: .init(maxTotalBytes: 8 << 20))
+    var limits = DVRResourceLimits(maxTotalBytes: 4 << 20)
+    limits.jobs = 0
     let dvr = try DVRSession(
       configuration: .init(
         buffers: .init(pastBufferBytes: 188 * 64, futureBufferBytes: 188 * 64),
-        resourceLimits: .init(maxTotalBytes: 4 << 20)))
+        resourceLimits: limits))
     addTeardownBlock {
       _ = await dvr.cancel()
       server.stop()
@@ -314,10 +321,12 @@ final class DVRDiagnosticTests: XCTestCase, @unchecked Sendable {
     let server = try HTTPFixtureServer(.persistentDelayed, body: dvrTransport())
     let input = try LiveInputSession(
       request: .init(url: server.url, kind: .live), configuration: .init(maxTotalBytes: 8 << 20))
+    var limits = DVRResourceLimits(maxTotalBytes: 4 << 20)
+    limits.jobs = 0
     let dvr = try DVRSession(
       configuration: .init(
         buffers: .init(pastBufferBytes: 188 * 64, futureBufferBytes: 0),
-        resourceLimits: .init(maxTotalBytes: 4 << 20)))
+        resourceLimits: limits))
     addTeardownBlock {
       _ = await dvr.cancel()
       server.stop()

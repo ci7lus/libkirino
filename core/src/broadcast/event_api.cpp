@@ -188,3 +188,142 @@ kirino_broadcast_baseline_view(const KirinoBroadcastBaseline *p) {
   return p ? &p->view : nullptr;
 }
 }
+
+namespace {
+constexpr int64_t event_modulus = int64_t{1} << 33;
+
+int64_t event_delta(uint64_t value, uint64_t reference) {
+  auto delta = int64_t(value & (event_modulus - 1)) - int64_t(reference & (event_modulus - 1));
+  if (delta > event_modulus / 2)
+    delta -= event_modulus;
+  if (delta < -event_modulus / 2)
+    delta += event_modulus;
+  return delta;
+}
+
+bool event_time_valid(KirinoTime t) { return t.valid && t.timescale > 0; }
+
+KirinoEventEligibility event_reached(KirinoTime target, KirinoTime current) {
+  if (!event_time_valid(target) || !event_time_valid(current))
+    return KIRINO_EVENT_PENDING;
+  return __int128(current.value) * target.timescale >= __int128(target.value) * current.timescale
+             ? KIRINO_EVENT_DUE
+             : KIRINO_EVENT_PENDING;
+}
+
+int event_bcd(uint64_t raw) {
+  const auto value = unsigned(raw & 255);
+  return (value >> 4) > 9 || (value & 15) > 9 ? -1 : int((value >> 4) * 10 + (value & 15));
+}
+} // namespace
+
+extern "C" KirinoEventTime kirino_broadcast_event_time_decode(KirinoBroadcastEventTimeView raw) {
+  KirinoEventTime result{};
+  result.kind = KIRINO_EVENT_TIME_UNKNOWN;
+  result.raw_mode = raw.raw_mode;
+  result.raw_value = raw.raw_value;
+  switch (raw.kind) {
+  case KIRINO_BROADCAST_TIME_IMMEDIATE:
+    result.kind = KIRINO_EVENT_TIME_IMMEDIATE;
+    break;
+  case KIRINO_BROADCAST_TIME_NPT:
+    if (raw.raw_value < uint64_t(event_modulus))
+      result.kind = KIRINO_EVENT_TIME_NPT;
+    break;
+  case KIRINO_BROADCAST_TIME_UTC_JST_MJD: {
+    const auto hour = event_bcd(raw.raw_value >> 16);
+    const auto minute = event_bcd(raw.raw_value >> 8);
+    const auto second = event_bcd(raw.raw_value);
+    if (raw.raw_value >> 40 || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 ||
+        second > 59)
+      break;
+    const auto seconds = (int64_t(raw.raw_value >> 24) - 40587) * 86400 + hour * 3600 +
+                         minute * 60 + second - 9 * 3600;
+    result.kind =
+        raw.raw_mode == 1 ? KIRINO_EVENT_TIME_RECORDING_UTC : KIRINO_EVENT_TIME_BROADCAST_UTC;
+    result.time = {seconds, 1, 0, true};
+    break;
+  }
+  case KIRINO_BROADCAST_TIME_RELATIVE: {
+    const auto hour = event_bcd(raw.raw_value >> 28);
+    const auto minute = event_bcd(raw.raw_value >> 20);
+    const auto second = event_bcd(raw.raw_value >> 12);
+    const auto ms = raw.raw_value & 4095;
+    if (raw.raw_value >> 36 || hour < 0 || minute < 0 || minute > 59 || second < 0 || second > 59 ||
+        (ms >> 8) > 9 || ((ms >> 4) & 15) > 9 || (ms & 15) > 9)
+      break;
+    result.kind = KIRINO_EVENT_TIME_RELATIVE;
+    result.time = {(hour * 3600 + minute * 60 + second) * int64_t{1000} +
+                       int64_t((ms >> 8) * 100 + ((ms >> 4) & 15) * 10 + (ms & 15)),
+                   1000, 0, true};
+    break;
+  }
+  default:
+    break;
+  }
+  return result;
+}
+
+extern "C" KirinoEventEligibility kirino_broadcast_npt_project(KirinoBroadcastNPTView ref,
+                                                               uint64_t stc, int64_t *value) {
+  if (ref.post_discontinuity)
+    return KIRINO_EVENT_PENDING;
+  if (!value || !ref.scale_denominator)
+    return KIRINO_EVENT_UNSUPPORTED;
+  const auto projected =
+      __int128(ref.npt_reference) + __int128(event_delta(stc, ref.stc_reference_90khz)) *
+                                        ref.scale_numerator / ref.scale_denominator;
+  if (projected < INT64_MIN || projected > INT64_MAX)
+    return KIRINO_EVENT_UNSUPPORTED;
+  *value = int64_t(projected);
+  return KIRINO_EVENT_DUE;
+}
+
+extern "C" KirinoEventEligibility kirino_broadcast_event_time_eligibility(
+    KirinoEventTime time, uint64_t completion, KirinoEventClock clock,
+    const KirinoBroadcastNPTView *reference, bool has_reference_completion,
+    uint64_t reference_completion) {
+  if (clock.paused || !event_time_valid(clock.position) || clock.source_offset < completion)
+    return KIRINO_EVENT_PENDING;
+  switch (time.kind) {
+  case KIRINO_EVENT_TIME_IMMEDIATE:
+    return KIRINO_EVENT_DUE;
+  case KIRINO_EVENT_TIME_RECORDING_POSITION:
+    return event_reached(time.time, clock.recording_position);
+  case KIRINO_EVENT_TIME_RECORDING_UTC:
+    if (!clock.recording_utc_bounded)
+      return KIRINO_EVENT_PENDING;
+    [[fallthrough]];
+  case KIRINO_EVENT_TIME_BROADCAST_UTC:
+    return event_reached(time.time, clock.utc_lower);
+  case KIRINO_EVENT_TIME_RELATIVE: {
+    if (!event_time_valid(clock.program_start_utc) || !event_time_valid(clock.utc_lower) ||
+        !event_time_valid(time.time))
+      return KIRINO_EVENT_PENDING;
+    // Compare the sum without rounding into either input timescale.
+    const auto lhs =
+        __int128(clock.utc_lower.value) * clock.program_start_utc.timescale * time.time.timescale;
+    const auto rhs = (__int128(clock.program_start_utc.value) * time.time.timescale +
+                      __int128(time.time.value) * clock.program_start_utc.timescale) *
+                     clock.utc_lower.timescale;
+    return lhs >= rhs ? KIRINO_EVENT_DUE : KIRINO_EVENT_PENDING;
+  }
+  case KIRINO_EVENT_TIME_NPT: {
+    if (!clock.has_stc || !reference)
+      return KIRINO_EVENT_PENDING;
+    auto ref = *reference;
+    if (ref.post_discontinuity && has_reference_completion &&
+        clock.interval_first_pcr_offset > reference_completion)
+      ref.post_discontinuity = false;
+    int64_t value = 0;
+    const auto status = kirino_broadcast_npt_project(ref, clock.stc_90khz, &value);
+    if (status != KIRINO_EVENT_DUE)
+      return status;
+    const auto delta = event_delta(uint64_t(value), time.raw_value);
+    const bool descending = int32_t(ref.scale_numerator) * ref.scale_denominator < 0;
+    return (descending ? delta <= 0 : delta >= 0) ? KIRINO_EVENT_DUE : KIRINO_EVENT_PENDING;
+  }
+  default:
+    return KIRINO_EVENT_PENDING;
+  }
+}

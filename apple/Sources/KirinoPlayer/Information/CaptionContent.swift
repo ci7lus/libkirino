@@ -229,7 +229,7 @@ final class CaptionContentProjector: @unchecked Sendable {
       let config = settings[plane] ?? .init()
       hash.combine(revisions[plane] ?? 0)
       guard let catalog else { continue }
-      let component = config.selectedComponent(in: catalog.tracks, plane: plane)
+      let component = config.selectedComponent(in: catalog, plane: plane)
       hash.combine(component)
       guard time.valid,
         let store = timeline?.stores.first(where: { $0.component == component && $0.plane == plane }
@@ -270,7 +270,7 @@ final class CaptionContentProjector: @unchecked Sendable {
     func plane(_ plane: CaptionPlane) -> CaptionContentPlane {
       let config = settings[plane] ?? .init()
       let revision = revisions[plane] ?? 0
-      let component = config.selectedComponent(in: catalog.tracks, plane: plane)
+      let component = config.selectedComponent(in: catalog, plane: plane)
       let tag: UInt8? = if case .tag(let value) = config.language { value } else { nil }
       guard let component else {
         cached[plane] = nil

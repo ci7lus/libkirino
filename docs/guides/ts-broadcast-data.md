@@ -78,6 +78,7 @@ DII・DDBは長さ、CRC、識別情報、ブロック整合を検査します�
 
 `kirino/broadcast_events.h`のイベントページは記述子順の観測を返します。  
 受信は発火ではありません。利用側がサービス・観測・提示エポック・購読対象と重複発火防止を管理します。  
+`kirino_broadcast_event_time_decode`で生の時刻モードを解釈し、`kirino_broadcast_event_time_eligibility`へ受信完了位置と提示時計の根拠を渡します。  
 NPTには有効な参照1個とその受信完了位置を使います。`PENDING`を即時イベントへ変換してはいけません。  
 履歴欠損、要求変更、観測変更を検出したら、古いカーソルから再開せず、`kirino_broadcast_resynchronize`でカタログ・NPT基準・将来カーソルをアトミックに取り直します。  
 基準には過去の意味的な操作履歴が含まれないため、過去イベントを再発火しないでください。  

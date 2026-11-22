@@ -47,18 +47,26 @@ public struct CaptionSettings: Sendable, Equatable {
     if case .tag(let tag) = language, tag > 7 { return false }
     return fonts.isValid
   }
-  func selectedComponent(in tracks: [PlaybackTrack], plane: CaptionPlane) -> PlaybackTrackID? {
+  func selectedComponent(in catalog: PlaybackCatalog, plane: CaptionPlane) -> PlaybackTrackID? {
+    let specified: KirinoTrackID
     switch component {
-    case .automatic:
-      let captions = tracks.filter { $0.kind == .caption && $0.captionPlane == plane }
-      // A B62 language is its own asset, chosen here; B24 tags select inside a store.
-      if case .tag(let tag) = language, captions.contains(where: { $0.captionSubtitleTag != nil }) {
-        return captions.first { $0.captionSubtitleTag == tag }?.id
-      }
-      return captions.first?.id
+    case .automatic: specified = KirinoTrackID()
     case .specified(let id):
-      return tracks.first { $0.kind == .caption && $0.captionPlane == plane && $0.id == id }?.id
+      guard id.value != 0 else { return nil }
+      specified = id.native
     }
+    let tag: UInt8?
+    switch language {
+    case .automatic: tag = nil
+    case .tag(let value): tag = value
+    }
+    let id = catalog.selectionInventory.values.withUnsafeBufferPointer {
+      kirino_catalog_select_caption(
+        $0.baseAddress, $0.count,
+        plane == .caption ? KIRINO_CAPTION_PLANE_CAPTION : KIRINO_CAPTION_PLANE_SUPERIMPOSE,
+        specified, tag != nil, tag ?? 0)
+    }
+    return id.value == 0 ? nil : PlaybackTrackID(id)
   }
 }
 public enum CaptionOutputID: Sendable, Hashable { case normal, pictureInPicture }

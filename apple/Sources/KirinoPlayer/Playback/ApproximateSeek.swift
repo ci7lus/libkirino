@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import CoreMedia
+import KirinoAppleBridge
 
 public enum RecordingSeekMode: Sendable, Equatable { case exact, approximate }
 struct ApproximateSeekContext: Sendable {
@@ -19,18 +19,20 @@ struct ApproximateSeekPlan: Sendable {
   let durationRevision: UInt64
 }
 enum ApproximateSeekPlanner {
-  private enum Evidence {
-    case local(anchor: Double, byte: Int64, bytesPerSecond: Double)
-    case duration(Double)
-  }
-  private static func evidence(_ c: ApproximateSeekContext) -> Evidence? {
+  private static func evidence(_ c: ApproximateSeekContext) -> KirinoRecordingSeekEvidence {
+    var evidence = KirinoRecordingSeekEvidence()
+    evidence.byte_length = c.capabilities?.byteLength ?? 0
     let time = c.capabilities?.recordingTime
-    if let scope = c.scope, let rate = c.rate, rate.scope == scope, let value = rate.value,
-      value.byteDelta > 0, value.intervalMicroseconds > 0,
-      time?.mediaTimelineDiscontinuous != true,
-      let zero = c.origin.mediaOrigin ?? (time?.originObserved == true ? time?.observedStart : nil),
-      zero.valid, zero.timescale > 0
-    {
+    evidence.duration = time?.duration?.native ?? .init()
+    switch time?.confidence {
+    case .estimated: evidence.duration_confidence = KIRINO_DURATION_ESTIMATED
+    case .confirmed: evidence.duration_confidence = KIRINO_DURATION_CONFIRMED
+    default: evidence.duration_confidence = KIRINO_DURATION_UNKNOWN
+    }
+    evidence.timeline_discontinuous = time?.mediaTimelineDiscontinuous == true
+    let zero = c.origin.mediaOrigin ?? (time?.originObserved == true ? time?.observedStart : nil)
+    evidence.origin = zero?.native ?? .init()
+    if let scope = c.scope, let rate = c.rate, rate.scope == scope, let value = rate.value {
       var anchor = value.anchor
       if let sample = c.anchor, sample.sourceID == scope.observation.source.value,
         sample.observationEpoch == scope.observation.acquisitionEpoch,
@@ -41,21 +43,13 @@ enum ApproximateSeekPlanner {
         anchor = .init(pts: sample.pts, offset: sample.offset)
       }
       if let anchor, anchor.pts.epoch == scope.nativeEpoch {
-        let elapsed = CMTimeSubtract(anchor.pts.cmTime, zero.cmTime)
-        let seconds = elapsed.seconds
-        let rate = Double(value.byteDelta) / Double(value.intervalMicroseconds) * 1_000_000
-        if elapsed.isNumeric, seconds.isFinite, rate.isFinite, rate > 0 {
-          return .local(anchor: seconds, byte: anchor.offset, bytesPerSecond: rate)
-        }
+        evidence.anchor_pts = anchor.pts.native
+        evidence.anchor_offset = anchor.offset
+        evidence.byte_delta = value.byteDelta
+        evidence.interval_us = value.intervalMicroseconds
       }
     }
-    if let duration = time?.duration, duration.valid, duration.timescale > 0,
-      duration.value > 0, time?.confidence != .unknown
-    {
-      let seconds = duration.cmTime.seconds
-      if seconds.isFinite, seconds > 0 { return .duration(seconds) }
-    }
-    return nil
+    return evidence
   }
   static func availability(_ c: ApproximateSeekContext) -> PlaybackSeekCapability {
     availability(
@@ -81,26 +75,17 @@ enum ApproximateSeekPlanner {
     guard length > 0 else { return .unavailable(.emptyInput) }
     guard length <= UInt64(Int64.max) else { return .unavailable(.unrepresentable) }
     guard caps.byteSeek == .available else { return .unavailable(.byteSeekUnavailable) }
-    return evidence(c) == nil ? .unavailable(.approximationUnavailable) : .available
+    var evidence = evidence(c)
+    return kirino_recording_seek_available(&evidence)
+      ? .available : .unavailable(.approximationUnavailable)
   }
   static func plan(toElapsed requested: PlaybackTime, context c: ApproximateSeekContext) throws
     -> ApproximateSeekPlan
   {
-    guard requested.valid, requested.timescale > 0, requested.value >= 0, requested.epoch == 0
-    else {
-      throw PlaybackFailure.invalidValue
-    }
-    guard availability(c) == .available, let scope = c.scope,
-      let length = c.capabilities?.byteLength, let evidence = evidence(c)
-    else { throw PlaybackFailure.unsupported }
-    if let duration = c.capabilities?.recordingTime?.duration,
-      duration.valid, duration.value > 0, CMTimeCompare(requested.cmTime, duration.cmTime) >= 0
-    {
-      throw PlaybackFailure.invalidValue
-    }
-    let offset = try offset(of: requested, evidence: evidence, length: length)
+    let planned = try nativePlan(toElapsed: requested, backoff: nil, context: c)
+    guard let scope = c.scope else { throw PlaybackFailure.unsupported }
     return .init(
-      requested: requested, physicalOffset: offset, scope: scope,
+      requested: requested, physicalOffset: planned.offset, scope: scope,
       rateRevision: c.rate?.revision ?? 0,
       durationRevision: c.capabilities?.recordingTime?.revision ?? 0)
   }
@@ -108,35 +93,12 @@ enum ApproximateSeekPlanner {
   static func byteEstimate(atElapsed seconds: Double, context c: ApproximateSeekContext) -> (
     byte: UInt64, bytesPerSecond: Double
   )? {
-    guard let length = c.capabilities?.byteLength, length > 0, seconds.isFinite, seconds >= 0,
-      let evidence = evidence(c)
-    else { return nil }
-    let position: Double
-    let rate: Double
-    switch evidence {
-    case .local(let anchor, let byte, let bytesPerSecond):
-      rate = bytesPerSecond
-      position = Double(byte) + (seconds - anchor) * rate
-    case .duration(let duration):
-      rate = Double(length) / duration
-      position = seconds * rate
+    var evidence = evidence(c)
+    var estimate = KirinoRecordingByteEstimate()
+    guard kirino_recording_seek_estimate(&evidence, seconds, &estimate) == KIRINO_OK else {
+      return nil
     }
-    guard position.isFinite, rate.isFinite, rate > 0 else { return nil }
-    return (UInt64(min(max(0, position), Double(length - 1))), rate)
-  }
-  private static func offset(of requested: PlaybackTime, evidence: Evidence, length: UInt64) throws
-    -> UInt64
-  {
-    let seconds = requested.cmTime.seconds
-    let position: Double
-    switch evidence {
-    case .local(let anchor, let byte, let rate): position = Double(byte) + (seconds - anchor) * rate
-    case .duration(let duration): position = (seconds / duration) * Double(length)
-    }
-    guard position.isFinite else { throw PlaybackFailure.invalidValue }
-    if requested.value == 0 || position <= 0 { return 0 }
-    if position >= Double(length - 1) { return length - 1 }
-    return UInt64(position.rounded(.down))
+    return (estimate.offset, estimate.bytes_per_second)
   }
   /// A media-time seek without a time lookup (MMT): the byte position
   /// estimated `backoff` before the time, and the bytes estimated from there
@@ -145,22 +107,28 @@ enum ApproximateSeekPlanner {
     toElapsed requested: PlaybackTime, backoff: PlaybackTime,
     context c: ApproximateSeekContext
   ) throws -> (offset: UInt64, readAllowance: UInt64) {
+    let planned = try nativePlan(toElapsed: requested, backoff: backoff, context: c)
+    return (planned.offset, planned.read_allowance)
+  }
+  private static func nativePlan(
+    toElapsed requested: PlaybackTime, backoff: PlaybackTime?,
+    context c: ApproximateSeekContext
+  ) throws -> KirinoRecordingSeekPlan {
     guard requested.valid, requested.timescale > 0, requested.value >= 0, requested.epoch == 0,
-      backoff.valid
+      backoff?.valid != false
     else { throw PlaybackFailure.invalidValue }
-    guard availability(c) == .available, let length = c.capabilities?.byteLength,
-      let evidence = evidence(c)
-    else { throw PlaybackFailure.unsupported }
-    if let duration = c.capabilities?.recordingTime?.duration,
-      duration.valid, duration.value > 0, CMTimeCompare(requested.cmTime, duration.cmTime) >= 0
-    {
-      throw PlaybackFailure.invalidValue
+    guard availability(c) == .available else { throw PlaybackFailure.unsupported }
+    var evidence = evidence(c)
+    var plan = KirinoRecordingSeekPlan()
+    let status: KirinoStatus
+    if var backoff = backoff?.native {
+      status = kirino_recording_seek_plan(&evidence, requested.native, &backoff, &plan)
+    } else {
+      status = kirino_recording_seek_plan(&evidence, requested.native, nil, &plan)
     }
-    let early = CMTimeMaximum(CMTimeSubtract(requested.cmTime, backoff.cmTime), .zero)
-    let start = try offset(of: PlaybackTime(early, epoch: 0), evidence: evidence, length: length)
-    let late = try offset(
-      of: PlaybackTime(CMTimeAdd(requested.cmTime, backoff.cmTime), epoch: 0),
-      evidence: evidence, length: length)
-    return (start, late > start ? late - start : 0)
+    guard status == KIRINO_OK else {
+      throw status == KIRINO_UNSUPPORTED ? PlaybackFailure.unsupported : .invalidValue
+    }
+    return plan
   }
 }

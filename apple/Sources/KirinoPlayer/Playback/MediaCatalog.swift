@@ -354,3 +354,46 @@ extension PlaybackCatalog {
       observation: AcquisitionIdentity(value.observation))
   }
 }
+
+// This inventory owns only pointer-free selection fields and is immutable after
+// construction. Keep it with the catalog so caption clock queries borrow it.
+final class NativeSelectionInventory: @unchecked Sendable, Equatable {
+  let tracks: [PlaybackTrack]
+  let values: [KirinoMediaTrackView]
+  init(_ tracks: [PlaybackTrack]) {
+    self.tracks = tracks
+    values = tracks.map(\.selectionNative)
+  }
+  static func == (lhs: NativeSelectionInventory, rhs: NativeSelectionInventory) -> Bool {
+    lhs === rhs || lhs.tracks == rhs.tracks
+  }
+}
+extension PlaybackTrack {
+  var selectionNative: KirinoMediaTrackView {
+    var value = KirinoMediaTrackView()
+    value.id = id.native
+    switch kind {
+    case .video: value.kind = KIRINO_MEDIA_VIDEO
+    case .audio: value.kind = KIRINO_MEDIA_AUDIO
+    case .caption: value.kind = KIRINO_MEDIA_CAPTION
+    case .unknown: value.kind = KIRINO_MEDIA_UNKNOWN
+    }
+    value.has_component_tag = componentTag != nil
+    value.component_tag = componentTag ?? 0
+    if let ts = transport.tsInformation {
+      value.transport.kind = KIRINO_TRANSPORT_TS
+      value.transport.value.ts.transport_stream_id = ts.transportStreamID
+      value.transport.value.ts.service_id = ts.serviceID
+      value.transport.value.ts.has_original_network_id = ts.originalNetworkID != nil
+      value.transport.value.ts.original_network_id = ts.originalNetworkID ?? 0
+    }
+    switch captionPlane {
+    case .caption: value.caption_plane = KIRINO_CAPTION_PLANE_CAPTION
+    case .superimpose: value.caption_plane = KIRINO_CAPTION_PLANE_SUPERIMPOSE
+    case nil: value.caption_plane = KIRINO_CAPTION_PLANE_UNKNOWN
+    }
+    value.has_caption_subtitle_tag = captionSubtitleTag != nil
+    value.caption_subtitle_tag = captionSubtitleTag ?? 0
+    return value
+  }
+}

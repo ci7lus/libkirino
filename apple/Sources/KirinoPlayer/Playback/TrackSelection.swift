@@ -81,8 +81,7 @@ struct TrackSelectionResult: Sendable, Equatable {
 struct TrackSelectionIntent: Sendable {
   private struct Reference: Sendable {
     let sourceID: PlaybackSourceID
-    let tag: UInt16?
-    let ts: TSTrackInformation?
+    let track: PlaybackTrack
   }
   let kind: PlaybackTrack.Kind
   let requested: TrackSelection
@@ -115,8 +114,7 @@ struct TrackSelectionIntent: Sendable {
       else {
         throw PlaybackFailure.invalidValue
       }
-      reference = Reference(
-        sourceID: catalog.sourceID, tag: track.componentTag, ts: track.transport.tsInformation)
+      reference = Reference(sourceID: catalog.sourceID, track: track)
     } else {
       reference = nil
     }
@@ -128,32 +126,20 @@ struct TrackSelectionIntent: Sendable {
     switch requested {
     case .automatic: target = .automatic
     case .disabled: target = .disabled
-    case .specified(let original):
-      if reference?.sourceID == catalog.sourceID {
-        target =
-          catalog.tracks.contains { $0.id == original && $0.kind == kind }
-          ? .specified(original) : .unavailable(.trackMissing)
-      } else if let reference, let ts = reference.ts {
-        let serviceTracks = catalog.tracks.filter {
-          guard $0.kind == kind, let candidate = $0.transport.tsInformation else { return false }
-          return candidate.transportStreamID == ts.transportStreamID
-            && candidate.serviceID == ts.serviceID
-            && (ts.originalNetworkID == nil
-              || candidate.originalNetworkID == ts.originalNetworkID)
-        }
-        if serviceTracks.isEmpty {
-          target = .unavailable(.serviceChanged)
-        } else if let tag = reference.tag {
-          let matches = serviceTracks.filter { $0.componentTag == tag }
-          target =
-            matches.count == 1
-            ? .specified(matches[0].id)
-            : .unavailable(matches.isEmpty ? .trackMissing : .ambiguousIdentity)
-        } else {
-          target = .unavailable(.missingIdentity)
-        }
-      } else {
-        target = .unavailable(.missingIdentity)
+    case .specified:
+      guard let reference else { preconditionFailure("Specified selection requires a reference") }
+      var native = reference.track.selectionNative
+      let match = catalog.selectionInventory.values.withUnsafeBufferPointer {
+        kirino_catalog_resolve_track(
+          &native, KirinoSourceID(value: reference.sourceID.value),
+          KirinoSourceID(value: catalog.sourceID.value), $0.baseAddress, $0.count)
+      }
+      switch match.reason {
+      case KIRINO_TRACK_MATCHED: target = .specified(PlaybackTrackID(match.track))
+      case KIRINO_TRACK_MISSING: target = .unavailable(.trackMissing)
+      case KIRINO_TRACK_AMBIGUOUS_IDENTITY: target = .unavailable(.ambiguousIdentity)
+      case KIRINO_TRACK_SERVICE_CHANGED: target = .unavailable(.serviceChanged)
+      default: target = .unavailable(.missingIdentity)
       }
     }
     return AudioSelectionCommand(

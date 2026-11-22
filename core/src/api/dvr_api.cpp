@@ -9,7 +9,7 @@
 namespace {
 KirinoStatus edge_locked(KirinoDVR *d, const KirinoDVRPlaybackSelection &selection,
                          KirinoDVREdgeResult &out) {
-  out = {KIRINO_DVR_POSITION_UNAVAILABLE, {}, {}, false};
+  out = {KIRINO_DVR_POSITION_UNAVAILABLE, {}, {}, false, {}};
   if (!d->index) {
     out.reason = KIRINO_DVR_DISABLED;
     return KIRINO_OK;
@@ -371,20 +371,27 @@ KirinoStatus kirino_dvr_complete_catch_up(KirinoDVR *d, const KirinoDVRPlaybackS
     auto status = edge_locked(d, *selection, *out);
     if (status != KIRINO_OK || out->reason != KIRINO_DVR_AVAILABLE)
       return status;
-    // Compare on a common denominator: (x - y) against the tolerance.
+    // Compare exact differences against the tolerance before rounding progress.
     const auto begin = kirino::dvr::position_time(out->begin),
                edge = kirino::dvr::position_time(out->edge);
-    auto distance = [&](KirinoTime x, KirinoTime y) {
-      return std::pair{(__int128(x.value) * y.timescale - __int128(y.value) * x.timescale) *
-                           tolerance.timescale,
-                       __int128(tolerance.value) * x.timescale * y.timescale};
+    const auto distance = [](KirinoTime x, KirinoTime y) {
+      return std::pair{__int128(x.value) * y.timescale - __int128(y.value) * x.timescale,
+                       int64_t(x.timescale) * y.timescale};
     };
-    auto [before, limit] = distance(begin, current);
-    if (before > limit) {
+    const auto [difference, scale] = distance(edge, current);
+    constexpr int32_t progress_timescale = 90000;
+    const auto ticks = difference * progress_timescale / scale;
+    if (ticks < INT64_MIN || ticks > INT64_MAX) {
+      out->reason = KIRINO_DVR_POSITION_UNAVAILABLE;
+      return KIRINO_OK;
+    }
+    out->gap = {int64_t(ticks), progress_timescale, 0, true};
+    const auto [before, begin_scale] = distance(begin, current);
+    if (before * tolerance.timescale > __int128(tolerance.value) * begin_scale) {
       out->reason = KIRINO_DVR_POSITION_EVICTED;
       return KIRINO_OK;
     }
-    auto [gap, bound] = distance(edge, current);
+    const auto gap = difference * tolerance.timescale, bound = __int128(tolerance.value) * scale;
     if (gap < -bound) {
       out->reason = KIRINO_DVR_POSITION_UNAVAILABLE;
       return KIRINO_OK;

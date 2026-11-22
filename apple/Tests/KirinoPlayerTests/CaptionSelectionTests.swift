@@ -5,6 +5,17 @@ import XCTest
 @testable import KirinoPlayer
 
 final class CaptionSelectionTests: XCTestCase {
+  private func selectionCatalog(_ tracks: [PlaybackTrack]) -> PlaybackCatalog {
+    let source = tracks.first?.id.sourceID ?? PlaybackSourceID(value: 1)
+    return PlaybackCatalog(
+      serviceID: PlaybackServiceID(sourceID: source, value: 1), tracks: tracks,
+      capabilities: InputCapabilitySnapshot(
+        sourceID: source, revision: 1, finite: false, reopenable: true,
+        byteLength: nil, byteSeek: .unavailable, timeSeek: .unavailable,
+        knownTimeRange: nil,
+        identityEvidence: InputIdentityEvidence(confidence: .uncertain, basis: .none),
+        evidence: .unobserved))
+  }
   func testProfileCTrackIsSelectable() {
     var native = KirinoMediaTrackView()
     native.kind = KIRINO_MEDIA_CAPTION
@@ -15,7 +26,8 @@ final class CaptionSelectionTests: XCTestCase {
     native.id.source.value = 1
     let track = PlaybackTrack(native)
     XCTAssertEqual(track.captionProfile, .profileC)
-    XCTAssertEqual(CaptionSettings().selectedComponent(in: [track], plane: .caption), track.id)
+    XCTAssertEqual(
+      CaptionSettings().selectedComponent(in: selectionCatalog([track]), plane: .caption), track.id)
   }
 
   func testPlanesSelectComponentsAndTagsIndependently() throws {
@@ -24,9 +36,12 @@ final class CaptionSelectionTests: XCTestCase {
     let superimpose = PlaybackTrack(
       id: .fixture(101), kind: .caption, codec: .b24, captionPlane: .superimpose)
     let tracks = [caption, superimpose]
-    XCTAssertEqual(CaptionSettings().selectedComponent(in: tracks, plane: .caption), caption.id)
     XCTAssertEqual(
-      CaptionSettings().selectedComponent(in: tracks, plane: .superimpose), superimpose.id)
+      CaptionSettings().selectedComponent(in: selectionCatalog(tracks), plane: .caption), caption.id
+    )
+    XCTAssertEqual(
+      CaptionSettings().selectedComponent(in: selectionCatalog(tracks), plane: .superimpose),
+      superimpose.id)
     var settings = CaptionSettings()
     settings.language = .tag(4)
     XCTAssertEqual(settings.language, .tag(4))
@@ -38,23 +53,29 @@ final class CaptionSelectionTests: XCTestCase {
     let english = PlaybackTrack(
       id: .fixture(101), kind: .caption, codec: .b62, captionPlane: .caption, captionSubtitleTag: 1)
     let tracks = [japanese, english]
-    XCTAssertEqual(CaptionSettings().selectedComponent(in: tracks, plane: .caption), japanese.id)
+    XCTAssertEqual(
+      CaptionSettings().selectedComponent(in: selectionCatalog(tracks), plane: .caption),
+      japanese.id)
     var settings = CaptionSettings()
     settings.language = .tag(1)
-    XCTAssertEqual(settings.selectedComponent(in: tracks, plane: .caption), english.id)
+    XCTAssertEqual(
+      settings.selectedComponent(in: selectionCatalog(tracks), plane: .caption), english.id)
     settings.language = .tag(2)
-    XCTAssertNil(settings.selectedComponent(in: tracks, plane: .caption))
+    XCTAssertNil(settings.selectedComponent(in: selectionCatalog(tracks), plane: .caption))
     settings.component = .specified(japanese.id)
-    XCTAssertEqual(settings.selectedComponent(in: tracks, plane: .caption), japanese.id)
+    XCTAssertEqual(
+      settings.selectedComponent(in: selectionCatalog(tracks), plane: .caption), japanese.id)
   }
   func testExplicitMissingComponentDoesNotFallback() {
     let track = PlaybackTrack(
       id: .fixture(100), kind: .caption, codec: .b24, captionPlane: .caption)
     var settings = CaptionSettings()
+    settings.component = .specified(PlaybackTrackID(sourceID: track.id.sourceID, value: 0))
+    XCTAssertNil(settings.selectedComponent(in: selectionCatalog([track]), plane: .caption))
     settings.component = .specified(.fixture(999))
-    XCTAssertNil(settings.selectedComponent(in: [track], plane: .caption))
+    XCTAssertNil(settings.selectedComponent(in: selectionCatalog([track]), plane: .caption))
     settings.component = .specified(track.id)
-    XCTAssertNil(settings.selectedComponent(in: [], plane: .caption))
+    XCTAssertNil(settings.selectedComponent(in: selectionCatalog([]), plane: .caption))
   }
   func testAutomaticComponentUsesFirstMatchingPlaneInCatalogOrder() {
     let first = PlaybackTrack(
@@ -67,10 +88,12 @@ final class CaptionSelectionTests: XCTestCase {
       id: .fixture(103), kind: .video, codec: .mpeg2, captionPlane: .caption)
     let unspecified = PlaybackTrack(id: .fixture(104), kind: .caption, codec: .b24)
     let tracks = [video, unspecified, superimpose, first, second, first]
-    XCTAssertEqual(CaptionSettings().selectedComponent(in: tracks, plane: .caption), first.id)
     XCTAssertEqual(
-      CaptionSettings().selectedComponent(in: tracks, plane: .superimpose), superimpose.id)
-    XCTAssertNil(CaptionSettings().selectedComponent(in: [], plane: .caption))
+      CaptionSettings().selectedComponent(in: selectionCatalog(tracks), plane: .caption), first.id)
+    XCTAssertEqual(
+      CaptionSettings().selectedComponent(in: selectionCatalog(tracks), plane: .superimpose),
+      superimpose.id)
+    XCTAssertNil(CaptionSettings().selectedComponent(in: selectionCatalog([]), plane: .caption))
   }
   func testSpecifiedComponentRequiresFullIDKindAndPlane() {
     let id = PlaybackTrackID.fixture(100)
@@ -84,9 +107,10 @@ final class CaptionSelectionTests: XCTestCase {
       PlaybackTrack(id: foreign, kind: .caption, codec: .b24, captionPlane: .caption),
     ]
     let settings = CaptionSettings(component: .specified(id))
-    XCTAssertNil(settings.selectedComponent(in: rejected, plane: .caption))
+    XCTAssertNil(settings.selectedComponent(in: selectionCatalog(rejected), plane: .caption))
     XCTAssertEqual(
-      settings.selectedComponent(in: rejected + [matching, matching], plane: .caption), id)
+      settings.selectedComponent(
+        in: selectionCatalog(rejected + [matching, matching]), plane: .caption), id)
   }
   func testInvalidTagAndFontSettingsAreRejected() {
     var settings = CaptionSettings()
@@ -133,7 +157,7 @@ extension CaptionSelectionTests {
   func testExplicitMissingLanguageStaysPending() async throws {
     let (timeline, catalog) = try await Self.fixtureTimeline()
     let component = try XCTUnwrap(
-      CaptionSettings().selectedComponent(in: catalog.tracks, plane: .caption))
+      CaptionSettings().selectedComponent(in: catalog, plane: .caption))
     var settings = CaptionSettings()
     settings.language = .tag(4)
     let document = try XCTUnwrap(
@@ -154,7 +178,7 @@ extension CaptionSelectionTests {
   func testMissingInitialPCRDoesNotPoisonLaterSuperimposes() async throws {
     let (timeline, catalog) = try await Self.fixtureTimeline("p5-clock-recovery")
     let component = try XCTUnwrap(
-      CaptionSettings().selectedComponent(in: catalog.tracks, plane: .superimpose))
+      CaptionSettings().selectedComponent(in: catalog, plane: .superimpose))
     let document = try XCTUnwrap(
       timeline.select(
         component: component, plane: .superimpose,
@@ -169,7 +193,7 @@ extension CaptionSelectionTests {
     XCTAssertEqual(timeline.stores.count, 2)
     for plane in [CaptionPlane.caption, .superimpose] {
       let component = try XCTUnwrap(
-        CaptionSettings().selectedComponent(in: catalog.tracks, plane: plane))
+        CaptionSettings().selectedComponent(in: catalog, plane: plane))
       let doc = try XCTUnwrap(
         timeline.select(
           component: component, plane: plane,

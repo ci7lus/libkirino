@@ -470,7 +470,80 @@ static void collector_events_and_atomic_baseline() {
   kirino_broadcast_event_page_release(page);
 }
 
+static void native_event_time_projection() {
+  KirinoBroadcastEventTimeView raw{};
+  raw.kind = KIRINO_BROADCAST_TIME_UTC_JST_MJD;
+  raw.raw_mode = 1;
+  raw.raw_value = (uint64_t{40587} << 24) | 0x090000;
+  auto time = kirino_broadcast_event_time_decode(raw);
+  CHECK_EQ(time.kind, KIRINO_EVENT_TIME_RECORDING_UTC);
+  CHECK(time.time.valid);
+  CHECK_EQ(time.time.value, 0);
+  KirinoEventClock clock{};
+  clock.position = {0, 1, 0, true};
+  clock.utc_lower = {0, 90000, 0, true};
+  clock.source_offset = 200;
+  CHECK_EQ(kirino_broadcast_event_time_eligibility(time, 200, clock, nullptr, false, 0),
+           KIRINO_EVENT_PENDING);
+  clock.recording_utc_bounded = true;
+  CHECK_EQ(kirino_broadcast_event_time_eligibility(time, 201, clock, nullptr, false, 0),
+           KIRINO_EVENT_PENDING);
+  CHECK_EQ(kirino_broadcast_event_time_eligibility(time, 200, clock, nullptr, false, 0),
+           KIRINO_EVENT_DUE);
+  clock.paused = true;
+  CHECK_EQ(kirino_broadcast_event_time_eligibility(time, 200, clock, nullptr, false, 0),
+           KIRINO_EVENT_PENDING);
+  clock.paused = false;
+  KirinoBroadcastEventTimeView relative{};
+  relative.kind = KIRINO_BROADCAST_TIME_RELATIVE;
+  relative.raw_value = 1; // One millisecond after the program origin.
+  auto delay = kirino_broadcast_event_time_decode(relative);
+  CHECK_EQ(delay.kind, KIRINO_EVENT_TIME_RELATIVE);
+  CHECK_EQ(delay.raw_value, 1);
+  clock.program_start_utc = {INT64_MAX - 1, 1, 0, true};
+  clock.utc_lower = {INT64_MAX - 1, 1, 0, true};
+  CHECK_EQ(kirino_broadcast_event_time_eligibility(delay, 200, clock, nullptr, false, 0),
+           KIRINO_EVENT_PENDING);
+  clock.utc_lower.value = INT64_MAX;
+  CHECK_EQ(kirino_broadcast_event_time_eligibility(delay, 200, clock, nullptr, false, 0),
+           KIRINO_EVENT_DUE);
+  time.time = {INT64_MAX, INT32_MAX, 0, true};
+  clock.utc_lower = {INT64_MAX - 1, INT32_MAX, 0, true};
+  CHECK_EQ(kirino_broadcast_event_time_eligibility(time, 200, clock, nullptr, false, 0),
+           KIRINO_EVENT_PENDING);
+  raw.raw_value |= 0x6a;
+  CHECK_EQ(kirino_broadcast_event_time_decode(raw).kind, KIRINO_EVENT_TIME_UNKNOWN);
+  KirinoBroadcastNPTView ref{1, false, (uint64_t{1} << 33) - 100, -100, 1, 1};
+  int64_t value = 0;
+  CHECK_EQ(kirino_broadcast_npt_project(ref, 100, &value), KIRINO_EVENT_DUE);
+  CHECK_EQ(value, 100);
+  ref.npt_reference = INT64_MAX;
+  CHECK_EQ(kirino_broadcast_npt_project(ref, 100, &value), KIRINO_EVENT_UNSUPPORTED);
+  ref.npt_reference = 100;
+  ref.scale_numerator = -1;
+  CHECK_EQ(kirino_broadcast_npt_project(ref, 100, &value), KIRINO_EVENT_DUE);
+  CHECK_EQ(value, -100);
+  KirinoEventTime npt{};
+  npt.kind = KIRINO_EVENT_TIME_NPT;
+  npt.raw_value = (uint64_t{1} << 33) - 100;
+  clock.has_stc = true;
+  clock.stc_90khz = 100;
+  CHECK_EQ(kirino_broadcast_event_time_eligibility(npt, 200, clock, &ref, false, 0),
+           KIRINO_EVENT_DUE);
+  ref.post_discontinuity = true;
+  clock.interval_first_pcr_offset = 200;
+  CHECK_EQ(kirino_broadcast_event_time_eligibility(npt, 200, clock, &ref, true, 200),
+           KIRINO_EVENT_PENDING);
+  clock.interval_first_pcr_offset = 201;
+  CHECK_EQ(kirino_broadcast_event_time_eligibility(npt, 200, clock, &ref, true, 200),
+           KIRINO_EVENT_DUE);
+  ref.post_discontinuity = false;
+  ref.scale_denominator = 0;
+  CHECK_EQ(kirino_broadcast_npt_project(ref, 100, &value), KIRINO_EVENT_UNSUPPORTED);
+}
+
 int main() {
+  native_event_time_projection();
   typed_event_times_and_descriptor_order();
   payload_and_authority_are_independent();
   journal_failure_reasons_are_public();

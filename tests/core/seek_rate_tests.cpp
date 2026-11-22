@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "check.hpp"
+#include "kirino/timing.h"
 #include "timing/seek_rate.hpp"
 #include <iostream>
 #include <limits>
@@ -153,6 +154,90 @@ static void invalidation_without_new_sample() {
   CHECK_EQ(o.snapshot().revision, invalid);
 }
 
+static void plan_recording_seek_from_observed_rate_or_duration() {
+  KirinoRecordingSeekEvidence evidence{};
+  evidence.byte_length = 10000;
+  evidence.origin = {0, 1, 0, true};
+  evidence.anchor_pts = {20, 1, 3, true};
+  evidence.anchor_offset = 2500;
+  evidence.byte_delta = 100;
+  evidence.interval_us = 1000000;
+  evidence.duration = {200, 1, 0, true};
+  evidence.duration_confidence = KIRINO_DURATION_ESTIMATED;
+  CHECK(kirino_recording_seek_available(&evidence));
+
+  KirinoRecordingSeekPlan plan{};
+  KirinoTime requested{15, 1, 0, true};
+  CHECK_EQ(kirino_recording_seek_plan(&evidence, requested, nullptr, &plan), KIRINO_OK);
+  CHECK_EQ(plan.offset, 2000u);
+  const KirinoTime backoff{2, 1, 0, true};
+  CHECK_EQ(kirino_recording_seek_plan(&evidence, requested, &backoff, &plan), KIRINO_OK);
+  CHECK_EQ(plan.offset, 1800u);
+  CHECK_EQ(plan.read_allowance, 400u);
+  const KirinoTime late_start{-8, 1, 0, true};
+  CHECK_EQ(kirino_recording_seek_plan(&evidence, requested, &late_start, &plan), KIRINO_OK);
+  CHECK_EQ(plan.offset, 2800u);
+  CHECK_EQ(plan.read_allowance, 0u);
+
+  CHECK_EQ(kirino_recording_seek_plan(&evidence, {0, 1, 0, true}, nullptr, &plan), KIRINO_OK);
+  CHECK_EQ(plan.offset, 0u);
+  KirinoRecordingByteEstimate estimate{};
+  CHECK_EQ(kirino_recording_seek_estimate(&evidence, 0, &estimate), KIRINO_OK);
+  CHECK_EQ(estimate.offset, 500u);
+  CHECK_EQ(estimate.bytes_per_second, 100.0);
+  CHECK_EQ(kirino_recording_seek_plan(&evidence, {200, 1, 0, true}, nullptr, &plan),
+           KIRINO_INVALID_DATA);
+  CHECK_EQ(kirino_recording_seek_plan(&evidence, {15, 1, 3, true}, nullptr, &plan),
+           KIRINO_INVALID_DATA);
+
+  evidence.timeline_discontinuous = true;
+  CHECK_EQ(kirino_recording_seek_plan(&evidence, requested, nullptr, &plan), KIRINO_OK);
+  CHECK_EQ(plan.offset, 750u);
+  evidence.duration_confidence = KIRINO_DURATION_UNKNOWN;
+  CHECK(!kirino_recording_seek_available(&evidence));
+  CHECK_EQ(kirino_recording_seek_plan(&evidence, requested, nullptr, &plan), KIRINO_UNSUPPORTED);
+}
+
+static void clamp_recording_estimate_before_integer_conversion() {
+  KirinoRecordingSeekEvidence evidence{};
+  evidence.byte_length = uint64_t(INT64_MAX);
+  evidence.duration = {1, 1, 0, true};
+  evidence.duration_confidence = KIRINO_DURATION_CONFIRMED;
+  KirinoRecordingByteEstimate estimate{};
+  CHECK_EQ(kirino_recording_seek_estimate(&evidence, 100, &estimate), KIRINO_OK);
+  CHECK_EQ(estimate.offset, evidence.byte_length - 1);
+  CHECK_EQ(kirino_recording_seek_estimate(&evidence, -1, &estimate), KIRINO_INVALID_DATA);
+  CHECK_EQ(
+      kirino_recording_seek_estimate(&evidence, std::numeric_limits<double>::infinity(), &estimate),
+      KIRINO_INVALID_DATA);
+}
+
+static void retain_recording_time_only_with_matching_evidence() {
+  KirinoRecordingTimeInfo retained{}, observed{};
+  observed.source.value = 7;
+  observed.duration = {30, 1, 0, true};
+  observed.confidence = KIRINO_DURATION_ESTIMATED;
+  observed.known_seek_range = observed.time_seek_supported = true;
+  CHECK_EQ(kirino_recording_time_select_measurement(&retained, observed, true).duration.value, 30);
+  auto continued = kirino_recording_time_continue_measurement(retained, false);
+  CHECK_EQ(continued.duration.value, 30);
+  CHECK(!continued.known_seek_range && !continued.time_seek_supported);
+
+  KirinoRecordingTimeInfo discontinuity{};
+  discontinuity.source = observed.source;
+  discontinuity.media_timeline_discontinuous = true;
+  CHECK(!kirino_recording_time_select_measurement(&retained, discontinuity, true).duration.valid);
+  CHECK(!retained.duration.valid);
+
+  observed.confidence = KIRINO_DURATION_CONFIRMED;
+  CHECK(kirino_recording_time_select_measurement(&retained, observed, true).duration.valid);
+  auto selected = kirino_recording_time_select_measurement(&retained, discontinuity, true);
+  CHECK_EQ(selected.confidence, KIRINO_DURATION_CONFIRMED);
+  CHECK(selected.media_timeline_discontinuous && !selected.known_seek_range);
+  CHECK(!kirino_recording_time_select_measurement(&retained, discontinuity, false).duration.valid);
+  CHECK(!retained.duration.valid);
+}
+
 int main() {
   try {
     measured_rate_and_anchor();
@@ -161,7 +246,10 @@ int main() {
     regressions_and_invalid_data();
     bounded_history();
     invalidation_without_new_sample();
-    std::cout << "seek_rate: 6/6 passed\n";
+    plan_recording_seek_from_observed_rate_or_duration();
+    clamp_recording_estimate_before_integer_conversion();
+    retain_recording_time_only_with_matching_evidence();
+    std::cout << "seek_rate: 9/9 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

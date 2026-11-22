@@ -932,7 +932,7 @@ public actor PlaybackSession {
           [CaptionPlane.caption, .superimpose].filter { plane in
             let settings = captionSettings[plane] ?? CaptionSettings()
             return settings.component == .automatic
-              && settings.selectedComponent(in: catalog.tracks, plane: plane) == nil
+              && settings.selectedComponent(in: catalog, plane: plane) == nil
           })
         if candidate.canUseInlineCaption(
           receipt, at: presentation.clock, withoutComponents: withoutComponents)
@@ -2682,7 +2682,7 @@ public actor PlaybackSession {
     if pipEnabled { await refreshPiPConfiguration() }
     guard scope == captionScope else { return }
     if normalActivity == .active, !holdingFrozen, let catalog {
-      let component = value.selectedComponent(in: catalog.tracks, plane: plane)
+      let component = value.selectedComponent(in: catalog, plane: plane)
       let key = CaptionRequestKey(
         source: catalog.sourceID, observation: catalog.observation, scope: scope,
         epoch: epoch, component: component, plane: plane, output: .normal,
@@ -3354,10 +3354,19 @@ public actor PlaybackSession {
         }
         recoveryDeadline = nil
         var edge = KirinoDVREdgeResult()
+        let tolerance = DVRReturnPolicy.tolerance(
+          videoDuration: selection.has_video ? receipt.identity?.duration.cmTime : nil)
+        var at = current.time.native
+        at.epoch = 0
         try checkDVRResult(
-          kirino_dvr_live_edge(payload.scope.handle, &selection, &edge, nil),
+          kirino_dvr_complete_catch_up(
+            payload.scope.handle, &selection, at,
+            KirinoTime(value: tolerance, timescale: 90000, epoch: 0, valid: true), &edge, nil),
           operation: .returnToLive, stage: .returnToLive)
-        guard edge.reason == KIRINO_DVR_AVAILABLE else {
+        let waitingForEdge =
+          edge.reason == KIRINO_DVR_POSITION_UNAVAILABLE
+          && edge.gap.valid && edge.gap.value < 0
+        guard edge.reason == KIRINO_DVR_AVAILABLE || waitingForEdge else {
           let status = await payload.owner.status()
           try checkDVRReturn(id, operation: operation)
           throw DVRFailure.rejected(
@@ -3365,49 +3374,14 @@ public actor PlaybackSession {
             stage: .returnToLive,
             status: status.dvrID == payload.requested.native.dvr_id ? status : nil)
         }
-        let tolerance = DVRReturnPolicy.tolerance(
-          videoDuration: selection.has_video ? receipt.identity?.duration.cmTime : nil)
-        // Gaps are compared and published in 90 kHz ticks for both transports.
-        let currentTime = current.time.cmTime
-        let gapTime = CMTimeSubtract(DVRPosition(edge.edge).time.cmTime, currentTime)
-        let beginTime = CMTimeSubtract(currentTime, DVRPosition(edge.begin).time.cmTime)
-        let gap = CMTimeConvertScale(gapTime, timescale: 90000, method: .roundTowardZero)
-        let distanceFromBegin = CMTimeConvertScale(
-          beginTime, timescale: 90000, method: .roundTowardZero)
-        guard gap.isNumeric, distanceFromBegin.isNumeric else {
-          throw DVRFailure.rejected(
-            DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE), operation: .returnToLive,
-            stage: .returnToLive)
-        }
         publishDVRReturn(
           id, mode: mode, phase: .catchingUp, requested: requested,
-          current: current, edge: DVRPosition(edge.edge), gap: max(0, gap.value))
-        guard distanceFromBegin.value >= -tolerance else {
-          throw DVRFailure.rejected(
-            DVRReason(KIRINO_DVR_POSITION_EVICTED), operation: .returnToLive, stage: .returnToLive)
-        }
-        if gap.value >= -tolerance && gap.value <= tolerance {
-          let at = current.time
-          try checkDVRResult(
-            kirino_dvr_complete_catch_up(
-              payload.scope.handle, &selection,
-              KirinoTime(value: at.value, timescale: at.timescale, epoch: 0, valid: true),
-              KirinoTime(value: tolerance, timescale: 90000, epoch: 0, valid: true), &edge, nil),
-            operation: .returnToLive, stage: .returnToLive)
-          guard edge.reason == KIRINO_DVR_AVAILABLE else {
-            let status = await payload.owner.status()
-            try checkDVRReturn(id, operation: operation)
-            throw DVRFailure.rejected(
-              DVRReason(edge.reason), operation: .returnToLive,
-              stage: .returnToLive,
-              status: status.dvrID == payload.requested.native.dvr_id ? status : nil)
-          }
-          if edge.completed {
-            finishDVRReturn(id, mode: mode, requested: requested, actual: current)
-            await applyRate()
-            return DVRReturnResult(
-              mode: mode, requested: requested, actual: current, reason: .caughtUp)
-          }
+          current: current, edge: DVRPosition(edge.edge), gap: max(0, edge.gap.value))
+        if edge.completed {
+          finishDVRReturn(id, mode: mode, requested: requested, actual: current)
+          await applyRate()
+          return DVRReturnResult(
+            mode: mode, requested: requested, actual: current, reason: .caughtUp)
         }
         try await Task.sleep(for: .milliseconds(10))
       }

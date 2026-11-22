@@ -88,7 +88,7 @@ extension CaptionGeometryTests {
   func testSameDocumentHasIndependentNormalAndPiPRasters() async throws {
     let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline()
     let id = try XCTUnwrap(
-      CaptionSettings().selectedComponent(in: catalog.tracks, plane: .caption))
+      CaptionSettings().selectedComponent(in: catalog, plane: .caption))
     let doc = try XCTUnwrap(
       timeline.select(
         component: id, plane: .caption, at: PlaybackTime(value: 1500, timescale: 1000),

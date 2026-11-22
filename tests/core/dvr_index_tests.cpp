@@ -481,6 +481,50 @@ void test_future_limit_and_catch_up_completion_are_serialized() {
   }
 }
 
+void test_catch_up_compares_fractional_ticks_and_reports_gap() {
+  auto d = make_dvr(128, 32);
+  Stream s;
+  for (unsigned n = 0; n < 4; ++n) {
+    s.headers();
+    s.pcr(90000 + n * 9000);
+    s.pes(90000 + n * 9000, mpeg2());
+  }
+  size_t used = 0;
+  feed(d, s, used);
+  auto position = d->ts_index()->position(d->ts_index()->points().back());
+  KirinoDVRWindowResult window{};
+  CHECK_EQ(dvr_test::enter_window(d, &position, &window, nullptr), KIRINO_OK);
+  KirinoDVRPlaybackSelection selection{position, true, false, 0x101, 0};
+  KirinoDVREdgeResult edge{};
+  CHECK_EQ(kirino_dvr_live_edge(d, &selection, &edge, nullptr), KIRINO_OK);
+  CHECK_EQ(edge.reason, KIRINO_DVR_AVAILABLE);
+  CHECK(!edge.gap.valid);
+  const auto first = edge.begin.ts.pts90k;
+  const auto last = edge.edge.ts.pts90k;
+  CHECK(last - first > 9000);
+  const KirinoTime tolerance{9000, 90000, 0, true};
+  CHECK_EQ(kirino_dvr_complete_catch_up(d, &selection, {first * 2 - 18001, 180000, 0, true},
+                                        tolerance, &edge, nullptr),
+           KIRINO_OK);
+  CHECK_EQ(edge.reason, KIRINO_DVR_POSITION_EVICTED);
+  CHECK(!edge.completed);
+  CHECK_EQ(kirino_dvr_complete_catch_up(d, &selection, {last * 2 + 18001, 180000, 0, true},
+                                        tolerance, &edge, nullptr),
+           KIRINO_OK);
+  CHECK_EQ(edge.reason, KIRINO_DVR_POSITION_UNAVAILABLE);
+  CHECK(!edge.completed);
+  CHECK(edge.gap.valid);
+  CHECK_EQ(edge.gap.timescale, 90000);
+  CHECK_EQ(edge.gap.value, -9000);
+  CHECK_EQ(kirino_dvr_complete_catch_up(d, &selection, {last - 9000, 90000, 0, true}, tolerance,
+                                        &edge, nullptr),
+           KIRINO_OK);
+  CHECK_EQ(edge.reason, KIRINO_DVR_AVAILABLE);
+  CHECK(edge.completed);
+  CHECK_EQ(edge.gap.value, 9000);
+  kirino_dvr_release(d);
+}
+
 void test_video_rap_retains_original_audio_pce() {
   auto d = make_dvr();
   Stream s;
@@ -990,6 +1034,7 @@ int main() {
     test_selected_edge_requires_both_completed_tracks();
     test_pat_transport_identity_never_reuses_service_or_bootstrap();
     test_future_limit_and_catch_up_completion_are_serialized();
+    test_catch_up_compares_fractional_ticks_and_reports_gap();
     test_video_rap_retains_original_audio_pce();
     test_trim_matches_bootstrap_filter_after_append_and_empty();
     test_active_window_observations_report_latest_completed_pes();
@@ -1002,7 +1047,7 @@ int main() {
     test_periodic_pce_and_video_rap_do_not_drop_completed_pes_receipts();
     test_aac_private_bit_does_not_change_frame_configuration();
     test_aac_large_pes_and_maximum_frames_keep_stream_provenance();
-    std::cout << "dvr_index: 38 passed\n";
+    std::cout << "dvr_index: 39 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

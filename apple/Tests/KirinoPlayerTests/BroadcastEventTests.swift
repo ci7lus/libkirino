@@ -69,18 +69,26 @@ final class BroadcastEventTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(timeline.advance(clock(20)).count, 0)
   }
   func testNPTMappingAndBroadcastTimeAreDistinct() throws {
+    let nptEvent = event(time: .npt((1 << 33) - 100))
+    let scope = BroadcastNPTScope(nptEvent)
     let fixed = BroadcastNPTReference(
       contentID: 0, postDiscontinuity: false, stcReference90kHz: 900000, nptReference: -100,
       scaleNumerator: 0, scaleDenominator: 1)
-    XCTAssertEqual(BroadcastEventProjector.npt(fixed, stc90kHz: 990000), .value(-100))
+    XCTAssertEqual(
+      BroadcastEventProjector.due(nptEvent, clock: clock(11), references: [scope: [0: fixed]]), .due
+    )
     let broken = BroadcastNPTReference(
       contentID: 0, postDiscontinuity: false, stcReference90kHz: 0, nptReference: 0,
       scaleNumerator: 1, scaleDenominator: 0)
-    XCTAssertEqual(BroadcastEventProjector.npt(broken, stc90kHz: 0), .unsupported)
+    XCTAssertEqual(
+      BroadcastEventProjector.due(nptEvent, clock: clock(11), references: [scope: [0: broken]]),
+      .unsupported)
     let discontinuity = BroadcastNPTReference(
       contentID: 0, postDiscontinuity: true, stcReference90kHz: 0, nptReference: 0,
       scaleNumerator: 1, scaleDenominator: 1)
-    XCTAssertEqual(BroadcastEventProjector.npt(discontinuity, stc90kHz: 1), .pending)
+    XCTAssertEqual(
+      BroadcastEventProjector.due(
+        nptEvent, clock: clock(11), references: [scope: [0: discontinuity]]), .pending)
     XCTAssertEqual(
       BroadcastEventProjector.due(
         event(time: .broadcastUTC(.init(value: 1010, timescale: 1))), clock: clock(9),

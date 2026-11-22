@@ -132,7 +132,8 @@ public struct PlaybackCatalog: Sendable, Equatable {
   let mmtService: Bool
   public let revision: UInt64
   public let observation: AcquisitionIdentity
-  public let tracks: [PlaybackTrack]
+  public var tracks: [PlaybackTrack] { selectionInventory.tracks }
+  let selectionInventory: NativeSelectionInventory
   public let capabilities: InputCapabilitySnapshot
   public var sourceID: PlaybackSourceID { capabilities.sourceID }
   public var finite: Bool { capabilities.finite }
@@ -142,10 +143,11 @@ public struct PlaybackCatalog: Sendable, Equatable {
     serviceID: PlaybackServiceID, tracks: [PlaybackTrack],
     capabilities: InputCapabilitySnapshot,
     tsServiceID: UInt16? = nil, mmtService: Bool = false, revision: UInt64 = 1,
-    observation: AcquisitionIdentity? = nil
+    observation: AcquisitionIdentity? = nil,
+    selectionInventory: NativeSelectionInventory? = nil
   ) {
     self.serviceID = serviceID
-    self.tracks = tracks
+    self.selectionInventory = selectionInventory ?? NativeSelectionInventory(tracks)
     self.capabilities = capabilities
     self.tsServiceID = tsServiceID
     self.mmtService = mmtService
@@ -156,8 +158,9 @@ public struct PlaybackCatalog: Sendable, Equatable {
   func updating(capabilities: InputCapabilitySnapshot) -> PlaybackCatalog {
     PlaybackCatalog(
       serviceID: serviceID, tracks: tracks, capabilities: capabilities,
-      tsServiceID: tsServiceID, mmtService: mmtService, revision: revision, observation: observation
-    )
+      tsServiceID: tsServiceID, mmtService: mmtService, revision: revision,
+      observation: observation,
+      selectionInventory: selectionInventory)
   }
 }
 public enum PlaybackFailure: Error, Sendable, Equatable {

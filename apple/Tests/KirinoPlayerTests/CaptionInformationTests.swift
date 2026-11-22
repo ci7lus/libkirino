@@ -32,7 +32,7 @@ final class CaptionInformationTests: XCTestCase, @unchecked Sendable {
   ) async throws -> CaptionRenderResult {
     let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
     let component = try XCTUnwrap(
-      CaptionSettings().selectedComponent(in: catalog.tracks, plane: plane))
+      CaptionSettings().selectedComponent(in: catalog, plane: plane))
     let time = PlaybackTime(value: 3000, timescale: 1000)
     let doc = try XCTUnwrap(
       timeline.select(
@@ -78,7 +78,7 @@ final class CaptionInformationTests: XCTestCase, @unchecked Sendable {
   func testDRCSCanHaveImageWithIncompleteText() async throws {
     let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-drcs")
     let component = try XCTUnwrap(
-      CaptionSettings().selectedComponent(in: catalog.tracks, plane: .caption))
+      CaptionSettings().selectedComponent(in: catalog, plane: .caption))
     let doc = try XCTUnwrap(
       timeline.select(
         component: component, plane: .caption,

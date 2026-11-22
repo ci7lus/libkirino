@@ -649,8 +649,93 @@ static void si_consumer_quotas_do_not_starve_playback_catalog() {
   }
 }
 
+static void selection_rules() {
+  KirinoMediaTrackView reference{};
+  reference.id = {{1}, 42};
+  reference.kind = KIRINO_MEDIA_AUDIO;
+  reference.transport.kind = KIRINO_TRANSPORT_TS;
+  reference.transport.value.ts.transport_stream_id = 7;
+  reference.transport.value.ts.service_id = 100;
+  reference.has_component_tag = true;
+  reference.component_tag = 5;
+  auto candidate = reference;
+  candidate.id = {{2}, 43};
+  auto resolve = [&](KirinoSourceID source, const KirinoMediaTrackView *tracks, size_t count) {
+    return kirino_catalog_resolve_track(&reference, {1}, source, tracks, count);
+  };
+  CHECK_EQ(resolve({2}, &candidate, 1).reason, KIRINO_TRACK_MATCHED);
+  CHECK_EQ(resolve({2}, &candidate, 1).track.value, 43);
+  candidate.id.source.value = 3;
+  CHECK_EQ(resolve({2}, &candidate, 1).reason, KIRINO_TRACK_SERVICE_CHANGED);
+  candidate.id = {{2}, 0};
+  CHECK_EQ(resolve({2}, &candidate, 1).reason, KIRINO_TRACK_SERVICE_CHANGED);
+  candidate.id = {{2}, 43};
+  reference.id.value = 0;
+  CHECK_EQ(resolve({2}, &candidate, 1).reason, KIRINO_TRACK_MISSING_IDENTITY);
+  reference.id.value = 42;
+  CHECK_EQ(resolve({1}, &candidate, 1).reason, KIRINO_TRACK_MISSING);
+  candidate.id = reference.id;
+  CHECK_EQ(resolve({1}, &candidate, 1).reason, KIRINO_TRACK_MATCHED);
+  reference.id.source.value = 0;
+  candidate.id = reference.id;
+  CHECK_EQ(resolve({1}, &candidate, 1).reason, KIRINO_TRACK_MATCHED);
+  CHECK_EQ(resolve({1}, &candidate, 1).track.source.value, 0);
+  CHECK_EQ(resolve({1}, &candidate, 1).track.value, 42);
+  candidate.kind = KIRINO_MEDIA_VIDEO;
+  CHECK_EQ(resolve({1}, &candidate, 1).reason, KIRINO_TRACK_MISSING);
+  candidate.kind = reference.kind;
+  candidate.id.source.value = 1;
+  CHECK_EQ(resolve({1}, &candidate, 1).reason, KIRINO_TRACK_MISSING);
+  reference.id.source.value = 1;
+  candidate.id = {{2}, 43};
+  KirinoMediaTrackView duplicate[] = {candidate, candidate};
+  CHECK_EQ(resolve({2}, duplicate, 2).reason, KIRINO_TRACK_AMBIGUOUS_IDENTITY);
+  candidate.component_tag = 6;
+  CHECK_EQ(resolve({2}, &candidate, 1).reason, KIRINO_TRACK_MISSING);
+  reference.has_component_tag = false;
+  CHECK_EQ(resolve({2}, &candidate, 1).reason, KIRINO_TRACK_MISSING_IDENTITY);
+  candidate.transport.value.ts.service_id = 101;
+  CHECK_EQ(resolve({2}, &candidate, 1).reason, KIRINO_TRACK_SERVICE_CHANGED);
+  reference.transport.kind = KIRINO_TRANSPORT_MMT;
+  CHECK_EQ(resolve({2}, &candidate, 1).reason, KIRINO_TRACK_MISSING_IDENTITY);
+  reference.transport.kind = KIRINO_TRANSPORT_TS;
+  reference.has_component_tag = true;
+  reference.transport.value.ts.has_original_network_id = true;
+  reference.transport.value.ts.original_network_id = 9;
+  candidate.transport.value.ts.service_id = 100;
+  CHECK_EQ(resolve({2}, &candidate, 1).reason, KIRINO_TRACK_SERVICE_CHANGED);
+  candidate.transport.value.ts.has_original_network_id = true;
+  candidate.transport.value.ts.original_network_id = 9;
+  candidate.component_tag = 5;
+  CHECK_EQ(resolve({2}, &candidate, 1).reason, KIRINO_TRACK_MATCHED);
+
+  KirinoMediaTrackView captions[3]{};
+  for (size_t n = 0; n < 3; ++n) {
+    captions[n].id = {{2}, n + 1};
+    captions[n].kind = KIRINO_MEDIA_CAPTION;
+    captions[n].caption_plane = KIRINO_CAPTION_PLANE_CAPTION;
+  }
+  captions[1].has_caption_subtitle_tag = true;
+  captions[1].caption_subtitle_tag = 2;
+  captions[2].has_caption_subtitle_tag = true;
+  captions[2].caption_subtitle_tag = 1;
+  auto select = [&](KirinoTrackID specified, bool language, uint8_t tag) {
+    return kirino_catalog_select_caption(captions, 3, KIRINO_CAPTION_PLANE_CAPTION, specified,
+                                         language, tag);
+  };
+  CHECK_EQ(select({}, false, 0).value, 1);
+  CHECK_EQ(select({}, true, 1).value, 3);
+  CHECK_EQ(select({}, true, 7).value, 0);
+  CHECK_EQ(select(captions[0].id, true, 7).value, 1);
+  captions[0].caption_plane = KIRINO_CAPTION_PLANE_SUPERIMPOSE;
+  CHECK_EQ(select(captions[0].id, false, 0).value, 0);
+  captions[1].has_caption_subtitle_tag = captions[2].has_caption_subtitle_tag = false;
+  CHECK_EQ(select({}, true, 7).value, 2);
+}
+
 int main() {
   try {
+    selection_rules();
     dual_mono_pce_headers();
     canonical_ts_selection_reacquires_its_own_program();
     selected_ts_readiness_ignores_an_unrelated_partial_pmt();

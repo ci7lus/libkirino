@@ -365,6 +365,7 @@ find_package(aribcaption CONFIG REQUIRED PATHS "${KIRINO_DEPS_PREFIX}/lib/cmake/
 add_library(kirino_core ${KIRINO_LIBRARY_TYPE}
   core/src/analysis/media_inspector.cpp core/src/timing/duration_probe.cpp core/src/timing/seek_rate.cpp core/src/api/demux_api.cpp core/src/api/decode_api.cpp core/src/api/caption_api.cpp core/src/catalog/media_catalog.cpp core/src/io/source.cpp core/src/demux/byte_seek.cpp core/src/demux/ffmpeg_demux.cpp core/src/demux/run_binding.cpp core/src/decode/video_decoder.cpp core/src/decode/audio_decoder.cpp core/src/decode/multichannel_audio.cpp core/src/commercial/silence.cpp core/src/commercial/grid_walk.cpp core/src/commercial/probe.cpp core/src/api/commercial_api.cpp)
 target_include_directories(kirino_core PUBLIC core/include PRIVATE core/src)
+target_sources(kirino_core PRIVATE core/src/timing/recording_seek.cpp core/src/timing/recording_time.cpp)
 target_sources(kirino_core PRIVATE core/src/commercial/scene.cpp core/src/commercial/end_marker.cpp)
 target_sources(kirino_core PRIVATE core/src/decode/video_budget.cpp core/src/decode/video_storage.cpp)
 target_sources(kirino_core PRIVATE core/src/mmt/initialization.cpp core/src/mmt/hevc_format.cpp core/src/mmt/latm.cpp core/src/mmt/index.cpp core/src/mmt/resume.cpp core/src/mmt/duration.cpp core/src/caption/caption_stream.cpp core/src/caption/caption_renderer.cpp core/src/caption/caption_snapshot.cpp core/src/caption/caption_timing.cpp core/src/demux/header_inspection.cpp core/src/demux/mmt_demux.cpp)

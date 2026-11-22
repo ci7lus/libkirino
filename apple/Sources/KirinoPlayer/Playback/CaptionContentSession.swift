@@ -71,7 +71,7 @@ struct FrozenCaptionContent: Sendable {
         let tag: UInt8? = if case .tag(let tag) = config.language { tag } else { nil }
         return .init(
           state: .pending,
-          component: catalog.flatMap { config.selectedComponent(in: $0.tracks, plane: plane) },
+          component: catalog.flatMap { config.selectedComponent(in: $0, plane: plane) },
           languageTag: tag, selectionRevision: revisions[plane] ?? 0)
       }
       return .init(

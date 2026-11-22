@@ -52,6 +52,46 @@ typedef struct {
   KirinoStatus probe_status;
 } KirinoRecordingTimeInfo;
 
+/* Merge a measurement with the latest acquisition's continuity and seek
+ * evidence. Zero-initialize retained before an unrelated observation. */
+KirinoRecordingTimeInfo kirino_recording_time_select_measurement(KirinoRecordingTimeInfo *retained,
+                                                                 KirinoRecordingTimeInfo current,
+                                                                 bool source_consistent);
+/* Continue a retained measurement when the reopened reader has no own
+ * measurement and shares the same timeline. */
+KirinoRecordingTimeInfo kirino_recording_time_continue_measurement(KirinoRecordingTimeInfo retained,
+                                                                   bool time_seek_supported);
+
+typedef struct {
+  uint64_t byte_length, byte_delta, interval_us;
+  int64_t anchor_offset;
+  KirinoTime anchor_pts, origin, duration;
+  KirinoDurationConfidence duration_confidence;
+  bool timeline_discontinuous;
+} KirinoRecordingSeekEvidence;
+
+typedef struct {
+  uint64_t offset, read_allowance;
+} KirinoRecordingSeekPlan;
+
+typedef struct {
+  uint64_t offset;
+  double bytes_per_second;
+} KirinoRecordingByteEstimate;
+
+/* The caller supplies an anchor and rate qualified for the current scope.
+ * Invalid or discontinuous local evidence falls back to a measured duration. */
+bool kirino_recording_seek_available(const KirinoRecordingSeekEvidence *);
+/* Seeks accept elapsed times in epoch zero, before any known duration.
+ * With a backoff, the offset starts that much earlier and the allowance
+ * covers the estimated span to the corresponding later position. */
+KirinoStatus kirino_recording_seek_plan(const KirinoRecordingSeekEvidence *, KirinoTime elapsed,
+                                        const KirinoTime *backoff, KirinoRecordingSeekPlan *);
+/* Estimates a point for an independent byte reader, clamped to the input.
+ * Elapsed zero is estimated from the evidence just like any other point. */
+KirinoStatus kirino_recording_seek_estimate(const KirinoRecordingSeekEvidence *,
+                                            double elapsed_seconds, KirinoRecordingByteEstimate *);
+
 /* Shared bounded acquisition policy. Byte counts include supported TS framing;
  * callback budget includes header rereads, separately from endpoint windows. */
 enum {

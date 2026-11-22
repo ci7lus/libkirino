@@ -276,7 +276,7 @@ actor CaptionCoordinator {
       timeline: timeline, catalog: catalog, time: time, scope: scope, output: output)
     for plane in [CaptionPlane.caption, .superimpose] {
       let config = configurations[plane] ?? Configuration()
-      let component = config.settings.selectedComponent(in: catalog.tracks, plane: plane)
+      let component = config.settings.selectedComponent(in: catalog, plane: plane)
       var document: CaptionDocument?
       var failure: CaptionFailure?
       do {
@@ -515,7 +515,7 @@ extension CaptionCoordinator {
     let time = identity.pts
     let results = [CaptionPlane.caption, .superimpose].map { plane in
       let config = configurations[plane] ?? Configuration()
-      let component = config.settings.selectedComponent(in: catalog.tracks, plane: plane)
+      let component = config.settings.selectedComponent(in: catalog, plane: plane)
       var document: CaptionDocument?
       var failure: CaptionFailure?
       do {

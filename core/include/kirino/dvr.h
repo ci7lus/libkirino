@@ -289,6 +289,10 @@ typedef struct {
   KirinoDVRReason reason;
   KirinoDVRPosition begin, edge;
   bool completed;
+  /* Live edge minus current, truncated to 90 kHz for progress reporting.
+   * Valid after a position comparison, including when current is ahead.
+   * A plain live-edge query leaves it invalid. */
+  KirinoTime gap;
 } KirinoDVREdgeResult;
 
 KirinoStatus kirino_remote_cache_create(KirinoSourceIdentity *, uint64_t past_bytes,

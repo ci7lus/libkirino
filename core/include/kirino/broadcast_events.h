@@ -180,6 +180,48 @@ typedef struct {
   int16_t scale_numerator, scale_denominator;
 } KirinoBroadcastNPTView;
 
+/* Pure TS event-time decoding and presentation eligibility. Times use exact
+   rational arithmetic; invalid clock values remain pending. */
+typedef enum {
+  KIRINO_EVENT_TIME_IMMEDIATE,
+  KIRINO_EVENT_TIME_RECORDING_POSITION,
+  KIRINO_EVENT_TIME_RECORDING_UTC,
+  KIRINO_EVENT_TIME_BROADCAST_UTC,
+  KIRINO_EVENT_TIME_NPT,
+  KIRINO_EVENT_TIME_RELATIVE,
+  KIRINO_EVENT_TIME_UNKNOWN
+} KirinoEventTimeKind;
+
+typedef struct {
+  KirinoEventTimeKind kind;
+  KirinoTime time;
+  uint64_t raw_value;
+  uint8_t raw_mode;
+} KirinoEventTime;
+
+typedef enum {
+  KIRINO_EVENT_PENDING,
+  KIRINO_EVENT_DUE,
+  KIRINO_EVENT_UNSUPPORTED
+} KirinoEventEligibility;
+
+typedef struct {
+  KirinoTime position, recording_position, utc_lower, program_start_utc;
+  uint64_t source_offset, interval_first_pcr_offset, stc_90khz;
+  bool paused, recording_utc_bounded, has_stc;
+} KirinoEventClock;
+
+KirinoEventTime kirino_broadcast_event_time_decode(KirinoBroadcastEventTimeView);
+/* DUE denotes a successfully projected value; pending/unsupported leave the
+   output untouched. Scope and active presentation epochs belong to the caller. */
+KirinoEventEligibility kirino_broadcast_npt_project(KirinoBroadcastNPTView, uint64_t stc_90khz,
+                                                    int64_t *value);
+KirinoEventEligibility
+kirino_broadcast_event_time_eligibility(KirinoEventTime, uint64_t completion_source_offset,
+                                        KirinoEventClock, const KirinoBroadcastNPTView *,
+                                        bool has_reference_completion_offset,
+                                        uint64_t reference_completion_offset);
+
 typedef struct {
   KirinoBroadcastEventKind kind;
   KirinoBroadcastStamp stamp;

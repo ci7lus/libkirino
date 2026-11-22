@@ -112,6 +112,37 @@ typedef struct {
   size_t track_count;
 } KirinoMediaCatalogView;
 
+typedef enum {
+  KIRINO_TRACK_MATCHED,
+  KIRINO_TRACK_MISSING,
+  KIRINO_TRACK_MISSING_IDENTITY,
+  KIRINO_TRACK_AMBIGUOUS_IDENTITY,
+  KIRINO_TRACK_SERVICE_CHANGED
+} KirinoTrackMatchReason;
+
+typedef struct {
+  KirinoTrackID track; /* Zero unless matched. */
+  KirinoTrackMatchReason reason;
+} KirinoTrackMatch;
+
+/* Pure selection over an ordered, selected-service inventory. No ownership is
+ * transferred. A null inventory is valid only when count is zero.
+ * Source scope is passed separately from the opaque track ID; synthetic IDs
+ * may carry a zero source. Same-source selection uses the complete ID.
+ * Across sources only TS
+ * service identity and a unique component tag re-identify a track; an absent
+ * reference ONID permits any ONID. The reference need not remain in inventory. */
+KirinoTrackMatch kirino_catalog_resolve_track(const KirinoMediaTrackView *reference,
+                                              KirinoSourceID reference_source,
+                                              KirinoSourceID current_source,
+                                              const KirinoMediaTrackView *tracks, size_t count);
+/* A zero specified ID requests the first component in inventory order.
+ * When any component in the plane declares a B62 subtitle tag, an explicit
+ * language selects that asset; B24 language selection remains inside its store.
+ * Returns zero when no component matches. */
+KirinoTrackID kirino_catalog_select_caption(const KirinoMediaTrackView *tracks, size_t count,
+                                            KirinoCaptionPlane plane, KirinoTrackID specified,
+                                            bool has_language_tag, uint8_t language_tag);
 /* Owned immutable views, independent of producer and future revisions.
  * IDs are opaque, nonzero and scoped to their source; zero is invalid. */
 const KirinoMediaCatalogView *kirino_media_catalog_view(const KirinoMediaCatalog *);

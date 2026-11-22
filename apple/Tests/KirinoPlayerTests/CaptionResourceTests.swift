@@ -12,7 +12,7 @@ final class CaptionResourceTests: XCTestCase, @unchecked Sendable {
     let budget = try XCTUnwrap(CaptionBudget(limits: PlaybackLimits(maxCaptionImages: 1)))
     let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline(budget: budget)
     let component = try XCTUnwrap(
-      CaptionSettings().selectedComponent(in: catalog.tracks, plane: .caption))
+      CaptionSettings().selectedComponent(in: catalog, plane: .caption))
     let doc = try XCTUnwrap(
       timeline.select(
         component: component, plane: .caption,
@@ -120,7 +120,7 @@ extension CaptionResourceTests {
     let budget = try XCTUnwrap(CaptionBudget(limits: PlaybackLimits(maxCaptionImages: 1)))
     let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline(budget: budget)
     let id = try XCTUnwrap(
-      CaptionSettings().selectedComponent(in: catalog.tracks, plane: .caption))
+      CaptionSettings().selectedComponent(in: catalog, plane: .caption))
     let time = PlaybackTime(value: 3000, timescale: 1000)
     let doc = try XCTUnwrap(
       timeline.select(
@@ -415,7 +415,7 @@ extension CaptionResourceTests {
     let time = PlaybackTime(value: 3000, timescale: 1000)
     let scope = CaptionScope(generation: 1, revision: 1)
     let component = try XCTUnwrap(
-      CaptionSettings().selectedComponent(in: catalog.tracks, plane: .caption))
+      CaptionSettings().selectedComponent(in: catalog, plane: .caption))
     let doc = try XCTUnwrap(
       timeline.select(
         component: component, plane: .caption, at: time, settings: .init(), revision: 0))
@@ -470,7 +470,7 @@ extension CaptionResourceTests {
     let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("group2-captions")
     for plane in [CaptionPlane.caption, .superimpose] {
       let component = try XCTUnwrap(
-        CaptionSettings().selectedComponent(in: catalog.tracks, plane: plane))
+        CaptionSettings().selectedComponent(in: catalog, plane: plane))
       for tag: UInt8 in [0, 1] {
         let doc = try XCTUnwrap(
           timeline.select(

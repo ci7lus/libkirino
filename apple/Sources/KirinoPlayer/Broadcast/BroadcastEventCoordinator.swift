@@ -3,20 +3,14 @@ import Foundation
 import KirinoAppleBridge
 
 private func eventTime(_ value: KirinoBroadcastEventTimeView) -> BroadcastEventTime {
-  let raw = value.raw_value
-  switch value.kind {
-  case KIRINO_BROADCAST_TIME_IMMEDIATE: return .immediate
-  case KIRINO_BROADCAST_TIME_NPT:
-    return .npt(raw)
-  case KIRINO_BROADCAST_TIME_UTC_JST_MJD:
-    func bcd(_ n: UInt64) -> Int64 { Int64((n >> 4 & 15) * 10 + (n & 15)) }
-    let seconds =
-      (Int64(raw >> 24) - 40587) * 86400 + bcd(raw >> 16) * 3600 + bcd(raw >> 8) * 60
-      + bcd(raw) - 9 * 3600
-    let time = PlaybackTime(value: seconds, timescale: 1)
-    return value.raw_mode == 1 ? .recordingUTC(time) : .broadcastUTC(time)
-  case KIRINO_BROADCAST_TIME_RELATIVE: return .relative(raw: raw)
-  default: return .unknown(mode: value.raw_mode, raw: raw)
+  let decoded = kirino_broadcast_event_time_decode(value)
+  switch decoded.kind {
+  case KIRINO_EVENT_TIME_IMMEDIATE: return .immediate
+  case KIRINO_EVENT_TIME_NPT: return .npt(decoded.raw_value)
+  case KIRINO_EVENT_TIME_RECORDING_UTC: return .recordingUTC(PlaybackTime(decoded.time))
+  case KIRINO_EVENT_TIME_BROADCAST_UTC: return .broadcastUTC(PlaybackTime(decoded.time))
+  case KIRINO_EVENT_TIME_RELATIVE: return .relative(raw: decoded.raw_value)
+  default: return .unknown(mode: decoded.raw_mode, raw: decoded.raw_value)
   }
 }
 private func convertEvent(_ value: KirinoBroadcastEventView, storage: InformationStorage)

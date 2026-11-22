@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-import CoreMedia
 import Foundation
 import KirinoAppleBridge
 
@@ -124,85 +123,70 @@ struct BroadcastNPTScope: Hashable {
   }
 }
 enum BroadcastEventProjector {
-  enum NPTValue: Equatable {
-    case value(Int64)
-    case pending
-    case unsupported
-  }
   enum Eligibility: Equatable { case due, pending, unsupported }
-  static func npt(_ ref: BroadcastNPTReference, stc90kHz: UInt64) -> NPTValue {
-    guard !ref.postDiscontinuity else { return .pending }
-    guard ref.scaleDenominator != 0 else { return .unsupported }
-    let modulus: Int64 = 1 << 33
-    var delta = Int64(stc90kHz & UInt64(modulus - 1)) - Int64(ref.stcReference90kHz)
-    if delta > modulus / 2 { delta -= modulus }
-    if delta < -modulus / 2 { delta += modulus }
-    let scaled = delta * Int64(ref.scaleNumerator) / Int64(ref.scaleDenominator)
-    let (value, overflow) = ref.nptReference.addingReportingOverflow(scaled)
-    return overflow ? .unsupported : .value(value)
-  }
-  static func reached(_ target: PlaybackTime, _ current: PlaybackTime) -> Eligibility {
-    guard target.valid, current.valid else { return .pending }
-    return CMTimeCompare(current.cmTime, target.cmTime) >= 0 ? .due : .pending
+  private static func native(_ ref: BroadcastNPTReference) -> KirinoBroadcastNPTView {
+    KirinoBroadcastNPTView(
+      content_id: ref.contentID, post_discontinuity: ref.postDiscontinuity,
+      stc_reference_90khz: ref.stcReference90kHz, npt_reference: ref.nptReference,
+      scale_numerator: ref.scaleNumerator, scale_denominator: ref.scaleDenominator)
   }
   static func due(
     _ event: ObservedBroadcastEvent, clock: BroadcastPresentationClock,
     references: [BroadcastNPTScope: [UInt8: BroadcastNPTReference]]
   ) -> Eligibility {
-    guard !clock.paused, clock.position.valid, event.observation == clock.observation,
-      event.service == clock.service, clock.sourceOffset >= event.completionSourceOffset
-    else { return .pending }
-    switch event.time {
-    case .immediate: return .due
-    case .recordingPosition(let target): return reached(target, clock.recordingPosition)
-    case .recordingUTC(let target):
-      guard clock.recordingStart.precision == .bounded, clock.utcLower.valid else {
-        return .pending
-      }
-      return reached(target, clock.utcLower)
-    case .broadcastUTC(let target): return reached(target, clock.utcLower)
-    case .npt(let target):
-      guard let stc = clock.stc90kHz, let values = references[BroadcastNPTScope(event)],
-        values.count == 1, let observedReference = values.values.first
-      else { return .pending }
-      let ref: BroadcastNPTReference
-      if observedReference.postDiscontinuity,
-        let offset = observedReference.completionSourceOffset,
-        clock.intervalFirstPCROffset > offset
-      {
-        ref = BroadcastNPTReference(
-          contentID: observedReference.contentID, postDiscontinuity: false,
-          stcReference90kHz: observedReference.stcReference90kHz,
-          nptReference: observedReference.nptReference,
-          scaleNumerator: observedReference.scaleNumerator,
-          scaleDenominator: observedReference.scaleDenominator)
-      } else {
-        ref = observedReference
-      }
-      switch npt(ref, stc90kHz: stc) {
-      case .value(let value):
-        let modulus: Int64 = 1 << 33
-        var delta = (value & (modulus - 1)) - Int64(target)
-        if delta > modulus / 2 { delta -= modulus }
-        if delta < -modulus / 2 { delta += modulus }
-        let descending = Int32(ref.scaleNumerator) * Int32(ref.scaleDenominator) < 0
-        return (descending ? delta <= 0 : delta >= 0) ? .due : .pending
-      case .pending: return .pending
-      case .unsupported: return .unsupported
-      }
-    case .relative(let raw):
-      guard clock.programStartUTC.valid else { return .pending }
-      func bcd(_ n: UInt64) -> Int64 { Int64((n >> 4 & 15) * 10 + (n & 15)) }
-      let milliseconds =
-        (bcd(raw >> 28) * 3600 + bcd(raw >> 20) * 60 + bcd(raw >> 12)) * 1000
-        + Int64((raw >> 8 & 15) * 100 + (raw >> 4 & 15) * 10 + (raw & 15))
-      let target = PlaybackTime(
-        CMTimeAdd(
-          clock.programStartUTC.cmTime, CMTime(value: milliseconds, timescale: 1000)),
-        epoch: 0)
-      return reached(target, clock.utcLower)
-    case .unknown: return .pending
+    guard event.observation == clock.observation, event.service == clock.service else {
+      return .pending
     }
+    var time = KirinoEventTime()
+    switch event.time {
+    case .immediate: time.kind = KIRINO_EVENT_TIME_IMMEDIATE
+    case .recordingPosition(let target):
+      time.kind = KIRINO_EVENT_TIME_RECORDING_POSITION
+      time.time = target.native
+    case .recordingUTC(let target):
+      time.kind = KIRINO_EVENT_TIME_RECORDING_UTC
+      time.time = target.native
+    case .broadcastUTC(let target):
+      time.kind = KIRINO_EVENT_TIME_BROADCAST_UTC
+      time.time = target.native
+    case .npt(let raw):
+      time.kind = KIRINO_EVENT_TIME_NPT
+      time.raw_value = raw
+    case .relative(let raw):
+      var rawTime = KirinoBroadcastEventTimeView()
+      rawTime.kind = KIRINO_BROADCAST_TIME_RELATIVE
+      rawTime.raw_mode = 3
+      rawTime.raw_value = raw
+      time = kirino_broadcast_event_time_decode(rawTime)
+    case .unknown(let mode, let raw):
+      time.kind = KIRINO_EVENT_TIME_UNKNOWN
+      time.raw_mode = mode
+      time.raw_value = raw
+    }
+    let evidence = KirinoEventClock(
+      position: clock.position.native, recording_position: clock.recordingPosition.native,
+      utc_lower: clock.utcLower.native, program_start_utc: clock.programStartUTC.native,
+      source_offset: clock.sourceOffset, interval_first_pcr_offset: clock.intervalFirstPCROffset,
+      stc_90khz: clock.stc90kHz ?? 0, paused: clock.paused,
+      recording_utc_bounded: clock.recordingStart.precision == .bounded,
+      has_stc: clock.stc90kHz != nil)
+    let values = references[BroadcastNPTScope(event)]
+    let reference = values?.count == 1 ? values?.values.first : nil
+    func project(_ pointer: UnsafePointer<KirinoBroadcastNPTView>?) -> Eligibility {
+      switch kirino_broadcast_event_time_eligibility(
+        time, event.completionSourceOffset, evidence, pointer,
+        reference?.completionSourceOffset != nil, reference?.completionSourceOffset ?? 0)
+      {
+      case KIRINO_EVENT_DUE: return .due
+      case KIRINO_EVENT_UNSUPPORTED: return .unsupported
+      default: return .pending
+      }
+    }
+    if let reference {
+      var value = native(reference)
+      return withUnsafePointer(to: &value) { project($0) }
+    }
+    return project(nil)
   }
 }
 struct BroadcastEventTimeline {

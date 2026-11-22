@@ -79,6 +79,7 @@ actor PiPVideoBranch {
     let results: [CaptionRenderResult]
     let selection: UInt64
     let stationary: Bool
+    let captionsEnabled: Bool
     var surface: UInt32? {
       CMSampleBufferGetImageBuffer(video.sample)
         .flatMap { CVPixelBufferGetIOSurface($0)?.takeUnretainedValue() }
@@ -105,6 +106,7 @@ actor PiPVideoBranch {
   private var history: [Frame] = []
   private var frozen: Frame?
   private var frozenCaption: AppliedCaptionSnapshot?
+  private var frozenStamp: VideoObservationStamp?
   private var nativeTarget: CaptionTarget?
   private var lastOffered: VideoSampleIdentity?
   private var confirmed: PresentationIdentity?
@@ -474,9 +476,13 @@ actor PiPVideoBranch {
   var hasFrozen: Bool { frozen != nil }
   func reset() async { await clear() }
   func freeze() async {
-    guard let (frame, _) = await observedFrame() else { return }
+    let token = revision
+    guard let (frame, observed) = await observedFrame(), token == revision else { return }
     frozen = frame
-    frozenCaption = await confirm(frame)
+    frozenStamp = observed.stamp
+    let receipt = await confirm(frame)
+    guard token == revision, frozen?.video.identity == frame.video.identity else { return }
+    frozenCaption = receipt
   }
   func configurationChanged() async {
     await clear()
@@ -508,6 +514,7 @@ actor PiPVideoBranch {
     if !preservingFrozen {
       frozen = nil
       frozenCaption = nil
+      frozenStamp = nil
     }
     lastFailure = nil
     planning = nil
@@ -619,7 +626,8 @@ actor PiPVideoBranch {
         video: CompositedVideo(
           sample: sample, identity: job.identity, captions: receipt, gpuSeconds: nil,
           textures: []),
-        results: job.plan.results, selection: job.selection, stationary: job.stationary)
+        results: job.plan.results, selection: job.selection, stationary: job.stationary,
+        captionsEnabled: false)
       await pump()
     } catch {
       if token == revision { lastFailure = Self.failure(error) }
@@ -791,7 +799,7 @@ actor PiPVideoBranch {
             frame: Frame(
               source: source, clockProof: job.clockProof, formatID: job.formatID, video: video,
               results: results,
-              selection: job.selection, stationary: job.stationary
+              selection: job.selection, stationary: job.stationary, captionsEnabled: true
             ))
         } catch {
           if let tracedActivation {
@@ -840,7 +848,7 @@ actor PiPVideoBranch {
     guard rendererRecovery == nil, active, !pumping else { return }
     pumping = true
     defer { pumping = false }
-    if let (frame, _) = await observedFrame() {
+    if let (frame, observed) = await observedFrame() {
       seed = nil
       seedResetStamp = nil
       seedProof = nil
@@ -850,7 +858,10 @@ actor PiPVideoBranch {
       seedStationary = false
       displayedSurface = frame.surface
       let receipt = await confirm(frame)
-      if frozen?.video.identity == frame.video.identity { frozenCaption = receipt }
+      if frozen?.video.identity == frame.video.identity {
+        frozenCaption = receipt
+        frozenStamp = observed.stamp
+      }
       let pts = frame.video.identity.pts.cmTime
       history.removeAll { CMTimeCompare($0.video.identity.pts.cmTime, pts) < 0 }
     }
@@ -905,6 +916,7 @@ actor PiPVideoBranch {
         lastEnqueued = frame.video.identity.pts.cmTime
         submittedEnd = end
         history.append(frame)
+        frozenStamp = nil
         if frame.stationary {
           frozen = frame
           frozenCaption = nil
@@ -1006,6 +1018,87 @@ actor PiPVideoBranch {
       ObservedVideo(
         pixelBuffer: pixel, sample: frame.video.sample,
         identity: frame.video.identity, output: .pictureInPicture, stamp: observed.stamp))
+  }
+
+  var captureRevision: UInt64 { revision }
+
+  func capture(
+    _ request: ImageCaptureRequest, scope: PresentationScope, nativeEpoch: UInt64?,
+    track: PlaybackTrackID?, selection: UInt64
+  ) async throws -> (ImageCaptureCandidate, UInt64) {
+    let token = revision
+    guard active, rendererRecovery == nil else {
+      throw ImageCaptureFailure.unavailable(.outputUnavailable)
+    }
+    let observed = await output.observePresentation(output: .pictureInPicture)
+    guard token == revision, active else { throw ImageCaptureFailure.stale }
+    guard !observed.failed else { throw ImageCaptureFailure.unavailable(.outputUnavailable) }
+    func current(_ frame: Frame) -> Bool {
+      let identity = frame.video.identity
+      return identity.scope == scope && identity.nativeEpoch == nativeEpoch
+        && identity.trackID == track && frame.selection == selection
+    }
+    if let frozen, let frozenStamp, frozen.video.identity.scope.sourceID == scope.sourceID,
+      track == nil || frozen.video.identity.trackID == track, frozen.selection == selection,
+      observed.surfaceID == nil || observed.surfaceID == frozen.surface
+    {
+      return (
+        captureCandidate(
+          frozen, stamp: frozenStamp, evidence: .frozen,
+          includeCaptions: request.includeCaptions), token
+      )
+    }
+    let frames = history.filter(current)
+    if let surface = observed.surfaceID {
+      let matching = frames.filter { $0.surface == surface }
+      if matching.count == 1, let frame = matching.first {
+        return (
+          captureCandidate(
+            frame, stamp: observed.stamp, evidence: .renderer,
+            includeCaptions: request.includeCaptions), token
+        )
+      }
+    }
+    if request.framePolicy == .currentPlaybackFrame {
+      let matching = frames.filter {
+        let identity = $0.video.identity
+        return DisplayObservation.covers(
+          observed.clock, pts: identity.pts.cmTime,
+          duration: identity.duration.cmTime)
+      }
+      guard matching.count <= 1 else { throw ImageCaptureFailure.unavailable(.ambiguousSample) }
+      if let frame = matching.first {
+        let clock = PlaybackTime(observed.clock, epoch: scope.epoch)
+        return (
+          captureCandidate(
+            frame, stamp: observed.stamp, evidence: .playbackClock(clock),
+            includeCaptions: request.includeCaptions), token
+        )
+      }
+    }
+    if observed.surfaceID != nil { throw ImageCaptureFailure.unavailable(.ambiguousSample) }
+    throw ImageCaptureFailure.unavailable(
+      observed.rate == 0 ? .noDisplayedVideo : .runningObservationUnavailable)
+  }
+
+  private func captureCandidate(
+    _ frame: Frame, stamp: VideoObservationStamp,
+    evidence: ImageCaptureFrameEvidence, includeCaptions: Bool
+  ) -> ImageCaptureCandidate {
+    let source = frame.source
+    var candidate = ImageCaptureCandidate(
+      video: ObservedVideo(
+        pixelBuffer: source.pixelBuffer,
+        sample: source.sample, identity: frame.video.identity, output: .pictureInPicture,
+        stamp: stamp, evidence: evidence))
+    if includeCaptions {
+      if frame.captionsEnabled {
+        candidate.useCaption(frame.video.captions, stamp: stamp)
+      } else {
+        candidate.captionStatus = .absent
+      }
+    }
+    return candidate
   }
   func captionReceipt(scope: CaptionScope) async -> (caption: AppliedCaptionSnapshot?, frozen: Bool)
   {

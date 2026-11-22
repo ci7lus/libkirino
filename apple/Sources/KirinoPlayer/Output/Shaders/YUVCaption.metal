@@ -26,6 +26,13 @@ static float hlg_oetf(float e) {
     return e <= 1.0f / 12.0f ? sqrt(3.0f * e) : a * log(12.0f * e - b) + c;
 }
 
+static float3 pq_inverse_eotf(float3 light) {
+    const float m1 = 2610.0f / 16384.0f, m2 = 2523.0f / 32.0f;
+    const float c1 = 3424.0f / 4096.0f, c2 = 2413.0f / 128.0f, c3 = 2392.0f / 128.0f;
+    float3 lm = pow(light, m1);
+    return pow((c1 + c2 * lm) / (1.0f + c3 * lm), m2);
+}
+
 // Caption texels are premultiplied sRGB. The result is premultiplied in the video's R'G'B'.
 static float4 caption_signal(float4 caption, constant CaptionYUVParameters &p) {
     const uint transfer = uint(p.layout.w);
@@ -34,7 +41,9 @@ static float4 caption_signal(float4 caption, constant CaptionYUVParameters &p) {
     float3 light = float3(srgb_eotf(encoded.r), srgb_eotf(encoded.g), srgb_eotf(encoded.b));
     light = max(float3(dot(p.red.rgb, light), dot(p.green.rgb, light), dot(p.blue.rgb, light)), 0.0f);
     float3 signal;
-    if (transfer == 2) {
+    if (transfer == 3) {
+        signal = pq_inverse_eotf(light * (203.0f / 10000.0f));
+    } else if (transfer == 2) {
         // Caption white is the BT.2408 reference white, 203 of the 1000 cd/m² nominal peak
         // that the HLG image capture also uses. The BT.2100 inverse OOTF with γ = 1.2 is
         // scene = display · Yd^((1 − γ) / γ).

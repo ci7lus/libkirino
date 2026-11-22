@@ -1380,6 +1380,18 @@ extension PiPOutputTests {
     XCTAssertEqual(backend.audioFlushCount, flushes)
     let active = await session.presentationInformation()
     XCTAssertEqual(active.identity?.sampleID?.serial, 2)
+    let capture = try await session.captureImage(
+      .init(includeCaptions: false, framePolicy: .displayedOnly))
+    XCTAssertEqual(capture.metadata.output, .pictureInPicture)
+    XCTAssertEqual(capture.metadata.frameEvidence, .renderer)
+    XCTAssertEqual(capture.metadata.identity, active.identity)
+    backend.pipDisplayedSample = nil
+    let clockCapture = try await session.captureImage(.init(includeCaptions: false))
+    XCTAssertEqual(clockCapture.metadata.identity, capture.metadata.identity)
+    XCTAssertEqual(
+      clockCapture.metadata.frameEvidence,
+      .playbackClock(
+        PlaybackTime(value: 1, timescale: 1, epoch: clockCapture.metadata.identity.scope.epoch)))
     inputAssertEqual(await session.captionInformation().activity, .suspended)
     await session.setPictureInPictureActive(false)
     XCTAssertEqual(backend.videoPTS.count, normalCount + 1)

@@ -54,14 +54,16 @@ struct Options {
     }
     scenario = dvrScenario == nil ? values["--scenario"] ?? "playback" : "dvr"
     if let text = values["--minimum-video-height"] {
-      guard scenario == "minimum-video-height", let value = Int(text), (1...2160).contains(value)
+      guard ["minimum-video-height", "image-capture"].contains(scenario),
+        let value = Int(text), (1...2160).contains(value)
       else { throw NSError(domain: "PlaybackProbe", code: 2) }
       minimumVideoHeight = value
     } else {
       minimumVideoHeight = nil
     }
     if let text = values["--service-id"] {
-      guard scenario == "minimum-video-height", let value = UInt16(text), value > 0
+      guard ["minimum-video-height", "image-capture"].contains(scenario), let value = UInt16(text),
+        value > 0
       else { throw NSError(domain: "PlaybackProbe", code: 2) }
       serviceID = value
     } else {

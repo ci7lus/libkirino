@@ -96,10 +96,13 @@ import UniformTypeIdentifiers
       let image = try await session.captureImage(
         ImageCaptureRequest(
           sdrVideo: .heif(quality: 0.9),
-          hlgVideo: mapImageToSDR ? .sdr(.heif(quality: 0.9)) : .hlg(.heif(quality: 0.9))))
+          hdrVideo: mapImageToSDR ? .sdr(.heif(quality: 0.9)) : .preserve(.heif(quality: 0.9))))
       guard let data = image.encodedData else { return }
       imageDocument = SnapshotDocument(data: data)
       exportImage = true
+      if case .unavailable(let reason) = image.metadata.captionStatus {
+        status = "HEIF ready without captions (\(reason))"
+      }
     } catch { status = String(describing: error) }
   }
 
@@ -563,7 +566,7 @@ struct PlayerView: View {
         Text(model.captionSummary).font(.caption)
         HStack {
           Button("Save HEIF") { Task { await model.captureImage() } }
-          Toggle("HLG image as SDR", isOn: $model.mapImageToSDR)
+          Toggle("HDR image as SDR", isOn: $model.mapImageToSDR)
           Toggle("Fixed curve on SDR screen", isOn: $model.fixedCurveOnSDRScreen)
           Toggle("Bright captions on HLG", isOn: $model.brightHLGCaptions)
           #if os(iOS)

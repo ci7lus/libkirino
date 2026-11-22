@@ -185,12 +185,37 @@ def delay_initial_pmt(source, destination):
     destination.write_bytes(result)
 
 
-def generate():
+def generate_capture_color_fixtures(tool, output):
+    video = ['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=60000/1001']
+    pq = ['-c:v', 'libx265', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p10le', '-x265-params',
+          'log-level=error:pools=1:frame-threads=1:keyint=30:bframes=0:colorprim=9:transfer=16:'
+          'colormatrix=9:chromaloc=0:hdr10=1:'
+          'master-display=G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,50):'
+          'max-cll=1000,400']
+    recordings = {
+        'hevc-pq-hdr10.mov': [*video, '-frames:v', '3', *pq, '-tag:v', 'hvc1',
+                              '-video_track_timescale', '60000'],
+        'hevc-pq-hdr10.hevc': [*video, '-frames:v', '1', *pq],
+        'hevc-pq-hdr10.ts': [*video, '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
+                             '-t', '2', *pq, '-c:a', 'aac', '-ac', '2', '-mpegts_flags', 'latm'],
+        'avc-xvycc.ts': [*video, '-t', '1', '-c:v', 'libx264', '-preset', 'ultrafast',
+                         '-pix_fmt', 'yuv420p', '-x264-params', 'colorprim=bt709:transfer=iec61966-2-4:colormatrix=bt709',
+                         '-vf', 'setparams=range=limited:color_primaries=bt709:color_trc=iec61966-2-4:colorspace=bt709'],
+    }
+    for name, args in recordings.items():
+        subprocess.run([tool, '-v', 'error', '-nostdin', '-y', *args, str(output / name)],
+                       check=True, timeout=30)
+
+
+def generate(capture_color_only=False):
     tool = shutil.which('ffmpeg')
     if not tool:
         raise RuntimeError('UNPERFORMED: fixture generator requires ffmpeg')
     output = ROOT / '.local/fixtures'
     output.mkdir(parents=True, exist_ok=True)
+    generate_capture_color_fixtures(tool, output)
+    if capture_color_only:
+        return
     base = output / 'avc-stereo.ts'
     # One-second C1 base inputs, reproducible on a fresh checkout. AAC padding
     # is intentionally retained by TS; the decoder asserts49152 samples.
@@ -295,4 +320,6 @@ def generate():
 
 
 if __name__ == '__main__':
-    generate()
+    if len(sys.argv) > 1 and sys.argv[1:] != ['--capture-color']:
+        raise SystemExit(f'usage: {sys.argv[0]} [--capture-color]')
+    generate(capture_color_only='--capture-color' in sys.argv[1:])

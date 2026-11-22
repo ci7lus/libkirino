@@ -241,7 +241,7 @@ static void metadata(CVPixelBufferRef pixel, const KirinoFrameView &v) {
                                               transfer_function(v.colour_transfer))},
       {kCVImageBufferYCbCrMatrixKey,
        colour<CVYCbCrMatrixGetStringForIntegerCodePoint, CVYCbCrMatrixGetIntegerCodePointForString>(
-           v.colour_matrix)}};
+           v.colour_matrix == 5 ? 6 : v.colour_matrix)}};
 
   for (auto pair : colours) {
     if (pair.value)
@@ -323,7 +323,8 @@ kirino_apple_video_converter_copy_pixel_buffer(KirinoAppleVideoConverter *conver
     return KIRINO_INVALID_DATA;
   const auto &v = *view;
   if ((v.bit_depth != 8 && v.bit_depth != 10) || v.width <= 0 || v.height <= 0 || v.width > 7680 ||
-      v.height > 4320 || v.colour_transfer == 16)
+      v.height > 4320 ||
+      (v.colour_transfer == 16 && (v.bit_depth != 10 || v.field_order != KIRINO_FIELD_PROGRESSIVE)))
     return KIRINO_UNSUPPORTED;
   auto result = kirino::api::boundary([&] {
     @autoreleasepool {

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "check.hpp"
 #include "demux/demux_internal.hpp"
+#include "mmt_live_fixture.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <kirino/analysis.h>
 #include <kirino/caption.h>
@@ -83,7 +85,7 @@ struct Track {
 // stop(tracks) ends the walk early once the case has what it asserts.
 template <class Stop>
 std::map<uint64_t, Track> decode(const char *name, uint64_t probe_bytes, uint64_t video_limit,
-                                 Stop stop) {
+                                 Stop stop, bool require_main_audio = true) {
   File file(path(name));
   auto source = file.source();
   KirinoInputConfig input_config{};
@@ -130,7 +132,7 @@ std::map<uint64_t, Track> decode(const char *name, uint64_t probe_bytes, uint64_
       if (t.codec == KIRINO_CODEC_B62)
         CHECK_EQ(t.decode.state, KIRINO_CAPABILITY_PENDING);
     }
-    CHECK(video && main_audio);
+    CHECK(video && (main_audio || !require_main_audio));
   }
   std::map<uint64_t, Track> tracks;
   const auto receive = [](Track &t) {
@@ -926,8 +928,44 @@ void endpoint_duration(const char *name, double sequential_end) {
   CHECK(time.read_bytes <= KIRINO_RECORDING_PROBE_BYTES);
 }
 
+static void synthetic_pq() {
+  constexpr auto recording = "hevc-pq-hdr10.mmts";
+  std::ifstream raw(path("hevc-pq-hdr10.hevc"), std::ios::binary);
+  CHECK(raw);
+  std::vector<uint8_t> elementary{std::istreambuf_iterator<char>(raw), {}};
+  CHECK(elementary.size() >= 4);
+  auto wire = mmt_live_fixture::valid_wire(1, uint64_t(100) << 32, 1, true, elementary);
+  std::ofstream output(path(recording), std::ios::binary);
+  output.write(reinterpret_cast<const char *>(wire.data()), wire.size());
+  output.close();
+  CHECK(output);
+  const auto tracks = decode(
+      recording, 1u << 20, 8u << 20,
+      [](const auto &tracks) {
+        return std::any_of(tracks.begin(), tracks.end(), [](const auto &item) {
+          return item.second.kind == KIRINO_MEDIA_VIDEO && item.second.frames != 0;
+        });
+      },
+      false);
+  const auto video = std::find_if(tracks.begin(), tracks.end(), [](const auto &item) {
+    return item.second.codec == KIRINO_CODEC_HEVC;
+  });
+  CHECK(video != tracks.end());
+  CHECK_GT(video->second.frames, 0u);
+  const auto &frame = video->second.first;
+  CHECK_EQ(frame.bit_depth, 10);
+  CHECK_EQ(frame.colour_primaries, 9);
+  CHECK_EQ(frame.colour_transfer, 16);
+  CHECK_EQ(frame.colour_matrix, 9);
+  std::cout << "PASS synthetic MMT HEVC 10-bit PQ decode\n";
+}
+
 int main(int argc, char **argv) {
   try {
+    if (argc == 2 && std::string(argv[1]) == "pq") {
+      synthetic_pq();
+      return 0;
+    }
     if (argc > 2 && std::string(argv[1]) == "boundary") {
       configuration_boundary_keeps_the_native_epoch(argv[2]);
       return 0;

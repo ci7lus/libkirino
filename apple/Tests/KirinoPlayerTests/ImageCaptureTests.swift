@@ -135,20 +135,17 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(captured.image.width, 626)
     XCTAssertEqual(captured.image.height, 472)
   }
-  func testUnknownAndContradictoryColorsAreUnavailable() throws {
+  func testMissingColorAndConflictingRangeStillProduceImages() throws {
     let value = try source()
     CVBufferRemoveAttachment(value.pixelBuffer, kCVImageBufferYCbCrMatrixKey)
-    XCTAssertThrowsError(try ImageCapture.render(value, request: .init())) {
-      XCTAssertEqual($0 as? ImageCaptureFailure, .unsupportedColorMetadata)
-    }
+    XCTAssertEqual(try ImageCapture.render(value, request: .init()).metadata.outputColor, .sRGB)
     let other = try source()
-    CVBufferSetAttachment(
-      other.pixelBuffer, "org.libkirino.video-format" as CFString,
-      ["primaries": 1, "matrix": 6, "transfer": 1, "range": 1] as CFDictionary,
-      .shouldPropagate)
-    XCTAssertThrowsError(try ImageCapture.render(other, request: .init())) {
-      XCTAssertEqual($0 as? ImageCaptureFailure, .unsupportedColorMetadata)
-    }
+    setVideoFormat(other.pixelBuffer, primaries: 1, transfer: 1, matrix: 6, range: 2)
+    let result = try ImageCapture.render(other, request: .init())
+    XCTAssertEqual(result.metadata.sourceVideoMetadata.colorRange, 2)
+    XCTAssertEqual(result.metadata.sourceVideoMetadata.matrixCoefficients, 6)
+    XCTAssertEqual(result.metadata.colorInterpretation.range, 1)
+    XCTAssertEqual(result.metadata.colorInterpretation.conflictingFields, [.matrix, .range])
   }
   func testPNGAndJPEGKeepFrozenCaptionCombination() async throws {
     let caption = try await CaptionInformationTests.result()
@@ -349,7 +346,7 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
     let value = try source()
     let pixel = value.pixelBuffer
     removeColorAttachments(pixel)
-    setVideoFormat(pixel, primaries: -1, transfer: -1, matrix: -1)
+    setVideoFormat(pixel, primaries: -1, transfer: -1, matrix: -1, range: 0)
     // BT.709 red; read as BT.601 its green channel is far from zero.
     CVPixelBufferLockBaseAddress(pixel, [])
     let luma = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pixel, 0))
@@ -372,9 +369,10 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
     XCTAssertNil(reported.colorPrimaries)
     XCTAssertNil(reported.transferCharacteristics)
     XCTAssertNil(reported.matrixCoefficients)
+    XCTAssertNil(reported.colorRange)
     XCTAssertEqual(reported.colorEvidence, .unknown)
   }
-  func testPartlyKnownOrUnrecordedColorIsStillUnavailable() throws {
+  func testPartlyKnownOrUnrecordedColorUsesBT709ForMissingFields() throws {
     let partial = try source()
     removeColorAttachments(partial.pixelBuffer)
     setVideoFormat(partial.pixelBuffer, primaries: -1, transfer: -1, matrix: 1)
@@ -386,9 +384,7 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
     removeColorAttachments(unrecorded.pixelBuffer)
     CVBufferRemoveAttachment(unrecorded.pixelBuffer, "org.libkirino.video-format" as CFString)
     for value in [partial, attached, unrecorded] {
-      XCTAssertThrowsError(try ImageCapture.render(value, request: .init())) {
-        XCTAssertEqual($0 as? ImageCaptureFailure, .unsupportedColorMetadata)
-      }
+      XCTAssertEqual(try ImageCapture.render(value, request: .init()).metadata.outputColor, .sRGB)
     }
   }
   private func removeColorAttachments(_ pixel: CVPixelBuffer) {
@@ -397,17 +393,21 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
       kCVImageBufferYCbCrMatrixKey,
     ] { CVBufferRemoveAttachment(pixel, key) }
   }
-  private func setVideoFormat(_ pixel: CVPixelBuffer, primaries: Int, transfer: Int, matrix: Int) {
+  private func setVideoFormat(
+    _ pixel: CVPixelBuffer, primaries: Int, transfer: Int, matrix: Int, range: Int = 1
+  ) {
     CVBufferSetAttachment(
       pixel, "org.libkirino.video-format" as CFString,
-      ["primaries": primaries, "transfer": transfer, "matrix": matrix, "range": 1] as CFDictionary,
+      ["primaries": primaries, "transfer": transfer, "matrix": matrix, "range": range]
+        as CFDictionary,
       .shouldPropagate)
   }
   /// A uniform 10-bit limited-range HLG frame; `code` is the luma code, chroma is neutral.
   private func hlgSource(
     code: UInt16, chroma: (cb: UInt16, cr: UInt16) = (512, 512),
     transfer: CFString = kCVImageBufferTransferFunction_ITU_R_2100_HLG,
-    width: Int = 64, height: Int = 48, budget: PresentationBudget = PresentationBudget()
+    width: Int = 64, height: Int = 48, budget: PresentationBudget = PresentationBudget(),
+    captions: AppliedCaptionSnapshot? = nil
   ) throws -> (DisplayImageSource, CVPixelBuffer) {
     let pixel = try XCTUnwrap(
       CMSampleBufferGetImageBuffer(
@@ -457,12 +457,15 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
       ObservedVideo(
         pixelBuffer: pixel, sample: sample, identity: identity, output: .normal,
         stamp: VideoObservationStamp(revision: 1, uptimeNanoseconds: 10)),
-      captions: nil, budget: budget)
+      captions: captions, budget: budget)
     return (copy, pixel)
   }
   private func hlgSignal(_ image: CGImage) throws -> Float { try hlgRGB(image)[0] }
   private func hlgRGB(_ image: CGImage) throws -> [Float] {
-    let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.itur_2100_HLG))
+    try hdrRGB(image, spaceName: CGColorSpace.itur_2100_HLG)
+  }
+  private func hdrRGB(_ image: CGImage, spaceName: CFString) throws -> [Float] {
+    let space = try XCTUnwrap(CGColorSpace(name: spaceName))
     var pixels = [Float16](repeating: 0, count: image.width * image.height * 4)
     try pixels.withUnsafeMutableBytes { bytes in
       let context = try XCTUnwrap(
@@ -479,7 +482,8 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
   }
   func testHLGSourceIsATenBitHLGImageAndHEIF() throws {
     let (value, _) = try hlgSource(code: 721)
-    let captured = try ImageCapture.render(value, request: .init(hlgVideo: .hlg(.heif(quality: 1))))
+    let captured = try ImageCapture.render(
+      value, request: .init(hdrVideo: .preserve(.heif(quality: 1))))
     XCTAssertEqual(captured.metadata.outputColor, .hlg)
     XCTAssertEqual(captured.image.bitsPerComponent, 10)
     XCTAssertEqual(
@@ -498,7 +502,7 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
   func testMappedHLGVideoTakesEverySDREncoding() throws {
     for encoding in [ImageEncoding.png, .jpeg(quality: 1), .heif(quality: 1)] {
       let mapped = try ImageCapture.render(
-        hlgSource(code: 721).0, request: .init(hlgVideo: .sdr(encoding)))
+        hlgSource(code: 721).0, request: .init(hdrVideo: .sdr(encoding)))
       XCTAssertEqual(mapped.metadata.outputColor, .sRGBMappedFromHLG)
       XCTAssertEqual(mapped.encoding, encoding)
       XCTAssertNotNil(mapped.encodedData)
@@ -509,7 +513,7 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
     // and maps 1.0 to 0.90 and 4.93 to 0.99 before sRGB encoding.
     for (code, expected) in [(502 as UInt16, 137.0), (721, 243.5), (940, 254.0)] {
       let (value, original) = try hlgSource(code: code)
-      let captured = try ImageCapture.render(value, request: .init(hlgVideo: .sdr(nil)))
+      let captured = try ImageCapture.render(value, request: .init(hdrVideo: .sdr(nil)))
       XCTAssertEqual(captured.metadata.outputColor, .sRGBMappedFromHLG)
       XCTAssertEqual(captured.image.bitsPerComponent, 8)
       let pixels = try rgba(captured.image)
@@ -526,7 +530,7 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
     let red = (cb: UInt16(400), cr: UInt16(700))
     let captured = try ImageCapture.render(
       hlgSource(code: 400, chroma: red).0,
-      request: .init(hlgVideo: .hlg(.heif(quality: 1))))
+      request: .init(hdrVideo: .preserve(.heif(quality: 1))))
     let direct = try hlgRGB(captured.image)
     XCTAssertGreaterThan(direct[0], direct[2] + 0.2)
     let data = try XCTUnwrap(captured.encodedData)
@@ -537,7 +541,7 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
       XCTAssertEqual(value, expected, accuracy: 0.01)
     }
     let mapped = try ImageCapture.render(
-      hlgSource(code: 400, chroma: red).0, request: .init(hlgVideo: .sdr(nil)))
+      hlgSource(code: 400, chroma: red).0, request: .init(hdrVideo: .sdr(nil)))
     let pixels = try rgba(mapped.image)
     let center = (mapped.image.height / 2 * mapped.image.width + mapped.image.width / 2) * 4
     XCTAssertGreaterThan(Int(pixels[center]), Int(pixels[center + 2]) + 50)
@@ -574,7 +578,7 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
     let caption = AppliedCaptionSnapshot(
       scope: .init(generation: 1, revision: 1), sequence: 1,
       image: try YUVReference.overlay(), position: nil)
-    for request in [ImageCaptureRequest(), .init(hlgVideo: .sdr(nil))] {
+    for request in [ImageCaptureRequest(), .init(hdrVideo: .sdr(nil))] {
       for hlg in [false, true] {
         func make() throws -> DisplayImageSource {
           let value =
@@ -593,7 +597,7 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(banded.image.width, whole.image.width)
         XCTAssertEqual(
           try raster(banded.image), try raster(whole.image),
-          "hlg \(hlg) \(request.hlgVideo)")
+          "hlg \(hlg) \(request.hdrVideo)")
       }
     }
   }
@@ -601,7 +605,7 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
     let budget = PresentationBudget()
     let hlg = try ImageCapture.render(
       hlgSource(code: 600, width: 7680, height: 4320, budget: budget).0,
-      request: .init(hlgVideo: .hlg(.heif(quality: 0.8))))
+      request: .init(hdrVideo: .preserve(.heif(quality: 0.8))))
     XCTAssertEqual(hlg.metadata.outputColor, .hlg)
     XCTAssertEqual([hlg.image.width, hlg.image.height], [7680, 4320])
     XCTAssertNotNil(hlg.encodedData)
@@ -612,7 +616,7 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
           ? try hlgSource(code: 600, width: 7680, height: 4320, budget: budget).0
           : try source(width: 7680, height: 4320, budget: budget)
         let captured = try ImageCapture.render(
-          value, request: .init(sdrVideo: encoding, hlgVideo: .sdr(encoding)))
+          value, request: .init(sdrVideo: encoding, hdrVideo: .sdr(encoding)))
         XCTAssertEqual([captured.image.width, captured.image.height], [7680, 4320])
         let data = try XCTUnwrap(captured.encodedData)
         let decoded = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
@@ -624,7 +628,7 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
   }
   func testOneEightKCaptureFitsBesideARetainedEightKImageButTwoDoNot() throws {
     let budget = PresentationBudget()
-    let heif = ImageCaptureRequest(hlgVideo: .hlg(.heif(quality: 0.8)))
+    let heif = ImageCaptureRequest(hdrVideo: .preserve(.heif(quality: 0.8)))
     let held = try ImageCapture.render(
       hlgSource(code: 600, width: 7680, height: 4320, budget: budget).0, request: heif)
     XCTAssertLessThan(budget.usage.bytes, 160 << 20, "only the raster and HEIF stay")
@@ -638,11 +642,36 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
     }
     withExtendedLifetime((held, waiting)) {}
   }
+
+  func testEightKPQCaptureFitsWithOneRetainedImage() throws {
+    let budget = PresentationBudget()
+    let pq = kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
+    let request = ImageCaptureRequest(hdrVideo: .preserve(.heif(quality: 0.8)))
+    func source() throws -> DisplayImageSource {
+      try hlgSource(code: 573, transfer: pq, width: 7680, height: 4320, budget: budget).0
+    }
+    var held: CapturedImage? = try ImageCapture.render(source(), request: request)
+    XCTAssertEqual(held?.metadata.outputColor, .pq)
+    XCTAssertEqual(budget.usage.owners, 1)
+    let next = try ImageCapture.render(source(), request: request)
+    let data = try XCTUnwrap(next.encodedData)
+    let reader = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+    let properties = try XCTUnwrap(
+      CGImageSourceCopyPropertiesAtIndex(reader, 0, nil) as? [String: Any])
+    XCTAssertEqual(properties[kCGImagePropertyDepth as String] as? Int, 10)
+    XCTAssertEqual(properties[kCGImagePropertyPixelWidth as String] as? Int, 7680)
+    held = nil
+    XCTAssertEqual(budget.usage.owners, 1)
+    let sdr = try ImageCapture.render(source(), request: .init(hdrVideo: .sdr(.heif(quality: 0.8))))
+    XCTAssertEqual([sdr.image.width, sdr.image.height], [7680, 4320])
+    XCTAssertEqual(sdr.metadata.outputColor, .sRGBMappedFromPQ)
+    withExtendedLifetime(next) {}
+  }
   func testEncodedOutputIsReservedAtItsActualSize() throws {
     let budget = PresentationBudget()
     let captured = try ImageCapture.render(
       hlgSource(code: 600, width: 1920, height: 1080, budget: budget).0,
-      request: .init(hlgVideo: .hlg(.heif(quality: 0.8))))
+      request: .init(hdrVideo: .preserve(.heif(quality: 0.8))))
     let data = try XCTUnwrap(captured.encodedData)
     XCTAssertEqual(budget.usage.bytes, 1920 * 1080 * 4 + data.count)
   }
@@ -654,7 +683,7 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
   }
   func testSDRAndHLGVideoEachUseTheirOwnInstruction() throws {
     let heifForHDR = ImageCaptureRequest(
-      sdrVideo: .jpeg(quality: 0.9), hlgVideo: .sdr(.heif(quality: 0.9)))
+      sdrVideo: .jpeg(quality: 0.9), hdrVideo: .sdr(.heif(quality: 0.9)))
     let sdr = try ImageCapture.render(source(), request: heifForHDR)
     XCTAssertEqual(sdr.metadata.outputColor, .sRGB)
     XCTAssertEqual(sdr.encoding, .jpeg(quality: 0.9))
@@ -666,14 +695,14 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(mapped.image.bitsPerComponent, 8)
 
     let jpegForHDR = ImageCaptureRequest(
-      sdrVideo: .heif(quality: 0.9), hlgVideo: .sdr(.jpeg(quality: 0.9)))
+      sdrVideo: .heif(quality: 0.9), hdrVideo: .sdr(.jpeg(quality: 0.9)))
     XCTAssertEqual(try type(ImageCapture.render(source(), request: jpegForHDR)), "public.heic")
     XCTAssertEqual(
       try type(ImageCapture.render(hlgSource(code: 721).0, request: jpegForHDR)),
       "public.jpeg")
 
     let keepHDR = ImageCaptureRequest(
-      sdrVideo: .jpeg(quality: 0.9), hlgVideo: .hlg(.heif(quality: 0.9)))
+      sdrVideo: .jpeg(quality: 0.9), hdrVideo: .preserve(.heif(quality: 0.9)))
     let hlg = try ImageCapture.render(hlgSource(code: 721).0, request: keepHDR)
     XCTAssertEqual(hlg.metadata.outputColor, .hlg)
     XCTAssertEqual(hlg.encoding, .heif(quality: 0.9))
@@ -686,8 +715,8 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
     XCTAssertNil(unencoded.encodedData)
     XCTAssertNil(unencoded.encoding)
     for request in [
-      ImageCaptureRequest(hlgVideo: .hlg(.heif(quality: 2))),
-      .init(hlgVideo: .sdr(.jpeg(quality: .nan))),
+      ImageCaptureRequest(hdrVideo: .preserve(.heif(quality: 2))),
+      .init(hdrVideo: .sdr(.jpeg(quality: .nan))),
       .init(sdrVideo: .heif(quality: -1)),
     ] {
       XCTAssertThrowsError(try request.validate()) {
@@ -720,6 +749,147 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
       code: 502, transfer: kCVImageBufferTransferFunction_ITU_R_2020)
     let captured = try ImageCapture.render(value, request: .init(sdrVideo: .png))
     XCTAssertEqual(captured.metadata.outputColor, .sRGB)
+  }
+  private func fillPatch(_ pixel: CVPixelBuffer, luma: Int32, cb: UInt8, cr: UInt8) throws {
+    XCTAssertEqual(CVPixelBufferLockBaseAddress(pixel, []), kCVReturnSuccess)
+    defer { CVPixelBufferUnlockBaseAddress(pixel, []) }
+    let y = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pixel, 0))
+    let uv = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pixel, 1))
+      .assumingMemoryBound(to: UInt8.self)
+    memset(
+      y, luma,
+      CVPixelBufferGetBytesPerRowOfPlane(pixel, 0) * CVPixelBufferGetHeightOfPlane(pixel, 0))
+    let count =
+      CVPixelBufferGetBytesPerRowOfPlane(pixel, 1) * CVPixelBufferGetHeightOfPlane(pixel, 1)
+    for index in stride(from: 0, to: count, by: 2) {
+      uv[index] = cb
+      uv[index + 1] = cr
+    }
+  }
+  func testBT601MatrixAliasesRenderTheSameRed() throws {
+    let value = try source(width: 1280, height: 720)
+    let pixel = value.pixelBuffer
+    try fillPatch(pixel, luma: 81, cb: 90, cr: 240)
+    setVideoFormat(pixel, primaries: 1, transfer: 1, matrix: 5)
+    let captured = try ImageCapture.render(value, request: .init())
+    let bytes = try XCTUnwrap(captured.image.dataProvider?.data) as Data
+    XCTAssertGreaterThanOrEqual(bytes[0], 243)
+    XCTAssertLessThanOrEqual(bytes[1], 12)
+    XCTAssertLessThanOrEqual(bytes[2], 12)
+    XCTAssertEqual(captured.metadata.sourceVideoMetadata.matrixCoefficients, 5)
+  }
+  func testXVYCCCaptureRetainsNegativeSignalUntilSRGBConversion() throws {
+    let value = try source()
+    let pixel = value.pixelBuffer
+    try fillPatch(pixel, luma: 48, cb: 0, cr: 220)
+    setVideoFormat(pixel, primaries: 6, transfer: 11, matrix: 6)
+    let captured = try ImageCapture.render(value, request: .init(sdrVideo: .png))
+    let bytes = try XCTUnwrap(captured.image.dataProvider?.data) as Data
+    // H.273 signed inverse transfer and SMPTE C to sRGB conversion.
+    XCTAssertEqual(Double(bytes[0]), 185, accuracy: 2)
+    XCTAssertEqual(Double(bytes[1]), 21, accuracy: 2)
+    XCTAssertEqual(bytes[2], 0)
+    XCTAssertEqual(captured.metadata.sourceVideoMetadata.transferCharacteristics, 11)
+    XCTAssertEqual(captured.metadata.outputColor, .sRGB)
+  }
+  func testPQCapturePreservesTenBitImage() throws {
+    let (value, _) = try hlgSource(
+      code: 573, transfer: kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)
+    let captured = try ImageCapture.render(
+      value, request: .init(hdrVideo: .preserve(.heif(quality: 1))))
+    XCTAssertEqual(captured.image.bitsPerComponent, 10)
+    XCTAssertEqual(captured.image.colorSpace?.name, CGColorSpace.itur_2100_PQ)
+    XCTAssertEqual(captured.metadata.sourceVideoMetadata.transferCharacteristics, 16)
+    let expectedSignal = Float(573 - 64) / 876
+    XCTAssertEqual(
+      try hdrRGB(captured.image, spaceName: CGColorSpace.itur_2100_PQ)[0],
+      expectedSignal, accuracy: 0.004)
+    let data = try XCTUnwrap(captured.encodedData)
+    let source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+    let properties = try XCTUnwrap(
+      CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any])
+    XCTAssertEqual(properties[kCGImagePropertyDepth as String] as? Int, 10)
+    let decoded = try XCTUnwrap(
+      CGImageSourceCreateImageAtIndex(
+        source, 0, [kCGImageSourceDecodeRequest: kCGImageSourceDecodeToHDR] as CFDictionary))
+    XCTAssertEqual(
+      try hdrRGB(decoded, spaceName: CGColorSpace.itur_2100_PQ)[0],
+      expectedSignal, accuracy: 0.004)
+  }
+
+  func testPQMapsAbsoluteLuminanceToEverySDREncoding() throws {
+    let pq = kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
+    for encoding in [ImageEncoding.png, .jpeg(quality: 1), .heif(quality: 1)] {
+      let value = try hlgSource(code: 573, transfer: pq).0
+      let captured = try ImageCapture.render(value, request: .init(hdrVideo: .sdr(encoding)))
+      XCTAssertEqual(captured.metadata.outputColor, .sRGBMappedFromPQ)
+      XCTAssertEqual(captured.encoding, encoding)
+      let source = try XCTUnwrap(
+        CGImageSourceCreateWithData(
+          try XCTUnwrap(captured.encodedData) as CFData, nil))
+      let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+      XCTAssertEqual(Double(try rgba(image)[0]), 243.5, accuracy: 3)
+    }
+    for (code, nits) in [(64, 0.0), (509, 100), (573, 203), (723, 1000), (855, 4000)] {
+      let value = try hlgSource(code: UInt16(code), transfer: pq).0
+      let captured = try ImageCapture.render(value, request: .init(hdrVideo: .sdr(nil)))
+      let linear = nits / 203
+      let excess = linear - 0.8
+      let mapped = excess > 0 ? 0.8 + excess / (1 + excess / 0.2) : linear
+      let signal = mapped <= 0.0031308 ? 12.92 * mapped : 1.055 * pow(mapped, 1 / 2.4) - 0.055
+      for channel in try rgba(captured.image).prefix(3) {
+        XCTAssertEqual(Double(channel), 255 * signal, accuracy: 2, "\(nits) cd/m²")
+      }
+    }
+  }
+
+  func testPQCaptureCaptionWhiteIs203Nits() throws {
+    let white = Data(repeating: 255, count: 4)
+    let patch = try XCTUnwrap(
+      CGImage(
+        width: 1, height: 1, bitsPerComponent: 8,
+        bitsPerPixel: 32, bytesPerRow: 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+        provider: XCTUnwrap(CGDataProvider(data: white as CFData)), decode: nil,
+        shouldInterpolate: false, intent: .defaultIntent))
+    let size = CGSize(width: 64, height: 48)
+    let overlay = CaptionImage(
+      start: .invalid, end: .invalid, size: size,
+      regions: [.init(rect: CGRect(origin: .zero, size: size), image: patch)])
+    let receipt = AppliedCaptionSnapshot(
+      scope: .init(generation: 1, revision: 1), sequence: 2,
+      image: overlay, position: nil)
+    let value = try hlgSource(
+      code: 64, transfer: kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+      captions: receipt
+    ).0
+    let captured = try ImageCapture.render(value, request: .init())
+    XCTAssertEqual(
+      try hdrRGB(captured.image, spaceName: CGColorSpace.itur_2100_PQ)[0],
+      Float(573 - 64) / 876, accuracy: 0.004)
+  }
+
+  func testPQToneMappingKeepsRowsAcrossBands() throws {
+    func stripe() throws -> DisplayImageSource {
+      let result = try hlgSource(
+        code: 64, transfer: kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
+      ).0
+      let pixel = result.pixelBuffer
+      CVPixelBufferLockBaseAddress(pixel, [])
+      defer { CVPixelBufferUnlockBaseAddress(pixel, []) }
+      let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pixel, 0))
+        .assumingMemoryBound(to: UInt16.self)
+      let stride = CVPixelBufferGetBytesPerRowOfPlane(pixel, 0) / MemoryLayout<UInt16>.size
+      for row in 0..<24 { base.advanced(by: row * stride).update(repeating: 573 << 6, count: 64) }
+      return result
+    }
+    let request = ImageCaptureRequest(hdrVideo: .sdr(nil))
+    let bands = try ImageCapture.render(stripe(), request: request, bandRows: 7)
+    let full = try ImageCapture.render(stripe(), request: request)
+    let bytes = try XCTUnwrap(bands.image.dataProvider?.data) as Data
+    XCTAssertEqual(bytes, try XCTUnwrap(full.image.dataProvider?.data) as Data)
+    XCTAssertEqual(Double(bytes[0]), 243.5, accuracy: 2)
+    XCTAssertEqual(bytes[bands.image.bytesPerRow * 47], 0)
   }
   private func rgba(_ image: CGImage) throws -> Data {
     var data = Data(count: image.width * image.height * 4)

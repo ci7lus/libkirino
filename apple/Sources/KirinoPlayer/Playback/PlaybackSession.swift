@@ -747,19 +747,13 @@ public actor PlaybackSession {
     if Task.isCancelled { throw ImageCaptureFailure.cancelled }
     let job = try presentationBudget.reserveJob()
     defer { withExtendedLifetime(job) {} }
-    let token = generation
-    let timeline = epoch
-    let route = outputRouteRevision
-    let source = try await acquireImageSource(includeCaptions: request.includeCaptions)
+    let (source, scope, pipRevision) = try await acquireImageSource(request)
     let task = Task.detached { [imageRenderer] in try imageRenderer(source, request) }
-    let result = try await withTaskCancellationHandler(
-      operation: { try await task.value },
+    let result = await withTaskCancellationHandler(
+      operation: { await task.result },
       onCancel: { task.cancel() })
-    if Task.isCancelled { throw ImageCaptureFailure.cancelled }
-    guard imageAcquisitionIsCurrent(token, timeline: timeline), route == outputRouteRevision else {
-      throw ImageCaptureFailure.stale
-    }
-    return result
+    try await checkImageCapture(scope, pipRevision: pipRevision)
+    return try result.get()
   }
   public func presentationResourceUsage() async -> PresentationResourceUsage {
     let pip = await pipBranch.usage
@@ -773,60 +767,185 @@ public actor PlaybackSession {
       pipDroppedFrames: UInt64(pip.dropped))
   }
 
-  func acquireImageSource(includeCaptions: Bool) async throws -> DisplayImageSource {
-    let token = generation
-    let timeline = epoch
-    let route = outputRouteRevision
-    guard normalActivity == .active else {
-      throw ImageCaptureFailure.unavailable(.outputUnavailable)
+  private struct ImageCaptureScope: Equatable {
+    let incarnation, operation, generation, epoch, route, videoRevision: UInt64
+    let videoRequest: UInt64
+    let nativeEpoch: UInt64?
+    let output: CaptionOutputID?
+    let frozen: Bool
+  }
+
+  private var imageCaptureScope: ImageCaptureScope {
+    let activeOutput: CaptionOutputID? =
+      if normalActivity == .active { .normal } else if pipActualActive && pipEnabled {
+        .pictureInPicture
+      } else { nil }
+    return ImageCaptureScope(
+      incarnation: sourceIncarnation, operation: userOperationRevision,
+      generation: generation, epoch: epoch, route: outputRouteRevision,
+      videoRevision: videoRevision, videoRequest: videoIntent.revision,
+      nativeEpoch: nativeEpoch, output: activeOutput,
+      frozen: activeOutput == .normal && holdingFrozen)
+  }
+
+  private func checkImageCapture(_ scope: ImageCaptureScope, pipRevision: UInt64?) async throws {
+    let pipCurrent =
+      if let pipRevision { await pipBranch.captureRevision == pipRevision } else { true }
+    if Task.isCancelled { throw ImageCaptureFailure.cancelled }
+    guard pipCurrent, imageCaptureScope == scope, state != .idle, state != .failed else {
+      throw ImageCaptureFailure.stale
     }
+  }
+
+  func acquireImageSource(includeCaptions: Bool) async throws -> DisplayImageSource {
+    try await acquireImageSource(
+      .init(includeCaptions: includeCaptions, framePolicy: .displayedOnly)
+    ).0
+  }
+
+  private func acquireImageSource(_ request: ImageCaptureRequest) async throws
+    -> (DisplayImageSource, ImageCaptureScope, UInt64?)
+  {
     guard source != nil, state != .idle, state != .failed else {
       throw ImageCaptureFailure.unavailable(.noDisplayedVideo)
     }
-    let acquired = try await ImageCapture.acquire(
-      includeCaptions: includeCaptions,
-      mailbox: captionPresentation, budget: presentationBudget,
-      isCurrent: { [self] in await imageAcquisitionIsCurrent(token, timeline: timeline) },
-      observe: { [self] in
-        try await imageObservation()
+    let incarnation = sourceIncarnation
+    let operation = userOperationRevision
+    let videoRequest = videoIntent.revision
+    let deadline = ContinuousClock.now + .seconds(2)
+    var unavailable = ImageCaptureUnavailable.noDisplayedVideo
+    while true {
+      if Task.isCancelled { throw ImageCaptureFailure.cancelled }
+      guard incarnation == sourceIncarnation, operation == userOperationRevision,
+        videoRequest == videoIntent.revision,
+        state != .idle, state != .failed
+      else { throw ImageCaptureFailure.stale }
+      let expired = ContinuousClock.now >= deadline
+      let scope = imageCaptureScope
+      let before =
+        request.includeCaptions && scope.output == .normal
+        ? captionPresentation.captureSnapshot() : nil
+      var observation: (ImageCaptureCandidate, UInt64?)?
+      do {
+        observation = try await imageObservation(request, scope: scope, captions: before)
+      } catch ImageCaptureFailure.unavailable(let reason) {
+        unavailable = reason
+      } catch ImageCaptureFailure.stale {
+        unavailable = .outputUnavailable
       }
-    )
-    guard token == generation, timeline == epoch, state != .idle,
-      route == outputRouteRevision, normalActivity == .active
-    else {
-      throw ImageCaptureFailure.stale
+      if let (candidate, pipRevision) = observation, scope == imageCaptureScope {
+        let fallbackAllowed = expired && request.framePolicy == .currentPlaybackFrame
+        let captionReady: Bool
+        if case .unavailable(let reason) = candidate.captionStatus {
+          unavailable = reason
+          captionReady = false
+        } else {
+          captionReady = true
+        }
+        if fallbackAllowed || captionReady {
+          let source = try await candidate.copy(budget: presentationBudget)
+          try await checkImageCapture(scope, pipRevision: pipRevision)
+          if !captionReady { return (source, scope, pipRevision) }
+          if let before, !captionPresentation.captureSnapshot().matches(before) {
+            unavailable = .captionApplying
+            if fallbackAllowed {
+              return (source.withoutCaptions(reason: unavailable), scope, pipRevision)
+            }
+          } else {
+            return (source, scope, pipRevision)
+          }
+        }
+      }
+      guard incarnation == sourceIncarnation, operation == userOperationRevision,
+        videoRequest == videoIntent.revision,
+        state != .idle, state != .failed
+      else { throw ImageCaptureFailure.stale }
+      if expired { throw ImageCaptureFailure.unavailable(unavailable) }
+      do {
+        try await Task.sleep(until: min(deadline, .now + .milliseconds(16)))
+      } catch { throw ImageCaptureFailure.cancelled }
     }
-    return acquired
   }
-  private func imageAcquisitionIsCurrent(_ token: UInt64, timeline: UInt64) -> Bool {
-    token == generation && timeline == epoch && state != .idle && state != .failed
-  }
-  private func imageObservation() async throws -> ObservedVideo {
-    guard normalActivity == .active else {
+
+  private func imageObservation(
+    _ request: ImageCaptureRequest, scope: ImageCaptureScope,
+    captions before: CaptionPresentationMailbox.CaptureSnapshot?
+  )
+    async throws -> (ImageCaptureCandidate, UInt64?)
+  {
+    guard seeking == nil, completingSeek == nil else {
+      throw ImageCaptureFailure.unavailable(.noDisplayedVideo)
+    }
+    guard let activeOutput = scope.output else {
       throw ImageCaptureFailure.unavailable(.outputUnavailable)
     }
-    if holdingFrozen, let video = await output.frozenVideo,
-      let pixel = CMSampleBufferGetImageBuffer(video.sample)
-    {
-      return ObservedVideo(
-        pixelBuffer: pixel, sample: video.sample, identity: video.identity,
-        output: .normal,
-        stamp: VideoObservationStamp(
-          revision: generation,
-          uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds))
+    guard let source else { throw ImageCaptureFailure.unavailable(.noDisplayedVideo) }
+    let timeline = PresentationScope(
+      sourceID: source.sourceID, generation: scope.generation, epoch: scope.epoch)
+    let track = videoSelectionSnapshot.appliedTrack
+    if activeOutput == .pictureInPicture {
+      let (candidate, revision) = try await pipBranch.capture(
+        request, scope: timeline,
+        nativeEpoch: scope.nativeEpoch, track: track, selection: scope.videoRevision)
+      return (candidate, revision)
     }
-    switch await observeDisplayedVideo(output: .normal) {
-    case .available(let video): return video
-    case .unavailable(let reason):
-      switch reason {
-      case .stale: throw ImageCaptureFailure.stale
-      case .noDisplayedVideo: throw ImageCaptureFailure.unavailable(.noDisplayedVideo)
-      case .runningObservationUnavailable:
-        throw ImageCaptureFailure.unavailable(.runningObservationUnavailable)
-      case .ambiguousSample: throw ImageCaptureFailure.unavailable(.ambiguousSample)
-      case .rendererFailed: throw ImageCaptureFailure.unavailable(.outputUnavailable)
+    if scope.frozen, let frozen = await output.frozenVideo,
+      frozen.identity.scope.sourceID == timeline.sourceID,
+      let pixel = CMSampleBufferGetImageBuffer(frozen.sample)
+    {
+      let stamp = VideoObservationStamp(
+        revision: scope.generation,
+        uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds)
+      var candidate = ImageCaptureCandidate(
+        video: ObservedVideo(
+          pixelBuffer: pixel, sample: frozen.sample,
+          identity: frozen.identity, output: .normal, stamp: stamp, evidence: .frozen))
+      if let before {
+        switch frozen.presentation {
+        case .available(let presentation)
+        where captionPresentation.captureSnapshot().matches(before):
+          candidate.useCaption(presentation.caption, stamp: before.stamp)
+        case .unavailable(.captionUnobserved):
+          candidate.captionStatus = .unavailable(.captionUnobserved)
+        default: candidate.captionStatus = .unavailable(.captionApplying)
+        }
+      }
+      return (candidate, nil)
+    }
+    guard let nativeEpoch = scope.nativeEpoch, let track else {
+      throw ImageCaptureFailure.unavailable(.noDisplayedVideo)
+    }
+    let presentation = await output.observePresentation(output: .normal)
+    guard imageCaptureScope == scope else { throw ImageCaptureFailure.stale }
+    let candidates = history.captureVideo(
+      scope: timeline, route: scope.route, nativeEpoch: nativeEpoch,
+      track: track, videoRevision: scope.videoRevision)
+    let video = try DisplayObservation.capture(
+      presentation, candidates: candidates,
+      scope: timeline, policy: request.framePolicy)
+    var candidate = ImageCaptureCandidate(video: video)
+    if let before {
+      if !captionPresentation.captureSnapshot().matches(before) {
+        candidate.captionStatus = .unavailable(.captionApplying)
+      } else if let receipt = before.receipt, receipt.scope == captionScope, let catalog {
+        let withoutComponents = Set(
+          [CaptionPlane.caption, .superimpose].filter { plane in
+            let settings = captionSettings[plane] ?? CaptionSettings()
+            return settings.component == .automatic
+              && settings.selectedComponent(in: catalog.tracks, plane: plane) == nil
+          })
+        if candidate.canUseInlineCaption(
+          receipt, at: presentation.clock, withoutComponents: withoutComponents)
+        {
+          candidate.useCaption(receipt, stamp: before.stamp, withoutComponents: withoutComponents)
+        } else {
+          candidate.captionStatus = .unavailable(.captionUnobserved)
+        }
+      } else {
+        candidate.captionStatus = .unavailable(.captionUnobserved)
       }
     }
+    return (candidate, nil)
   }
 
   public func presentationInformation() async -> PresentationSnapshot {
@@ -1538,6 +1657,11 @@ public actor PlaybackSession {
   private var normalVideoReceipt: NormalVideoReceipt?
   private func recordNormalVideoAcceptance(_ media: OwnedMedia) -> NormalVideoReceipt {
     deliveredVideoFrames += 1
+    history.recordVideoAcceptance(
+      media,
+      scope: PresentationScope(
+        sourceID: media.trackID.sourceID, generation: generation, epoch: epoch),
+      route: outputRouteRevision)
     let pts = CMSampleBufferGetPresentationTimeStamp(media.sample)
     let receipt = NormalVideoReceipt(
       delivery: deliveredVideoFrames, route: outputRouteRevision,

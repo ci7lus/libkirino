@@ -91,25 +91,6 @@ final class ImageSourceTests: XCTestCase, @unchecked Sendable {
     XCTAssertNotNil(mailbox.captureSnapshot().receipt)
     return mailbox
   }
-  func testApplyingCaptionRetriesAtMostTwice() async throws {
-    let mailbox = try await settledMailbox()
-    let observed = try observation()
-    let counter = ImageObservationCounter()
-    do {
-      _ = try await ImageCapture.acquire(
-        includeCaptions: true, mailbox: mailbox,
-        budget: PresentationBudget()
-      ) {
-        let count = await counter.increment()
-        mailbox.revise(CaptionScope(generation: 1, revision: UInt64(count + 1)))
-        return observed
-      }
-      XCTFail("Changing caption revision must not produce a mixed pair")
-    } catch {
-      XCTAssertEqual(error as? ImageCaptureFailure, .unavailable(.captionApplying))
-    }
-    inputAssertEqual(await counter.count, 2)
-  }
   func testHiddenAndAbsentAreFrozenDistinctly() async throws {
     for state in [CaptionDisplayState.hidden, .absent] {
       let result = try await CaptionInformationTests.result(state: state)
@@ -130,11 +111,10 @@ final class ImageSourceTests: XCTestCase, @unchecked Sendable {
     while mailbox.captureSnapshot().isApplying && ContinuousClock.now < deadline {
       await Task.yield()
     }
-    let observed = try observation()
-    let source = try await ImageCapture.acquire(
-      includeCaptions: true, mailbox: mailbox,
-      budget: PresentationBudget()
-    ) { observed }
+    let snapshot = mailbox.captureSnapshot()
+    var candidate = ImageCaptureCandidate(video: try observation())
+    candidate.useCaption(try XCTUnwrap(snapshot.receipt), stamp: snapshot.stamp)
+    let source = try await candidate.copy(budget: PresentationBudget())
     let sequence = source.captions?.sequence
     mailbox.setVisible(false)
     while mailbox.captureSnapshot().isApplying && ContinuousClock.now < deadline {
@@ -143,23 +123,6 @@ final class ImageSourceTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(source.captions?.sequence, sequence)
     XCTAssertEqual(source.captions?.caption.state, .available)
     XCTAssertEqual(mailbox.appliedCaption?.caption.state, .hidden)
-  }
-
-  func testSeekReconnectAndStopInvalidateInFlightAcquisition() async throws {
-    let mailbox = try await settledMailbox()
-    let observed = try observation()
-    let budget = PresentationBudget()
-    do {
-      _ = try await ImageCapture.acquire(
-        includeCaptions: false, mailbox: mailbox,
-        budget: budget, isCurrent: { false }, observe: { observed }
-      )
-      XCTFail("Invalidated operation must not deliver an old image")
-    } catch {
-      XCTAssertEqual(error as? ImageCaptureFailure, .stale)
-    }
-    XCTAssertEqual(budget.usage.bytes, 0)
-    XCTAssertEqual(budget.usage.owners, 0)
   }
 
   #if os(macOS)
@@ -217,11 +180,3 @@ final class ImageSourceTests: XCTestCase, @unchecked Sendable {
     let observation: PlaybackObservation
   }
 #endif
-
-private actor ImageObservationCounter {
-  private(set) var count = 0
-  func increment() -> Int {
-    count += 1
-    return count
-  }
-}

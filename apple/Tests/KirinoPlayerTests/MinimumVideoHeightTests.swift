@@ -2,6 +2,7 @@
 import CoreMedia
 import CoreVideo
 import Foundation
+import ImageIO
 import XCTest
 
 @testable import KirinoPlayer
@@ -59,6 +60,30 @@ final class MinimumVideoHeightTests: XCTestCase, @unchecked Sendable {
       backend?.currentTime = CMSampleBufferGetPresentationTimeStamp(sample)
     }
     return backend
+  }
+  @OutputActor func testOneSegCaptureWithUnspecifiedRange() async throws {
+    let fixture = root.appendingPathComponent(".local/fixtures/p5-oneseg.ts")
+    for (minimum, width, height): (Int?, Int, Int) in [(nil, 320, 240), (720, 960, 720)] {
+      let output = backend()
+      let session = PlaybackSession(
+        output: AppleOutput(backend: output), workerFactory: { MediaWorker() })
+      addTeardownBlock { await session.stop() }
+      try await session.setMinimumVideoHeight(minimum)
+      _ = try await session.prepare(
+        PlaybackSourceContext(.file(fixture)), service: .ts(serviceID: 1))
+      try await session.play()
+      await waitForImage(output)
+      let captured = try await session.captureImage(
+        .init(includeCaptions: false, sdrVideo: .jpeg(quality: 0.95)))
+      let data = try XCTUnwrap(captured.encodedData)
+      let encoded = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+      let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(encoded, 0, nil))
+      XCTAssertEqual(image.width, width)
+      XCTAssertEqual(image.height, height)
+      XCTAssertEqual(captured.metadata.sourceVideoMetadata.height, 240)
+      XCTAssertNil(captured.metadata.sourceVideoMetadata.colorRange)
+      await session.stop()
+    }
   }
   @OutputActor func testHeightValidationAndIdleConfiguration() async throws {
     let worker = FakeMediaWorker()

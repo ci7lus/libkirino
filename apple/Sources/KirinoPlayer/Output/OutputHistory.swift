@@ -6,6 +6,49 @@ import IOSurface
 
 struct OutputHistory: Sendable {
   private(set) var samples: [OwnedMedia] = []
+  private struct CaptureAdmission: Sendable {
+    let scope: PresentationScope
+    let route: UInt64
+    var ids: Set<VideoSampleIdentity> = []
+  }
+  private var captureAdmission: CaptureAdmission?
+
+  mutating func recordVideoAcceptance(_ media: OwnedMedia, scope: PresentationScope, route: UInt64)
+  {
+    guard let id = media.sampleID else { return }
+    if captureAdmission?.scope != scope || captureAdmission?.route != route {
+      captureAdmission = CaptureAdmission(scope: scope, route: route)
+    }
+    if let count = captureAdmission?.ids.count, count >= maxFrames {
+      captureAdmission?.ids.formIntersection(samples.compactMap(\.sampleID))
+    }
+    captureAdmission?.ids.insert(id)
+  }
+
+  func captureVideo(
+    scope: PresentationScope, route: UInt64, nativeEpoch: UInt64,
+    track: PlaybackTrackID, videoRevision: UInt64
+  ) -> [OwnedMedia] {
+    guard let admission = captureAdmission, admission.scope == scope,
+      admission.route == route
+    else { return [] }
+    return samples.filter { media in
+      Self.matchesVideo(
+        media, scope: scope, nativeEpoch: nativeEpoch,
+        track: track, videoRevision: videoRevision)
+        && media.sampleID.map { admission.ids.contains($0) } == true
+    }
+  }
+
+  private static func matchesVideo(
+    _ media: OwnedMedia, scope: PresentationScope,
+    nativeEpoch: UInt64, track: PlaybackTrackID,
+    videoRevision: UInt64
+  ) -> Bool {
+    media.kind == .video && media.workerGeneration == scope.generation
+      && media.trackID.sourceID == scope.sourceID && media.trackID == track
+      && media.nativeEpoch == nativeEpoch && media.videoRevision == videoRevision
+  }
   private struct PiPHandover: Sendable {
     let id: UUID
     let scope: PresentationScope
@@ -229,15 +272,14 @@ struct OutputHistory: Sendable {
     guard clock.isNumeric else { return nil }
     return samples.filter {
       guard
-        $0.kind == .video && $0.workerGeneration == scope.generation
-          && $0.trackID.sourceID == scope.sourceID && $0.trackID == trackID
-          && $0.nativeEpoch == nativeEpoch && $0.videoRevision == videoRevision
+        Self.matchesVideo(
+          $0, scope: scope, nativeEpoch: nativeEpoch,
+          track: trackID, videoRevision: videoRevision)
       else { return false }
       let pts = CMSampleBufferGetPresentationTimeStamp($0.sample)
-      guard pts.isNumeric, CMTimeCompare(pts, clock) <= 0 else { return false }
-      if stationary { return true }
-      let end = CMTimeAdd(pts, CMSampleBufferGetDuration($0.sample))
-      return end.isNumeric && CMTimeCompare(clock, end) < 0
+      if stationary { return pts.isNumeric && CMTimeCompare(pts, clock) <= 0 }
+      return DisplayObservation.covers(
+        clock, pts: pts, duration: CMSampleBufferGetDuration($0.sample))
     }.max {
       CMTimeCompare(
         CMSampleBufferGetPresentationTimeStamp($0.sample),
@@ -255,6 +297,7 @@ struct OutputHistory: Sendable {
   }
   mutating func removeVideo() {
     pipHandover = nil
+    captureAdmission = nil
     samples.removeAll { $0.kind == .video }
     lastVideoPosition = nil
     lastCaptionVideo = nil
@@ -265,6 +308,7 @@ struct OutputHistory: Sendable {
   }
   mutating func clear() {
     pipHandover = nil
+    captureAdmission = nil
     lastVideoPosition = nil
     lastAudioPosition = nil
     samples.removeAll()

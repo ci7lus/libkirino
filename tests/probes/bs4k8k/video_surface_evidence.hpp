@@ -67,9 +67,10 @@ static void decoded(void *opaque, void *, OSStatus status, VTDecodeInfoFlags fla
   const auto planes = CVPixelBufferGetPlaneCount(image);
   bool primaries =
       attachment(image, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020);
-  bool transfer = attachment(image, kCVImageBufferTransferFunctionKey,
-                             state.transfer == 18 ? kCVImageBufferTransferFunction_ITU_R_2100_HLG
-                                                  : kCVImageBufferTransferFunction_ITU_R_709_2);
+  auto expected_transfer = state.transfer == 18   ? kCVImageBufferTransferFunction_ITU_R_2100_HLG
+                           : state.transfer == 16 ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
+                                                  : kCVImageBufferTransferFunction_ITU_R_709_2;
+  bool transfer = attachment(image, kCVImageBufferTransferFunctionKey, expected_transfer);
   bool matrix =
       attachment(image, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020);
   bool chroma =
@@ -147,9 +148,7 @@ static void decoded(void *opaque, void *, OSStatus status, VTDecodeInfoFlags fla
     auto extensions = (__bridge NSDictionary *)CMFormatDescriptionGetExtensions(
         CMSampleBufferGetFormatDescription(sample));
     sampleMetadata = [extensions[(__bridge id)kCMFormatDescriptionExtension_TransferFunction]
-                         isEqual:(__bridge id)(state.transfer == 18
-                                                   ? kCVImageBufferTransferFunction_ITU_R_2100_HLG
-                                                   : kCVImageBufferTransferFunction_ITU_R_709_2)] &&
+                         isEqual:(__bridge id)expected_transfer] &&
                      [extensions[(__bridge id)kCMFormatDescriptionExtension_ColorPrimaries]
                          isEqual:(__bridge id)kCVImageBufferColorPrimaries_ITU_R_2020];
     state.presentation.push_back(sample);
@@ -172,14 +171,16 @@ static void decoded(void *opaque, void *, OSStatus status, VTDecodeInfoFlags fla
     @"y_stride" : @(CVPixelBufferGetBytesPerRowOfPlane(image, 0)),
     @"uv_stride" : @(CVPixelBufferGetBytesPerRowOfPlane(image, 1)),
     @"bt2020_primaries" : @(primaries),
-    @"hlg_transfer" : @(transfer),
+    @"hlg_transfer" : @(state.transfer != 16 && transfer),
+    @"pq_transfer" : @(state.transfer == 16 && transfer),
     @"bt2020_matrix" : @(matrix),
     @"left_chroma_attachment" : @(chroma),
     @"metal_import" : @(textureValid),
     @"metal_readback" : @(readbackValid),
     @"readback_checksum" : @(checksum),
     @"sample_create_status" : @(sampleStatus),
-    @"sample_hlg_bt2020" : @(sampleMetadata),
+    @"sample_hlg_bt2020" : @(state.transfer != 16 && sampleMetadata),
+    @"sample_pq_bt2020" : @(state.transfer == 16 && sampleMetadata),
     @"pts_seconds" : @(CMTimeGetSeconds(pts))
   });
 }

@@ -240,8 +240,12 @@ static void hdr_payloads_survive_software_conversion(const HEVCFixture &fixture)
   CVPixelBufferRef pq = nullptr;
   CHECK_EQ(
       kirino_apple_video_converter_copy_pixel_buffer(converter, frames.back().get(), &pq, nullptr),
-      KIRINO_UNSUPPORTED);
-  CHECK(!pq);
+      KIRINO_OK);
+  CHECK(pq);
+  auto transfer = CVBufferCopyAttachment(pq, kCVImageBufferTransferFunctionKey, nullptr);
+  CHECK(transfer && CFEqual(transfer, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ));
+  CFRelease(transfer);
+  CFRelease(pq);
   frames.clear();
   kirino_apple_video_converter_destroy(converter);
   for (unsigned n = 0; n < 3; ++n) {
@@ -365,8 +369,9 @@ int main(int argc, char **argv) {
     CHECK_EQ(evidence.valid, fixture.primaries == 9 && fixture.transfer > 0 ? 6u : 0u);
     auto source = evidence.presentation.front();
     KirinoAppleVideoScaler *scaler = nullptr;
-    CHECK_EQ(kirino_apple_video_scaler_create(2160, kirino_video_default_limits().max_image_bytes,
-                                              budget, &scaler),
+    CHECK_EQ(kirino_apple_video_scaler_create(std::min(fixture.height, 2160),
+                                              kirino_video_default_limits().max_image_bytes, budget,
+                                              &scaler),
              KIRINO_OK);
     CMSampleBufferRef passthrough = nullptr;
     size_t bytes = 0;

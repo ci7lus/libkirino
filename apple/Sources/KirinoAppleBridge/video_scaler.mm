@@ -79,24 +79,37 @@ void attach_origin(CMSampleBufferRef source, CVPixelBufferRef destination) {
         [sar[(__bridge NSString *)kCVImageBufferPixelAspectRatioVerticalSpacingKey] intValue];
     v.sar_evidence = KIRINO_EVIDENCE_DECODED;
   }
-  auto code = [&](CFStringRef key, auto convert) -> int32_t {
-    auto text = CVBufferGetAttachment(pixel, key, nullptr);
-    return text && CFGetTypeID(text) == CFStringGetTypeID()
-               ? convert(static_cast<CFStringRef>(text))
-               : 0;
+  auto raw_color = CVBufferCopyAttachment(pixel, CFSTR("org.libkirino.video-format"), nullptr);
+  id source_color = CFBridgingRelease(raw_color);
+  auto number = [&](NSString *field) -> NSNumber * {
+    if (![source_color isKindOfClass:NSDictionary.class])
+      return nil;
+    id value = ((NSDictionary *)source_color)[field];
+    return [value isKindOfClass:NSNumber.class] ? value : nil;
   };
-  v.color_primaries =
-      code(kCVImageBufferColorPrimariesKey, CVColorPrimariesGetIntegerCodePointForString);
-  v.transfer_characteristics =
-      code(kCVImageBufferTransferFunctionKey, CVTransferFunctionGetIntegerCodePointForString);
+  auto code = [&](NSString *field, CFStringRef key, auto convert) -> uint16_t {
+    int32_t c = 0;
+    if (NSNumber *value = number(field))
+      c = value.intValue;
+    else if (auto text = CVBufferGetAttachment(pixel, key, nullptr);
+             text && CFGetTypeID(text) == CFStringGetTypeID())
+      c = convert(static_cast<CFStringRef>(text));
+    return c > 0 && c <= UINT16_MAX && c != 2 ? uint16_t(c) : 0;
+  };
+  v.color_primaries = code(@"primaries", kCVImageBufferColorPrimariesKey,
+                           CVColorPrimariesGetIntegerCodePointForString);
+  v.transfer_characteristics = code(@"transfer", kCVImageBufferTransferFunctionKey,
+                                    CVTransferFunctionGetIntegerCodePointForString);
   v.matrix_coefficients =
-      code(kCVImageBufferYCbCrMatrixKey, CVYCbCrMatrixGetIntegerCodePointForString);
+      code(@"matrix", kCVImageBufferYCbCrMatrixKey, CVYCbCrMatrixGetIntegerCodePointForString);
   auto type = CVPixelBufferGetPixelFormatType(pixel);
   v.color_range = type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
                           type == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
                       ? 2
                       : 1;
-  v.color_evidence = v.color_primaries && v.transfer_characteristics && v.matrix_coefficients
+  if (NSNumber *value = number(@"range"))
+    v.color_range = uint8_t(std::clamp(value.intValue, 0, 255));
+  v.color_evidence = v.color_primaries || v.transfer_characteristics || v.matrix_coefficients
                          ? KIRINO_EVIDENCE_DECODED
                          : KIRINO_EVIDENCE_UNKNOWN;
   record.source.clean_aperture =

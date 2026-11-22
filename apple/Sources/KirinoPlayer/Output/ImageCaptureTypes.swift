@@ -7,46 +7,67 @@ import Foundation
 public enum ImageEncoding: Sendable, Equatable {
   case png
   case jpeg(quality: Double)
-  /// Ten-bit for an HLG image, eight-bit for an sRGB image.
+  /// Ten-bit for an HDR image, eight-bit for an sRGB image.
   case heif(quality: Double)
 }
-/// The only encoding that keeps an HLG image.
-public enum HLGImageEncoding: Sendable, Equatable {
+/// The encoding that preserves HDR.
+public enum HDRImageEncoding: Sendable, Equatable {
   case heif(quality: Double)
 }
-/// What a capture of HLG video returns. Video that is not HLG is always sRGB.
-public enum HLGVideoImage: Sendable, Equatable {
-  /// A 10-bit BT.2100 HLG image.
-  case hlg(HLGImageEncoding?)
+/// The output for an HLG or PQ video frame.
+public enum HDRVideoImage: Sendable, Equatable {
+  /// A 10-bit BT.2100 image with the input's transfer function.
+  case preserve(HDRImageEncoding?)
   /// An 8-bit sRGB image mapped with the fixed curve.
   case sdr(ImageEncoding?)
 }
 public enum ImageOutputColor: Sendable, Equatable {
-  case sRGB, sRGBMappedFromHLG, hlg
+  case sRGB, sRGBMappedFromHLG, sRGBMappedFromPQ, hlg, pq
+
+  var isHDR: Bool { self == .hlg || self == .pq }
+}
+public enum ImageCaptureFramePolicy: Sendable, Equatable {
+  /// Use an observed frame, or the accepted frame covering the playback clock.
+  case currentPlaybackFrame
+  /// Require a renderer observation or a frame held by the output.
+  case displayedOnly
+}
+
+public enum ImageCaptureFrameEvidence: Sendable, Equatable {
+  case renderer, frozen
+  case playbackClock(PlaybackTime)
+}
+
+public enum ImageCaptureCaptionStatus: Sendable, Equatable {
+  case notRequested, applied, absent
+  case unavailable(ImageCaptureUnavailable)
 }
 /// The source's colour is known only after capture, so the request says what to
 /// return for each kind of video.
 public struct ImageCaptureRequest: Sendable {
   public let includeCaptions: Bool
-  /// Encodes the sRGB image of video that is not HLG.
+  /// Encodes a captured SDR frame.
   public let sdrVideo: ImageEncoding?
-  public let hlgVideo: HLGVideoImage
+  public let hdrVideo: HDRVideoImage
+  public let framePolicy: ImageCaptureFramePolicy
   public init(
     includeCaptions: Bool = true,
-    sdrVideo: ImageEncoding? = nil, hlgVideo: HLGVideoImage = .hlg(nil)
+    sdrVideo: ImageEncoding? = nil, hdrVideo: HDRVideoImage = .preserve(nil),
+    framePolicy: ImageCaptureFramePolicy = .currentPlaybackFrame
   ) {
     self.includeCaptions = includeCaptions
     self.sdrVideo = sdrVideo
-    self.hlgVideo = hlgVideo
+    self.hdrVideo = hdrVideo
+    self.framePolicy = framePolicy
   }
   func validate() throws {
-    let hlgEncoding: ImageEncoding? =
-      switch hlgVideo {
-      case .hlg(.heif(let quality)?): .heif(quality: quality)
-      case .hlg(nil): nil
+    let hdrEncoding: ImageEncoding? =
+      switch hdrVideo {
+      case .preserve(.heif(let quality)?): .heif(quality: quality)
+      case .preserve(nil): nil
       case .sdr(let encoding): encoding
       }
-    for encoding in [sdrVideo, hlgEncoding] {
+    for encoding in [sdrVideo, hdrEncoding] {
       switch encoding {
       case .jpeg(let quality), .heif(let quality):
         guard quality.isFinite, (0...1).contains(quality) else {
@@ -56,22 +77,38 @@ public struct ImageCaptureRequest: Sendable {
       }
     }
   }
-  func plan(hlgSource: Bool) -> (ImageOutputColor, ImageEncoding?) {
-    guard hlgSource else { return (.sRGB, sdrVideo) }
-    switch hlgVideo {
-    case .hlg(.heif(let quality)?): return (.hlg, .heif(quality: quality))
-    case .hlg(nil): return (.hlg, nil)
-    case .sdr(let encoding): return (.sRGBMappedFromHLG, encoding)
+  func plan(transfer: UInt16) -> (ImageOutputColor, ImageEncoding?) {
+    guard transfer == 16 || transfer == 18 else { return (.sRGB, sdrVideo) }
+    let pq = transfer == 16
+    switch hdrVideo {
+    case .preserve(.heif(let quality)?): return (pq ? .pq : .hlg, .heif(quality: quality))
+    case .preserve(nil): return (pq ? .pq : .hlg, nil)
+    case .sdr(let encoding): return (pq ? .sRGBMappedFromPQ : .sRGBMappedFromHLG, encoding)
     }
   }
 }
+public enum ImageCaptureColorField: String, Sendable, Hashable {
+  case primaries, transfer, matrix, range
+}
+
+/// CICP codes and the CoreVideo storage range used to interpret the captured pixels.
+public struct CapturedImageColorInterpretation: Sendable, Equatable {
+  public let primaries, transfer, matrix: UInt16
+  public let range: UInt8
+  public let inferredFields, conflictingFields: Set<ImageCaptureColorField>
+}
+
 public struct CapturedImageMetadata: Sendable {
   public let identity: PresentationIdentity
+  public let output: CaptionOutputID
+  public let frameEvidence: ImageCaptureFrameEvidence
+  public let captionStatus: ImageCaptureCaptionStatus
   public let videoObservation: VideoObservationStamp
   public let captionObservation: VideoObservationStamp?
   public let pixelWidth: Int
   public let pixelHeight: Int
   public let sourceVideoMetadata: TrackVideoMetadata
+  public let colorInterpretation: CapturedImageColorInterpretation
   public let cleanAperture: CGRect
   public let outputColor: ImageOutputColor
 }
@@ -115,6 +152,8 @@ final class DisplayImageSource: @unchecked Sendable {
   let pixelBuffer: CVPixelBuffer
   let identity: PresentationIdentity
   let output: CaptionOutputID
+  let frameEvidence: ImageCaptureFrameEvidence
+  let captionStatus: ImageCaptureCaptionStatus
   let videoObservation: VideoObservationStamp
   let captions: AppliedCaptionSnapshot?
   let captionObservation: VideoObservationStamp?
@@ -122,15 +161,30 @@ final class DisplayImageSource: @unchecked Sendable {
   init(
     sample: CMSampleBuffer, pixelBuffer: CVPixelBuffer, observed: ObservedVideo,
     captions: AppliedCaptionSnapshot?, captionObservation: VideoObservationStamp?,
-    lease: PresentationLease
+    lease: PresentationLease, captionStatus: ImageCaptureCaptionStatus? = nil
   ) {
     self.sample = sample
     self.pixelBuffer = pixelBuffer
     identity = observed.identity
     output = observed.output
+    frameEvidence = observed.evidence
+    self.captionStatus =
+      captionStatus
+      ?? (captions.map {
+        $0.image == nil ? .absent : .applied
+      } ?? .notRequested)
     videoObservation = observed.stamp
     self.captions = captions
     self.captionObservation = captionObservation
     self.lease = lease
+  }
+
+  func withoutCaptions(reason: ImageCaptureUnavailable) -> DisplayImageSource {
+    let observed = ObservedVideo(
+      pixelBuffer: pixelBuffer, sample: sample, identity: identity,
+      output: output, stamp: videoObservation, evidence: frameEvidence)
+    return DisplayImageSource(
+      sample: sample, pixelBuffer: pixelBuffer, observed: observed,
+      captions: nil, captionObservation: nil, lease: lease, captionStatus: .unavailable(reason))
   }
 }

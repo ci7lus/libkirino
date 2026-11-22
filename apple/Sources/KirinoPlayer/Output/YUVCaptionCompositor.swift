@@ -209,22 +209,15 @@ final class YUVCaptionCompositor: @unchecked Sendable {
     guard ten || full || format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange else {
       throw YUVCompositionFailure.unsupportedPixelFormat
     }
-    let matrix = CVBufferCopyAttachment(pixel, kCVImageBufferYCbCrMatrixKey, nil) as? String
+    guard let color = try? ImageVideoMetadata.resolveColor(pixel) else {
+      throw YUVCompositionFailure.unsupportedColorMetadata
+    }
     let kr: Float
     let kb: Float
-    if matrix == kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String
-      || ImageVideoMetadata.readsAsBT709ForLackOfColor(pixel)
-    {
-      kr = 0.2126
-      kb = 0.0722
-    } else if matrix == kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String {
-      kr = 0.299
-      kb = 0.114
-    } else if matrix == kCVImageBufferYCbCrMatrix_ITU_R_2020 as String {
-      kr = 0.2627
-      kb = 0.0593
-    } else {
-      throw YUVCompositionFailure.unsupportedColorMetadata
+    switch color.matrix {
+    case 5, 6: (kr, kb) = (0.299, 0.114)
+    case 9: (kr, kb) = (0.2627, 0.0593)
+    default: (kr, kb) = (0.2126, 0.0722)
     }
     let top =
       CVBufferCopyAttachment(pixel, kCVImageBufferChromaLocationTopFieldKey, nil) as? String
@@ -239,18 +232,13 @@ final class YUVCaptionCompositor: @unchecked Sendable {
       kCVImageBufferChromaLocation_BottomLeft: [0, 1],
       kCVImageBufferChromaLocation_Bottom: [0.5, 1],
     ]
-    guard let location = top ?? bottom, let phase = phases[location as CFString],
+    let location = top ?? bottom ?? kCVImageBufferChromaLocation_Left as String
+    guard let phase = phases[location as CFString],
       bottom == nil || bottom == location
     else { throw YUVCompositionFailure.unsupportedColorMetadata }
-    let transferFunction =
-      CVBufferCopyAttachment(pixel, kCVImageBufferTransferFunctionKey, nil) as? String
-    guard transferFunction != kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String else {
-      throw YUVCompositionFailure.unsupportedColorMetadata
-    }
-    let hlg = transferFunction == kCVImageBufferTransferFunction_ITU_R_2100_HLG as String
-    let wide =
-      CVBufferCopyAttachment(pixel, kCVImageBufferColorPrimariesKey, nil) as? String
-      == kCVImageBufferColorPrimaries_ITU_R_2020 as String
+    let pq = color.transfer == 16
+    let hlg = color.transfer == 18
+    let wide = color.primaries == 9
     // BT.2087 linear BT.709 to BT.2020.
     let primaries: [SIMD4<Float>] =
       wide
@@ -266,7 +254,7 @@ final class YUVCaptionCompositor: @unchecked Sendable {
       cr: SIMD4(0.5, -kg / (2 * (1 - kr)), -kb / (2 * (1 - kr)), 0),
       offsets: SIMD4(
         full ? 0 : 16 * multiplier, 128 * multiplier, ten ? 65535 / 64 : 255, maximum),
-      layout: SIMD4(phase.x, phase.y, 0, hlg ? 2 : wide ? 1 : 0),
+      layout: SIMD4(phase.x, phase.y, 0, pq ? 3 : hlg ? 2 : wide ? 1 : 0),
       red: primaries[0], green: primaries[1], blue: primaries[2])
   }
 

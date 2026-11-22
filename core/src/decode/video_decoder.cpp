@@ -136,8 +136,10 @@ void describe_video(KirinoFrame &output, size_t maximum) {
     description = av_pix_fmt_desc_get(frames->sw_format);
   }
   v.bit_depth = description && description->nb_components ? description->comp[0].depth : 0;
-  if ((v.bit_depth != 8 && v.bit_depth != 10) || frame->color_trc == AVCOL_TRC_SMPTE2084 ||
-      (frame->color_trc == AVCOL_TRC_ARIB_STD_B67 && v.bit_depth != 10))
+  const bool pq = frame->color_trc == AVCOL_TRC_SMPTE2084;
+  if ((v.bit_depth != 8 && v.bit_depth != 10) ||
+      ((pq || frame->color_trc == AVCOL_TRC_ARIB_STD_B67) && v.bit_depth != 10) ||
+      (pq && (frame->flags & AV_FRAME_FLAG_INTERLACED)))
     throw Error{KIRINO_UNSUPPORTED};
   v.field_order = !(frame->flags & AV_FRAME_FLAG_INTERLACED)       ? KIRINO_FIELD_PROGRESSIVE
                   : (frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) ? KIRINO_FIELD_TOP_FIRST
@@ -485,6 +487,8 @@ KirinoStatus KirinoDecoder::receive(KirinoFrame **result) {
   }
   output->view.kind = track.kind;
   if (track.kind == KIRINO_MEDIA_VIDEO) {
+    if (output->native->color_trc == AVCOL_TRC_SMPTE2084 && track.codec != KIRINO_CODEC_HEVC)
+      return KIRINO_UNSUPPORTED;
     describe_video(*output, config.max_frame_bytes);
     if (config.video_path == KIRINO_DECODE_REQUIRE_HARDWARE && !output->view.hardware)
       return KIRINO_UNSUPPORTED;

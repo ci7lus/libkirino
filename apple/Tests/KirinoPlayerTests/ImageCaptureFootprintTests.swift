@@ -42,16 +42,16 @@ final class ImageCaptureFootprintTests: XCTestCase, @unchecked Sendable {
     }
   }
   private func source(
-    width: Int, height: Int, hlg: Bool, budget: PresentationBudget
+    width: Int, height: Int, color: ImageOutputColor, budget: PresentationBudget
   ) throws -> DisplayImageSource {
     let pixel = try XCTUnwrap(
       CMSampleBufferGetImageBuffer(
         ImageSamples.video(
           width: width, height: height,
-          pixelFormat: hlg
+          pixelFormat: color.isHDR
             ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)))
-    if hlg {
+    if color.isHDR {
       CVPixelBufferLockBaseAddress(pixel, [])
       for (plane, value) in [(0, UInt16(600)), (1, 512)] {
         let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pixel, plane))
@@ -63,7 +63,12 @@ final class ImageCaptureFootprintTests: XCTestCase, @unchecked Sendable {
       CVPixelBufferUnlockBaseAddress(pixel, [])
       for (key, value) in [
         (kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020),
-        (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_2100_HLG),
+        (
+          kCVImageBufferTransferFunctionKey,
+          color == .pq
+            ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
+            : kCVImageBufferTransferFunction_ITU_R_2100_HLG
+        ),
         (kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020),
       ] {
         CVBufferSetAttachment(pixel, key, value, .shouldPropagate)
@@ -93,14 +98,18 @@ final class ImageCaptureFootprintTests: XCTestCase, @unchecked Sendable {
       captions: nil, budget: budget)
   }
 
-  private static let cases: [String: (hlg: Bool, request: ImageCaptureRequest)] = [
-    "hlg-heif": (true, .init(hlgVideo: .hlg(.heif(quality: 0.8)))),
-    "hlg-sdr-png": (true, .init(hlgVideo: .sdr(.png))),
-    "hlg-sdr-jpeg": (true, .init(hlgVideo: .sdr(.jpeg(quality: 0.8)))),
-    "hlg-sdr-heif": (true, .init(hlgVideo: .sdr(.heif(quality: 0.8)))),
-    "sdr-png": (false, .init(sdrVideo: .png)),
-    "sdr-jpeg": (false, .init(sdrVideo: .jpeg(quality: 0.8))),
-    "sdr-heif": (false, .init(sdrVideo: .heif(quality: 0.8))),
+  private static let cases: [String: (color: ImageOutputColor, request: ImageCaptureRequest)] = [
+    "hlg-heif": (.hlg, .init(hdrVideo: .preserve(.heif(quality: 0.8)))),
+    "hlg-sdr-png": (.hlg, .init(hdrVideo: .sdr(.png))),
+    "hlg-sdr-jpeg": (.hlg, .init(hdrVideo: .sdr(.jpeg(quality: 0.8)))),
+    "hlg-sdr-heif": (.hlg, .init(hdrVideo: .sdr(.heif(quality: 0.8)))),
+    "pq-heif": (.pq, .init(hdrVideo: .preserve(.heif(quality: 0.8)))),
+    "pq-sdr-png": (.pq, .init(hdrVideo: .sdr(.png))),
+    "pq-sdr-jpeg": (.pq, .init(hdrVideo: .sdr(.jpeg(quality: 0.8)))),
+    "pq-sdr-heif": (.pq, .init(hdrVideo: .sdr(.heif(quality: 0.8)))),
+    "sdr-png": (.sRGB, .init(sdrVideo: .png)),
+    "sdr-jpeg": (.sRGB, .init(sdrVideo: .jpeg(quality: 0.8))),
+    "sdr-heif": (.sRGB, .init(sdrVideo: .heif(quality: 0.8))),
   ]
 
   /// Each case runs in a fresh child process, because freed memory that the
@@ -145,21 +154,21 @@ final class ImageCaptureFootprintTests: XCTestCase, @unchecked Sendable {
   private func measure(_ name: String, width: Int, height: Int) throws {
     let chosen = try XCTUnwrap(Self.cases[name])
     _ = try ImageCapture.render(
-      source(width: 64, height: 48, hlg: chosen.hlg, budget: PresentationBudget()),
+      source(width: 64, height: 48, color: chosen.color, budget: PresentationBudget()),
       request: chosen.request)
     let budget = PresentationBudget()
-    let value = try source(width: width, height: height, hlg: chosen.hlg, budget: budget)
+    let value = try source(width: width, height: height, color: chosen.color, budget: budget)
     let copy = budget.usage.bytes
     let before = Self.footprint()
     let sampler = Sampler()
-    let captured = try ImageCapture.render(
-      value, request: chosen.request)
+    let result = Result { try ImageCapture.render(value, request: chosen.request) }
     let growth = sampler.stop() - before
     let reserved = budget.usage.peakBytes - copy
     print(
       "FOOTPRINT \(width)x\(height) \(name): peak growth \(growth >> 20) MiB,"
         + " reserved beyond the copy \(reserved >> 20) MiB")
     XCTAssertLessThanOrEqual(growth, reserved, "\(width)x\(height) \(name)")
+    let captured = try result.get()
     withExtendedLifetime(captured) {}
   }
 }

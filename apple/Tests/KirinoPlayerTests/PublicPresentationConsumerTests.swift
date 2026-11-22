@@ -63,7 +63,7 @@ final class PublicPresentationConsumerTests: XCTestCase, @unchecked Sendable {
       let before = await session.captionInformation()
       let image = try await session.captureImage(
         ImageCaptureRequest(
-          includeCaptions: false, sdrVideo: .png, hlgVideo: .sdr(.heif(quality: 0.9))))
+          includeCaptions: false, sdrVideo: .png, hdrVideo: .sdr(.heif(quality: 0.9))))
       let after = await session.captionInformation()
       XCTAssertEqual(after.sequence, before.sequence)
       XCTAssertNotNil(image.metadata.identity.sampleID)

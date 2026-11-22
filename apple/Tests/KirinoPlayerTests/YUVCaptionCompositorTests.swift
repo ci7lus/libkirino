@@ -139,15 +139,21 @@ final class YUVCaptionCompositorTests: XCTestCase, @unchecked Sendable {
   }
 
   /// A 10-bit video-range HLG frame with BT.2020 coding, as BS4K and BS8K decode.
-  private func hlgSample(width: Int, height: Int) throws -> CMSampleBuffer {
+  private func hlgSample(
+    width: Int, height: Int,
+    transfer: CFString = kCVImageBufferTransferFunction_ITU_R_2100_HLG,
+    full: Bool = false
+  ) throws -> CMSampleBuffer {
     let sample = try ImageSamples.video(
       width: width, height: height,
-      pixelFormat: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+      pixelFormat: full
+        ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
     let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
     for (key, value) in [
       (kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020),
       (kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020),
-      (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_2100_HLG),
+      (kCVImageBufferTransferFunctionKey, transfer),
       (kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocation_TopLeft),
     ] {
       CVBufferSetAttachment(pixel, key, value, .shouldPropagate)
@@ -162,7 +168,7 @@ final class YUVCaptionCompositorTests: XCTestCase, @unchecked Sendable {
       for i in 0..<count { words[i] = UInt16(plane == 0 ? 400 : 512) << 6 }
     }
     CVPixelBufferUnlockBaseAddress(pixel, [])
-    return sample
+    return try YUVCaptionCompositor.share(sample, pixel: pixel)
   }
   private func opaque(
     red: UInt8, green: UInt8, blue: UInt8, canvas: CGSize, rect: CGRect
@@ -195,6 +201,29 @@ final class YUVCaptionCompositorTests: XCTestCase, @unchecked Sendable {
       try YUVReference.codes(result.sample, plane: 0, depth: 10).allSatisfy { abs($0 - 721) <= 1 })
     XCTAssertTrue(
       try YUVReference.codes(result.sample, plane: 1, depth: 10).allSatisfy { abs($0 - 512) <= 1 })
+  }
+
+  func testPQCaptionWhiteIs203NitsInBothRanges() async throws {
+    let compositor = try await YUVCaptionCompositor.make()
+    let transfer = kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
+    for (full, white) in [(false, 573), (true, 594)] {
+      let sample = try hlgSample(width: 8, height: 6, transfer: transfer, full: full)
+      let result = try await compositor.compose(
+        sample: sample, identity: identity,
+        captions: captions(
+          opaque(
+            red: 255, green: 255, blue: 255, canvas: CGSize(width: 8, height: 6),
+            rect: CGRect(x: 0, y: 0, width: 8, height: 2))))
+      let luma = try YUVReference.codes(result.sample, plane: 0, depth: 10)
+      XCTAssertTrue(luma.prefix(16).allSatisfy { abs($0 - white) <= 1 })
+      XCTAssertTrue(luma.dropFirst(16).allSatisfy { $0 == 400 })
+      XCTAssertTrue(
+        try YUVReference.codes(result.sample, plane: 1, depth: 10).allSatisfy { $0 == 512 })
+      let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(result.sample))
+      XCTAssertEqual(
+        CVBufferCopyAttachment(pixel, kCVImageBufferTransferFunctionKey, nil) as? String,
+        transfer as String)
+    }
   }
 
   func testHLGCaptionColorUsesBT2020AndTopLeftChromaRows() async throws {
@@ -330,11 +359,11 @@ final class YUVCaptionCompositorTests: XCTestCase, @unchecked Sendable {
     let compositor = try await YUVCaptionCompositor.make()
     let sample = try YUVReference.sample(depth: 8, full: false, matrix: 1)
     let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
-    CVBufferRemoveAttachment(pixel, kCVImageBufferYCbCrMatrixKey)
+    setVideoFormat(pixel, primaries: 1, transfer: 1, matrix: 8)
     do {
       _ = try await compositor.compose(
         sample: sample, identity: identity, captions: captions(YUVReference.overlay()))
-      XCTFail("Unknown matrix was accepted")
+      XCTFail("Unsupported matrix was accepted")
     } catch { XCTAssertEqual(error as? YUVCompositionFailure, .unsupportedColorMetadata) }
   }
   func testVideoDeclaringNoColorComposesCaptionsAsBT709() async throws {
@@ -354,17 +383,18 @@ final class YUVCaptionCompositorTests: XCTestCase, @unchecked Sendable {
     }
     XCTAssertNil(CVBufferCopyAttachment(pixel, kCVImageBufferYCbCrMatrixKey, nil))
   }
-  func testPartlyDeclaredColorIsRefused() async throws {
+  func testPartlyDeclaredColorComposesCaptions() async throws {
     let compositor = try await YUVCaptionCompositor.make()
     let sample = try YUVReference.sample(depth: 8, full: false, matrix: 1)
     let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
     CVBufferRemoveAttachment(pixel, kCVImageBufferYCbCrMatrixKey)
     setVideoFormat(pixel, primaries: -1, transfer: -1, matrix: -1)
-    do {
-      _ = try await compositor.compose(
-        sample: sample, identity: identity, captions: captions(YUVReference.overlay()))
-      XCTFail("Partly declared colour was accepted")
-    } catch { XCTAssertEqual(error as? YUVCompositionFailure, .unsupportedColorMetadata) }
+    let result = try await compositor.compose(
+      sample: sample, identity: identity, captions: captions(YUVReference.overlay()))
+    let actual = try YUVReference.codes(result.sample, plane: 0, depth: 8)
+    let expected = YUVReference.expected(depth: 8, full: false, matrix: 1, plane: 0)
+    XCTAssertEqual(actual.count, expected.count)
+    XCTAssertLessThanOrEqual(zip(actual, expected).map { abs($0 - $1) }.max() ?? Int.max, 1)
   }
   private func removeColor(_ pixel: CVPixelBuffer) {
     for key in [

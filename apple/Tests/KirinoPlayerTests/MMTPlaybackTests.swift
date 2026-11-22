@@ -2,6 +2,7 @@
 import CoreMedia
 import CoreVideo
 import Foundation
+import ImageIO
 import KirinoAppleBridge
 import XCTest
 
@@ -176,7 +177,7 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
         sampleID: VideoSampleIdentity(serial: 1, decodedFrameSerial: 1, outputIndex: 0),
         trackID: PlaybackTrackID(sourceID: id, value: 1), pts: .invalid,
         duration: .invalid)
-      for hlgVideo in [HLGVideoImage.hlg(.heif(quality: 0.8)), .sdr(.heif(quality: 0.8))] {
+      for hdrVideo in [HDRVideoImage.preserve(.heif(quality: 0.8)), .sdr(.heif(quality: 0.8))] {
         let result = Result {
           let captured = try ImageCapture.render(
             ImageCapture.copy(
@@ -185,7 +186,7 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
                 output: .normal,
                 stamp: VideoObservationStamp(revision: 1, uptimeNanoseconds: 1)),
               captions: nil, budget: PresentationBudget()),
-            request: .init(hlgVideo: hlgVideo))
+            request: .init(hdrVideo: hdrVideo))
           return CaptureOutcome(
             color: captured.metadata.outputColor, width: captured.image.width,
             height: captured.image.height)
@@ -205,6 +206,40 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
         .success(.init(color: .hlg, width: 3840, height: 2160)),
         .success(.init(color: .sRGBMappedFromHLG, width: 3840, height: 2160)),
       ])
+  }
+
+  @OutputActor func testSyntheticColorRecordingsCaptureThroughPlaybackSession() async throws {
+    let fixtures = fixture.deletingLastPathComponent()
+    for (name, color, transfer, depth) in [
+      ("hevc-pq-hdr10.ts", ImageOutputColor.pq, 16, 10),
+      ("hevc-pq-hdr10.mmts", .pq, 16, 10),
+      ("avc-xvycc.ts", .sRGB, 11, 8),
+    ] {
+      let url = fixtures.appendingPathComponent(name)
+      try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "Missing \(name)")
+      let backend = FakeOutput()
+      backend.autoComplete = true
+      backend.onVideoSample = { [weak backend] in backend?.displayedSample = $0 }
+      let session = PlaybackSession(
+        output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
+      addTeardownBlock { await session.stop() }
+      _ = try await session.prepare(PlaybackSourceContext(.file(url)))
+      try await session.play()
+      let captured = try await session.captureImage(
+        .init(
+          includeCaptions: false, sdrVideo: .png,
+          hdrVideo: .preserve(.heif(quality: 1))))
+      XCTAssertEqual(
+        captured.metadata.sourceVideoMetadata.transferCharacteristics, UInt16(transfer), name)
+      XCTAssertEqual(captured.metadata.outputColor, color, name)
+      XCTAssertEqual([captured.image.width, captured.image.height], [320, 180], name)
+      let data = try XCTUnwrap(captured.encodedData, name)
+      let reader = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil), name)
+      let properties = try XCTUnwrap(
+        CGImageSourceCopyPropertiesAtIndex(reader, 0, nil) as? [String: Any], name)
+      XCTAssertEqual(properties[kCGImagePropertyDepth as String] as? Int, depth, name)
+      await session.stop()
+    }
   }
 
   func testRealBS4KSDRVideoCapturesAsSRGB() async throws {

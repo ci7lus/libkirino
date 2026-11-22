@@ -54,6 +54,53 @@ final class ImageCaptureConcurrencyTests: XCTestCase, @unchecked Sendable {
     let status = await Task.detached { gate.waitForEntry() }.value
     XCTAssertEqual(status, .success)
   }
+  @OutputActor func testRunningCaptureUsesCurrentAcceptedFrameWhenRendererReturnsNil() async throws
+  {
+    let gate = ImageRenderGate()
+    gate.release.signal()
+    let (session, backend, _) = try await setup(gate)
+    addTeardownBlock { await session.stop() }
+    backend.displayedSample = nil
+    backend.currentTime = CMTime(value: 1, timescale: 60)
+    let result = try await session.captureImage(.init(includeCaptions: false))
+    XCTAssertEqual(result.metadata.identity.sampleID?.serial, 1)
+    XCTAssertEqual(result.metadata.output, .normal)
+    XCTAssertEqual(
+      result.metadata.frameEvidence,
+      .playbackClock(
+        PlaybackTime(value: 1, timescale: 60, epoch: result.metadata.identity.scope.epoch)))
+    XCTAssertEqual(result.metadata.captionStatus, .notRequested)
+    XCTAssertEqual(result.image.width, 64)
+  }
+  @OutputActor func testDisplayedOnlyRejectsClockFrameAndDefaultRejectsExpiredFrame() async throws {
+    let gate = ImageRenderGate()
+    let (session, backend, _) = try await setup(gate)
+    addTeardownBlock { await session.stop() }
+    backend.displayedSample = nil
+    backend.currentTime = CMTime(value: 1, timescale: 60)
+    do {
+      _ = try await session.captureImage(.init(includeCaptions: false, framePolicy: .displayedOnly))
+      XCTFail("Strict capture selected a frame without renderer evidence")
+    } catch {
+      XCTAssertEqual(error as? ImageCaptureFailure, .unavailable(.runningObservationUnavailable))
+    }
+    backend.currentTime = CMTime(value: 1, timescale: 30)
+    do {
+      _ = try await session.captureImage(.init(includeCaptions: false))
+      XCTFail("Capture selected a frame at its exclusive end")
+    } catch {
+      XCTAssertEqual(error as? ImageCaptureFailure, .unavailable(.runningObservationUnavailable))
+    }
+  }
+  func testCaptureReportsAbsentForCatalogWithoutCaptionComponents() async throws {
+    let gate = ImageRenderGate()
+    gate.release.signal()
+    let (session, _, _) = try await setup(gate)
+    addTeardownBlock { await session.stop() }
+    let result = try await session.captureImage(.init(framePolicy: .displayedOnly))
+    XCTAssertEqual(result.metadata.captionStatus, .absent)
+    XCTAssertNil(result.captions?.image)
+  }
   func testCancelDuringNoncancelableWorkDropsDeliveryAndReleasesBudget() async throws {
     let gate = ImageRenderGate()
     let (session, _, _) = try await setup(gate)

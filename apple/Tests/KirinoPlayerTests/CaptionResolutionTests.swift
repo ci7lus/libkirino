@@ -253,7 +253,7 @@ extension CaptionResolutionTests {
         videoRevision: 2))
   }
   func testGeometryDoesNotRequireExportColorMetadata() throws {
-    let sample = try SyntheticSamples.video()
+    let sample = try ImageSamples.video()
     let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
     CVBufferSetAttachment(
       pixel, kCVImageBufferPixelAspectRatioKey,
@@ -261,7 +261,12 @@ extension CaptionResolutionTests {
         kCVImageBufferPixelAspectRatioHorizontalSpacingKey: 4,
         kCVImageBufferPixelAspectRatioVerticalSpacingKey: 3,
       ] as CFDictionary, .shouldPropagate)
-    XCTAssertThrowsError(try ImageVideoMetadata.read(pixel))
+    CVBufferSetAttachment(
+      pixel, "org.libkirino.video-format" as CFString,
+      ["matrix": 8] as CFDictionary, .shouldPropagate)
+    XCTAssertThrowsError(try ImageVideoMetadata.resolveColor(sample)) {
+      XCTAssertEqual($0 as? ImageCaptureFailure, .unsupportedColorMetadata)
+    }
     let geometry = try XCTUnwrap(CaptionVideoGeometry.read(sample))
     XCTAssertEqual(geometry.sarNumerator, 4)
     XCTAssertEqual(geometry.width, 64)

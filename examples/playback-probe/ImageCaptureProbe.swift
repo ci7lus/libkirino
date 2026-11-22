@@ -13,6 +13,10 @@ private struct CapturedImageEvidence: Encodable {
   let videoObservation: VideoObservationStamp
   let captionObservation: VideoObservationStamp?
   let captionSequence: UInt64?
+  let output, frameEvidence, captionStatus, outputColor: String
+  let playbackClock: PlaybackTime?
+  let inferredColorFields, conflictingColorFields: [String]
+  let encoding: String?
   let encodedSHA256: String?
 }
 
@@ -25,6 +29,7 @@ private struct ImageCaptureProbeReport: Encodable {
   var releasedOwners = -1
   var retainedAfterStop = false
   var audioBefore = 0, audioAfter = 0
+  var audioExpected = false
   var peakImageBytes = 0
   var dimensions: [[Int]] = []
   var images: [CapturedImageEvidence] = []
@@ -39,24 +44,22 @@ private struct ImageCaptureProbeReport: Encodable {
   let session = await PlaybackSession()
   var held: [CapturedImage] = []
   do {
-    _ = try await session.prepare(PlaybackSourceContext(.file(options.fixture)))
+    try await session.setMinimumVideoHeight(options.minimumVideoHeight)
+    let service = options.serviceID.map { PlaybackServiceSelector.ts(serviceID: $0) } ?? .automatic
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(options.fixture)), service: service)
+    report.audioExpected = catalog.tracks.contains { $0.kind == .audio }
     await session.setMuted(true)
     let window = show(session)
     defer { window.orderOut(nil) }
     try await session.play()
-    let deadline = ContinuousClock.now + .seconds(3)
-    while ContinuousClock.now < deadline {
-      let observation = await session.observation()
-      if observation.rendererRate == 1, observation.displayedSampleID != nil { break }
-      try await Task.sleep(for: .milliseconds(20))
-    }
     report.audioBefore = await session.observation().audioSamples
     for index in 0..<4 {
       let encoding: ImageEncoding? = index == 0 ? .png : index == 1 ? .jpeg(quality: 1) : nil
-      let captured = try await session.captureImage(ImageCaptureRequest(sdrVideo: encoding))
-      guard captured.metadata.identity.sampleID != nil,
-        captured.metadata.outputColor == .sRGB
-      else {
+      let hdrEncoding: HDRImageEncoding? = encoding == nil ? nil : .heif(quality: 1)
+      let captured = try await session.captureImage(
+        .init(sdrVideo: encoding, hdrVideo: .preserve(hdrEncoding)))
+      guard captured.metadata.identity.sampleID != nil else {
         throw NSError(domain: "ImageCaptureProbe", code: 1)
       }
       if let data = captured.encodedData {
@@ -67,6 +70,12 @@ private struct ImageCaptureProbeReport: Encodable {
         }
       }
       let metadata = captured.metadata
+      let (evidence, clock): (String, PlaybackTime?) =
+        switch metadata.frameEvidence {
+        case .renderer: ("renderer", nil)
+        case .frozen: ("frozen", nil)
+        case .playbackClock(let position): ("playbackClock", position)
+        }
       report.images.append(
         CapturedImageEvidence(
           source: metadata.identity.scope.sourceID,
@@ -76,6 +85,13 @@ private struct ImageCaptureProbeReport: Encodable {
           videoObservation: metadata.videoObservation,
           captionObservation: metadata.captionObservation,
           captionSequence: captured.captions?.sequence,
+          output: String(describing: metadata.output), frameEvidence: evidence,
+          captionStatus: String(describing: metadata.captionStatus),
+          outputColor: String(describing: metadata.outputColor), playbackClock: clock,
+          inferredColorFields: metadata.colorInterpretation.inferredFields.map(\.rawValue).sorted(),
+          conflictingColorFields: metadata.colorInterpretation.conflictingFields.map(\.rawValue)
+            .sorted(),
+          encoding: captured.encoding.map { String(describing: $0) },
           encodedSHA256: captured.encodedData.map {
             SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined()
           }))
@@ -103,7 +119,7 @@ private struct ImageCaptureProbeReport: Encodable {
     try await Task.sleep(for: .milliseconds(100))
     report.releasedOwners = await session.presentationResourceUsage().imageOwners
     guard report.captures == 4, report.resultLimitRejected, report.retainedAfterStop,
-      report.releasedOwners == 0, report.audioAfter > report.audioBefore,
+      report.releasedOwners == 0, !report.audioExpected || report.audioAfter > report.audioBefore,
       report.stoppedCaptureUnavailable
     else {
       throw NSError(domain: "ImageCaptureProbe", code: 3)

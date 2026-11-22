@@ -33,9 +33,9 @@ final class ImageRasterOwner {
     guard
       let image = CGImage(
         width: layout.width, height: layout.height,
-        bitsPerComponent: color == .hlg ? 10 : 8,
+        bitsPerComponent: color.isHDR ? 10 : 8,
         bitsPerPixel: 32, bytesPerRow: layout.rowBytes, space: colorSpace,
-        bitmapInfo: color == .hlg
+        bitmapInfo: color.isHDR
           ? CGBitmapInfo(
             rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue
               | CGBitmapInfo.byteOrder32Little.rawValue
@@ -127,7 +127,9 @@ enum ImageEncoder {
     case .jpeg(let quality):
       type = "public.jpeg" as CFString
       properties = [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
-    case .heif: preconditionFailure("HEIF is encoded from the CoreImage graph")
+    case .heif(let quality):
+      type = "public.heic" as CFString
+      properties = [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
     }
     guard
       let destination = CGImageDestinationCreateWithDataConsumer(
@@ -150,7 +152,7 @@ enum ImageEncoder {
         quality
     ]
     let encoded: Data?
-    if color == .hlg {
+    if color.isHDR {
       encoded = try? context.heif10Representation(
         of: image, colorSpace: colorSpace, options: options)
     } else {

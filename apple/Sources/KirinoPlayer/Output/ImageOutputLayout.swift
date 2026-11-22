@@ -86,65 +86,130 @@ enum ImageVideoMetadata {
     CVBufferCopyAttachment(pixel, "org.libkirino.video-format" as CFString, nil)
       as? [String: NSNumber]
   }
-  private static func declaresNoColor(_ raw: [String: NSNumber]?) -> Bool {
-    ["primaries", "transfer", "matrix"].allSatisfy { raw?[$0]?.int32Value == -1 }
+
+  private static func declared(_ raw: [String: NSNumber]?, _ field: ImageCaptureColorField)
+    -> UInt16?
+  {
+    guard let code = raw?[field.rawValue]?.intValue, let value = UInt16(exactly: code),
+      value != 0, field == .range || value != 2
+    else { return nil }
+    return value
   }
-  private static var bt709Attachments: [(CFString, CFString)] {
-    [
-      (kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2),
-      (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2),
-      (kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2),
-    ]
+
+  private static func tagged(_ pixel: CVPixelBuffer, _ field: ImageCaptureColorField) -> UInt16? {
+    let key: CFString
+    let convert: (CFString) -> Int32
+    switch field {
+    case .primaries:
+      key = kCVImageBufferColorPrimariesKey
+      convert = CVColorPrimariesGetIntegerCodePointForString
+    case .transfer:
+      key = kCVImageBufferTransferFunctionKey
+      convert = CVTransferFunctionGetIntegerCodePointForString
+    case .matrix:
+      key = kCVImageBufferYCbCrMatrixKey
+      convert = CVYCbCrMatrixGetIntegerCodePointForString
+    case .range:
+      let format = CVPixelBufferGetPixelFormatType(pixel)
+      switch format {
+      case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+        return 1
+      case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+        return 2
+      default: return nil
+      }
+    }
+    guard let value = CVBufferCopyAttachment(pixel, key, nil) as? String,
+      let code = UInt16(exactly: convert(value as CFString)), code != 0, code != 2
+    else { return nil }
+    return code
   }
-  /// ARIB STD-B32 part 1 5.1.1 has receivers read MPEG-2 video without a colour
-  /// description as BT.709. HEVC must carry one (5.1.3); video that omits it is read the same.
-  static func readsAsBT709ForLackOfColor(_ pixel: CVPixelBuffer) -> Bool {
-    declaresNoColor(videoFormat(pixel))
-      && bt709Attachments.allSatisfy { CVBufferCopyAttachment(pixel, $0.0, nil) == nil }
-  }
-  static func assumeBT709WhenNoColorDeclared(_ pixel: CVPixelBuffer) {
-    guard readsAsBT709ForLackOfColor(pixel) else { return }
-    for (key, value) in bt709Attachments {
-      CVBufferSetAttachment(pixel, key, value, .shouldPropagate)
+
+  private static func canonical(_ code: UInt16, _ field: ImageCaptureColorField) -> UInt16 {
+    switch (field, code) {
+    case (.matrix, 5): return 6
+    case (.transfer, 6), (.transfer, 14), (.transfer, 15): return 1
+    default: return code
     }
   }
+
+  static func resolveColor(_ sample: CMSampleBuffer) throws -> CapturedImageColorInterpretation {
+    guard let pixel = CMSampleBufferGetImageBuffer(sample) else {
+      throw ImageCaptureFailure.unsupportedPixelFormat
+    }
+    return try resolveColor(pixel)
+  }
+
+  static func resolveColor(_ pixel: CVPixelBuffer) throws -> CapturedImageColorInterpretation {
+    let raw = videoFormat(pixel)
+    var inferred: Set<ImageCaptureColorField> = []
+    var conflicts: Set<ImageCaptureColorField> = []
+    func choose(_ field: ImageCaptureColorField) -> UInt16? {
+      let original = declared(raw, field)
+      let attached = tagged(pixel, field)
+      if let original, let attached, canonical(original, field) != canonical(attached, field) {
+        conflicts.insert(field)
+      }
+      if field == .range {
+        if original == nil, attached != nil { inferred.insert(field) }
+        return attached
+      }
+      if original == nil && (attached == nil || raw?[field.rawValue] != nil) {
+        inferred.insert(field)
+      }
+      return original ?? attached
+    }
+
+    guard let range = choose(.range) else { throw ImageCaptureFailure.unsupportedPixelFormat }
+    let transfer = choose(.transfer) ?? 1
+    let declaredPrimaries = choose(.primaries)
+    let declaredMatrix = choose(.matrix)
+    let hdr = transfer == 16 || transfer == 18
+    let matrix = declaredMatrix ?? (hdr ? 9 : declaredPrimaries ?? 1)
+    let primaries = declaredPrimaries ?? (hdr ? 9 : matrix)
+    guard [1, 5, 6, 9].contains(primaries), [1, 5, 6, 9].contains(matrix),
+      [1, 6, 11, 13, 14, 15, 16, 18].contains(transfer)
+    else { throw ImageCaptureFailure.unsupportedColorMetadata }
+    if hdr {
+      let format = CVPixelBufferGetPixelFormatType(pixel)
+      guard primaries == 9, matrix == 9,
+        format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+          || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+      else { throw ImageCaptureFailure.unsupportedColorMetadata }
+    }
+    return CapturedImageColorInterpretation(
+      primaries: primaries, transfer: transfer, matrix: matrix, range: UInt8(range),
+      inferredFields: inferred, conflictingFields: conflicts)
+  }
+
+  static func apply(_ color: CapturedImageColorInterpretation, to pixel: CVPixelBuffer) {
+    let tags = [
+      (
+        kCVImageBufferColorPrimariesKey,
+        CVColorPrimariesGetStringForIntegerCodePoint(Int32(color.primaries))
+      ),
+      (
+        kCVImageBufferTransferFunctionKey,
+        CVTransferFunctionGetStringForIntegerCodePoint(Int32(canonical(color.transfer, .transfer)))
+      ),
+      (
+        kCVImageBufferYCbCrMatrixKey,
+        CVYCbCrMatrixGetStringForIntegerCodePoint(Int32(canonical(color.matrix, .matrix)))
+      ),
+    ]
+    for (key, tag) in tags {
+      if let value = tag?.takeUnretainedValue() {
+        CVBufferSetAttachment(pixel, key, value, .shouldPropagate)
+      }
+    }
+  }
+
   static func read(_ pixel: CVPixelBuffer) throws -> (TrackVideoMetadata, UInt64, UInt64) {
     let raw = videoFormat(pixel)
-    let undeclared = declaresNoColor(raw)
-    func code(_ key: CFString, _ convert: (CFString) -> Int32) throws -> Int32 {
-      guard let text = CVBufferCopyAttachment(pixel, key, nil) as? String else {
-        throw ImageCaptureFailure.unsupportedColorMetadata
-      }
-      return convert(text as CFString)
-    }
-    let primaries = try code(
-      kCVImageBufferColorPrimariesKey, CVColorPrimariesGetIntegerCodePointForString)
-    let transfer = try code(
-      kCVImageBufferTransferFunctionKey, CVTransferFunctionGetIntegerCodePointForString)
-    let matrix = try code(
-      kCVImageBufferYCbCrMatrixKey, CVYCbCrMatrixGetIntegerCodePointForString)
-    guard [1, 5, 6, 9].contains(primaries), [1, 6, 13, 14, 15, 18].contains(transfer),
-      [1, 5, 6, 9].contains(matrix),
-      !undeclared || (primaries == 1 && transfer == 1 && matrix == 1)
-    else { throw ImageCaptureFailure.unsupportedColorMetadata }
-    // Transfers 6, 14 and 15 use the BT.709 function, which CoreVideo names as 1.
-    func function(_ code: Int32) -> Int32 { [6, 14, 15].contains(code) ? 1 : code }
-    for (key, value, same) in [
-      ("primaries", primaries, { (a: Int32, b: Int32) in a == b }),
-      ("transfer", transfer, { function($0) == function($1) }),
-      ("matrix", matrix, { (a: Int32, b: Int32) in a == b }),
-    ] {
-      if !undeclared, let original = raw?[key], !same(original.int32Value, value) {
-        throw ImageCaptureFailure.unsupportedColorMetadata
-      }
-    }
-    let format = CVPixelBufferGetPixelFormatType(pixel)
-    let full =
-      format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-      || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-    let range: UInt8 = full ? 2 : 1
-    if let original = raw?["range"], original.uint8Value != range {
-      throw ImageCaptureFailure.unsupportedColorMetadata
+    func original(_ field: ImageCaptureColorField) -> UInt16 {
+      raw?[field.rawValue] == nil ? tagged(pixel, field) ?? 0 : declared(raw, field) ?? 0
     }
     let (numerator, denominator) = try pixelAspectRatio(pixel)
     var metadata = KirinoVideoMetadata()
@@ -153,13 +218,16 @@ enum ImageVideoMetadata {
     let hasSAR = CVBufferCopyAttachment(pixel, kCVImageBufferPixelAspectRatioKey, nil) != nil
     metadata.sar_num = hasSAR ? Int32(numerator) : 0
     metadata.sar_den = hasSAR ? Int32(denominator) : 0
-    metadata.color_primaries = undeclared ? 0 : UInt16(primaries)
-    metadata.transfer_characteristics = undeclared ? 0 : UInt16(transfer)
-    metadata.matrix_coefficients = undeclared ? 0 : UInt16(matrix)
-    metadata.color_range = range
+    metadata.color_primaries = original(.primaries)
+    metadata.transfer_characteristics = original(.transfer)
+    metadata.matrix_coefficients = original(.matrix)
+    metadata.color_range = UInt8(clamping: original(.range))
     metadata.dimensions_evidence = KIRINO_EVIDENCE_DECODED
     metadata.sar_evidence = hasSAR ? KIRINO_EVIDENCE_DECODED : KIRINO_EVIDENCE_UNKNOWN
-    metadata.color_evidence = undeclared ? KIRINO_EVIDENCE_UNKNOWN : KIRINO_EVIDENCE_DECODED
+    metadata.color_evidence =
+      metadata.color_primaries != 0 || metadata.transfer_characteristics != 0
+        || metadata.matrix_coefficients != 0
+      ? KIRINO_EVIDENCE_DECODED : KIRINO_EVIDENCE_UNKNOWN
     return (TrackVideoMetadata(metadata), numerator, denominator)
   }
 }

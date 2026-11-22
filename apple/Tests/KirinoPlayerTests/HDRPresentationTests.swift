@@ -161,6 +161,20 @@ final class HDRPresentationTests: XCTestCase, @unchecked Sendable {
     XCTAssertLessThanOrEqual(
       luma.max() ?? 0, whiteCode(full: false) + 1,
       "caption white stays at the reference white, not the HLG peak")
+
+    let (capture, _) = try await branch.capture(
+      .init(framePolicy: .displayedOnly), scope: scope,
+      nativeEpoch: media.nativeEpoch, track: media.trackID, selection: media.videoRevision)
+    XCTAssertEqual(capture.captionStatus, .applied)
+    XCTAssertNotNil(capture.captions?.image)
+    XCTAssertEqual(
+      try YUVReference.codes(capture.video.sample, plane: 0, depth: 10),
+      try YUVReference.codes(sample, plane: 0, depth: 10))
+    let (videoOnly, _) = try await branch.capture(
+      .init(includeCaptions: false), scope: scope,
+      nativeEpoch: media.nativeEpoch, track: media.trackID, selection: media.videoRevision)
+    XCTAssertEqual(videoOnly.captionStatus, .notRequested)
+    XCTAssertNil(videoOnly.captions)
   }
 
   // MARK: Minimum-height scaling
@@ -251,7 +265,7 @@ final class HDRPresentationTests: XCTestCase, @unchecked Sendable {
 
   func testCaptureOfADisplayMappedFrameIsNotMappedAgain() async throws {
     let source = try HLGSamples.sample(luma: 721)
-    let request = ImageCaptureRequest(hlgVideo: .sdr(nil))
+    let request = ImageCaptureRequest(hdrVideo: .sdr(nil))
     let direct = try ImageCapture.render(observed(source), request: request)
     XCTAssertEqual(direct.metadata.outputColor, .sRGBMappedFromHLG)
     let mapped = try await SDRDisplayConverter(maxBytes: 64 << 20)
@@ -264,7 +278,7 @@ final class HDRPresentationTests: XCTestCase, @unchecked Sendable {
       XCTAssertLessThanOrEqual(abs(value - reference), 3, "channel \(channel)")
     }
     let original = try ImageCapture.render(
-      observed(source), request: .init(hlgVideo: .hlg(nil)))
+      observed(source), request: .init(hdrVideo: .preserve(nil)))
     XCTAssertEqual(original.metadata.outputColor, .hlg, "the source still captures as HLG")
   }
 

@@ -119,7 +119,8 @@ public struct AppliedCaptionSnapshot: Sendable {
   func identifying(_ identity: PresentationIdentity) -> Self {
     Self(
       scope: scope, sequence: sequence, image: image, position: position, output: output,
-      identity: identity, caption: caption, superimpose: superimpose, geometry: geometry)
+      identity: identity, caption: caption, superimpose: superimpose, geometry: geometry,
+      activity: activity, routeRevision: routeRevision)
   }
   func scoped(_ scope: CaptionScope, sequence: UInt64) -> Self {
     Self(

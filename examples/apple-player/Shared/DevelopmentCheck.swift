@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import CryptoKit
 import Darwin
+import ImageIO
 import KirinoPlayer
 import MachO
 import SwiftUI
@@ -8,9 +9,10 @@ import SwiftUI
 enum DevelopmentCheck {
   @MainActor static func runIfRequested() {
     let fixture: URL
+    let captureCheck = CommandLine.arguments.contains("--capture-check")
     if let path = ProcessInfo.processInfo.environment["KIRINO_CONSUMER_CHECK"] {
       fixture = URL(fileURLWithPath: path)
-    } else if CommandLine.arguments.contains("--dependency-check") {
+    } else if captureCheck || CommandLine.arguments.contains("--dependency-check") {
       fixture = URL.documentsDirectory.appending(path: "validation.ts")
     } else {
       return
@@ -27,6 +29,14 @@ enum DevelopmentCheck {
           .init(information: [.catalog, .resources, .events]))
         let catalog = try await session.prepare(PlaybackSourceContext(.file(fixture)))
         try await session.play()
+        if captureCheck {
+          try await capture(session, stage: "playing")
+          await session.pause()
+          try await capture(session, stage: "paused")
+          await session.stop()
+          fflush(stdout)
+          exit(0)
+        }
         var resourceCount = 0
         var bodyByteCounts: [Int] = []
         var bodyHashes: [String] = []
@@ -100,5 +110,24 @@ enum DevelopmentCheck {
         exit(1)
       }
     }
+  }
+
+  private static func capture(_ session: PlaybackSession, stage: String) async throws {
+    let image = try await session.captureImage(
+      .init(
+        includeCaptions: false, sdrVideo: .heif(quality: 0.9),
+        hdrVideo: .preserve(.heif(quality: 0.9))))
+    guard let data = image.encodedData else { throw ImageCaptureFailure.encodingFailed }
+    let file = URL.documentsDirectory.appending(path: "validation-capture-\(stage).heic")
+    try data.write(to: file, options: .atomic)
+    guard let reader = CGImageSourceCreateWithURL(file as CFURL, nil),
+      let decoded = CGImageSourceCreateImageAtIndex(
+        reader, 0, [kCGImageSourceDecodeRequest: kCGImageSourceDecodeToHDR] as CFDictionary),
+      decoded.width == image.image.width, decoded.height == image.image.height
+    else { throw ImageCaptureFailure.encodingFailed }
+    let metadata = image.metadata
+    print(
+      "consumer capture=\(stage) \(decoded.width)x\(decoded.height) \(metadata.outputColor) \(metadata.frameEvidence)"
+    )
   }
 }

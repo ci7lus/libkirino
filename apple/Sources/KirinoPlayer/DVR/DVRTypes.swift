@@ -25,8 +25,8 @@ public struct DVRResourceLimits: Sendable {
 
   public func recommended(for buffers: PlaybackBufferConfiguration) throws -> DVRResourceLimits {
     var copy = self
-    copy.maxTotalBytes = Int.max
-    var native = try DVRConfiguration(buffers: buffers, resourceLimits: copy).native
+    var native = try DVRConfiguration(buffers: buffers, resourceLimits: self).nativeLimits(
+      ignoringTotal: true)
     var total: UInt64 = 0
     var detail = KirinoDVRFailureDetail()
     let result = kirino_dvr_recommended_total_bytes(&native, &total, &detail)
@@ -48,32 +48,37 @@ public struct DVRConfiguration: Sendable {
   }
   var native: KirinoDVRLimits {
     get throws {
-      let p = buffers.pastBufferBytes
-      let f = buffers.futureBufferBytes
-      let l = resourceLimits
-      let values = [
-        p, f, l.maxTotalBytes, l.indexBytes, l.bootstrapBytes,
-        l.readers, l.readerBytes, l.jobs, l.exportPinBytes, l.writerQueueBytes, l.snapshotBytes,
-      ]
-      guard values.allSatisfy({ $0 >= 0 }), l.indexEntries.map({ $0 >= 0 }) ?? true,
-        l.maxTotalBytes > 0,
-        p == 0 || p >= 188, f == 0 || f >= 188,
-        p <= Int.max - f, p == 0 || p + f <= l.maxTotalBytes
-      else {
+      var limits = try nativeLimits()
+      var detail = KirinoDVRFailureDetail()
+      let result = kirino_dvr_validate_limits(&limits, &detail)
+      if result == KIRINO_INVALID_DATA {
         throw DVRFailure.precondition(
           .invalidConfiguration, operation: .configuration, stage: .configuration)
       }
-      return KirinoDVRLimits(
-        max_total_bytes: UInt64(l.maxTotalBytes), max_past_bytes: UInt64(p),
-        max_future_bytes: UInt64(f), max_index_bytes: UInt64(l.indexBytes),
-        max_index_entries: l.indexEntries.map(UInt64.init) ?? KIRINO_DVR_AUTOMATIC_INDEX_ENTRIES,
-        max_bootstrap_bytes: UInt64(l.bootstrapBytes),
-        max_readers: UInt64(l.readers), max_reader_bytes: UInt64(l.readerBytes),
-        max_jobs: UInt64(l.jobs),
-        max_export_pin_bytes: UInt64(l.exportPinBytes),
-        max_writer_queue_bytes: UInt64(l.writerQueueBytes),
-        max_snapshot_bytes: UInt64(l.snapshotBytes))
+      try checkDVRResult(result, operation: .configuration, stage: .configuration, detail: detail)
+      return limits
     }
+  }
+  func nativeLimits(ignoringTotal: Bool = false) throws -> KirinoDVRLimits {
+    func convert(_ value: Int) throws -> UInt64 {
+      guard let converted = UInt64(exactly: value) else {
+        throw DVRFailure.precondition(
+          .invalidConfiguration, operation: .configuration, stage: .configuration)
+      }
+      return converted
+    }
+    let l = resourceLimits
+    return try KirinoDVRLimits(
+      max_total_bytes: ignoringTotal ? 0 : convert(l.maxTotalBytes),
+      max_past_bytes: convert(buffers.pastBufferBytes),
+      max_future_bytes: convert(buffers.futureBufferBytes),
+      max_index_bytes: convert(l.indexBytes),
+      max_index_entries: l.indexEntries.map(convert) ?? KIRINO_DVR_AUTOMATIC_INDEX_ENTRIES,
+      max_bootstrap_bytes: convert(l.bootstrapBytes),
+      max_readers: convert(l.readers), max_reader_bytes: convert(l.readerBytes),
+      max_jobs: convert(l.jobs), max_export_pin_bytes: convert(l.exportPinBytes),
+      max_writer_queue_bytes: convert(l.writerQueueBytes),
+      max_snapshot_bytes: convert(l.snapshotBytes))
   }
 }
 public enum DVRAvailability: Sendable, Equatable { case disabled, enabled }

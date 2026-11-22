@@ -387,6 +387,32 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
       XCTAssertEqual(try ImageCapture.render(value, request: .init()).metadata.outputColor, .sRGB)
     }
   }
+  func testColorResolutionKeepsDeclaredValuesSeparateFromCanonicalTags() throws {
+    let pixel = try source().pixelBuffer
+    setVideoFormat(pixel, primaries: -1, transfer: 14, matrix: 5, range: 2)
+    ImageVideoMetadata.apply(
+      CapturedImageColorInterpretation(
+        primaries: 1, transfer: 14, matrix: 5, range: 2,
+        inferredFields: [], conflictingFields: []), to: pixel)
+    let color = try ImageVideoMetadata.resolveColor(pixel)
+    XCTAssertEqual(color.primaries, 1)
+    XCTAssertEqual(color.transfer, 14)
+    XCTAssertEqual(color.matrix, 5)
+    XCTAssertEqual(color.range, 1)
+    XCTAssertEqual(color.inferredFields, [.primaries])
+    XCTAssertEqual(color.conflictingFields, [.range])
+    let original = try ImageVideoMetadata.read(pixel).0
+    XCTAssertNil(original.colorPrimaries)
+    XCTAssertEqual(original.transferCharacteristics, 14)
+    XCTAssertEqual(original.matrixCoefficients, 5)
+    XCTAssertEqual(original.colorRange, 2)
+    XCTAssertEqual(
+      CVBufferCopyAttachment(pixel, kCVImageBufferTransferFunctionKey, nil) as? String,
+      kCVImageBufferTransferFunction_ITU_R_709_2 as String)
+    XCTAssertEqual(
+      CVBufferCopyAttachment(pixel, kCVImageBufferYCbCrMatrixKey, nil) as? String,
+      kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String)
+  }
   private func removeColorAttachments(_ pixel: CVPixelBuffer) {
     for key in [
       kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunctionKey,

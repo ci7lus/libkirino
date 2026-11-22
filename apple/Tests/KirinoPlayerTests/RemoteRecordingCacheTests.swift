@@ -7,6 +7,66 @@ import XCTest
 @testable import KirinoPlayer
 
 final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
+  func testCacheUsesPastOnlyPolicyWithoutLiveRecordingReservations() throws {
+    var limits = DVRResourceLimits(maxTotalBytes: 4 << 20)
+    limits.writerQueueBytes = 64 << 20
+    let configuration = DVRConfiguration(
+      buffers: .init(pastBufferBytes: 188 * 64, futureBufferBytes: 8 << 20), resourceLimits: limits)
+    XCTAssertThrowsError(try configuration.native)
+    var liveLimits = try DVRConfiguration(
+      buffers: .init(pastBufferBytes: 188 * 64, futureBufferBytes: 0), resourceLimits: limits
+    ).native
+    var live: OpaquePointer?
+    var detail = KirinoDVRFailureDetail()
+    XCTAssertEqual(kirino_dvr_create(nil, &liveLimits, &live, &detail), KIRINO_LIMIT)
+    defer { if let live { kirino_dvr_release(live) } }
+    XCTAssertNil(live)
+    XCTAssertEqual(detail.resource.kind, KIRINO_DVR_RESOURCE_TOTAL)
+    let cache = try RemoteRecordingCache(identity: SourceIdentity(), configuration: configuration)
+    let data = dvrTransport().prefix(188 * 4)
+    cache.feed(Data(data), at: 0)
+    XCTAssertEqual(cache.copy(at: 0, maximum: 188), .bytes(Data(data.prefix(188)), offset: 0))
+  }
+
+  func testRecordingPrepareUsesCachePolicyWithoutLiveRecordingReservations() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let data = try Data(contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
+    let server = try HTTPFixtureServer(.range, body: data)
+    let output = await OutputActor.run {
+      let backend = FakeOutput()
+      backend.autoComplete = true
+      return AppleOutput(backend: backend)
+    }
+    let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+    addTeardownBlock {
+      await session.stop()
+      server.stop()
+    }
+    var limits = DVRResourceLimits(maxTotalBytes: 4 << 20)
+    limits.writerQueueBytes = 64 << 20
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))),
+      buffering: .init(pastBufferBytes: 188 * 64, futureBufferBytes: 8 << 20),
+      resourceLimits: limits)
+    XCTAssertTrue(catalog.seekable)
+    XCTAssertEqual(catalog.capabilities.buffering, .active)
+    XCTAssertGreaterThan(server.requests.count, 0)
+    inputAssertTrue(await session.dvrSession == nil)
+
+    let requests = server.requests.count
+    do {
+      _ = try await session.prepare(
+        PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))),
+        buffering: .init(pastBufferBytes: 0, futureBufferBytes: 0),
+        resourceLimits: .init(maxTotalBytes: 0))
+      XCTFail("Invalid configuration was accepted with the recording cache disabled")
+    } catch let failure as DVRFailure {
+      XCTAssertEqual(failure.context.cause, .precondition(.invalidConfiguration))
+    }
+    XCTAssertEqual(server.requests.count, requests)
+  }
+
   private func confirmTS(_ opened: OpenedRawInput, owner: RemoteRecordingInput) throws {
     let native = try NativeInput(opened.driver)
     defer { withExtendedLifetime(native) {} }

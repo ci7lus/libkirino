@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import CoreImage
 import CoreVideo
+import KirinoAppleBridge
 import Metal
 
 final class CaptureSDRColorConverter: CIImageProcessorKernel {
@@ -61,45 +62,26 @@ final class CaptureSDRColorConverter: CIImageProcessorKernel {
       else { throw ImageCaptureFailure.unsupportedPixelFormat }
       return result
     }
-    let matrix: SIMD2<Float>
-    switch color.matrix {
-    case 5, 6: matrix = [0.299, 0.114]
-    case 9: matrix = [0.2627, 0.0593]
-    default: matrix = [0.2126, 0.0722]
-    }
-    // H.273 primaries and D65, expressed in linear BT.709.
-    let rows: [SIMD4<Float>]
-    switch color.primaries {
-    case 5:
-      rows = [[1.0440432, -0.0440432, 0, 0], [0, 1, 0, 0], [0, 0.0117934, 0.9882066, 0]]
-    case 6:
-      rows = [
-        [0.9395421, 0.0501814, 0.0102766, 0],
-        [0.0177722, 0.9657929, 0.0164349, 0],
-        [-0.0016216, -0.0043697, 1.0059913, 0],
-      ]
-    case 9:
-      rows = [
-        [1.6604910, -0.5876411, -0.0728499, 0],
-        [-0.1245505, 1.1328999, -0.0083494, 0],
-        [-0.0181508, -0.1005789, 1.1187297, 0],
-      ]
-    default:
-      rows = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
-    }
-    let multiplier: Float = ten ? 4 : 1
-    let maxCode: Float = ten ? 1023 : 255
-    let full = color.range == 2
+    var coefficients = KirinoVideoYCbCrCoefficients()
+    var gamut = KirinoVideoColorMatrix()
+    guard
+      kirino_video_ycbcr_coefficients(
+        color.matrix, color.range, ten ? 10 : 8, &coefficients) == KIRINO_OK,
+      kirino_video_linear_gamut(color.primaries, 1, &gamut) == KIRINO_OK
+    else { throw ImageCaptureFailure.unsupportedColorMetadata }
+    let luma = coefficients.rgb_to_ycbcr.row0
     let source = Source(
       buffer: pixel, y: try texture(0, ten ? .r16Unorm : .r8Unorm),
       uv: try texture(1, ten ? .rg16Unorm : .rg8Unorm),
       parameters: Parameters(
-        coefficients: [matrix.x, matrix.y, 1 - matrix.x - matrix.y, ten ? 65535 / 64 : 255],
+        coefficients: [luma.x, luma.z, luma.y, ten ? 65535 / 64 : 255],
         range: [
-          full ? 0 : 16 * multiplier, full ? maxCode : 219 * multiplier,
-          128 * multiplier, full ? maxCode : 224 * multiplier,
+          coefficients.y_offset, coefficients.y_span,
+          coefficients.chroma_center, coefficients.chroma_span,
         ],
-        red: rows[0], green: rows[1], blue: rows[2],
+        red: [gamut.row0.x, gamut.row0.y, gamut.row0.z, 0],
+        green: [gamut.row1.x, gamut.row1.y, gamut.row1.z, 0],
+        blue: [gamut.row2.x, gamut.row2.y, gamut.row2.z, 0],
         chromaPhase: chromaPhase(pixel), pq: color.transfer == 16 ? 1 : 0))
     let extent = CGRect(
       x: 0, y: 0, width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel))

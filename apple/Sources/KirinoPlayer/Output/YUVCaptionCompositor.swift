@@ -212,13 +212,11 @@ final class YUVCaptionCompositor: @unchecked Sendable {
     guard let color = try? ImageVideoMetadata.resolveColor(pixel) else {
       throw YUVCompositionFailure.unsupportedColorMetadata
     }
-    let kr: Float
-    let kb: Float
-    switch color.matrix {
-    case 5, 6: (kr, kb) = (0.299, 0.114)
-    case 9: (kr, kb) = (0.2627, 0.0593)
-    default: (kr, kb) = (0.2126, 0.0722)
-    }
+    var coefficients = KirinoVideoYCbCrCoefficients()
+    guard
+      kirino_video_ycbcr_coefficients(
+        color.matrix, color.range, ten ? 10 : 8, &coefficients) == KIRINO_OK
+    else { throw YUVCompositionFailure.unsupportedColorMetadata }
     let top =
       CVBufferCopyAttachment(pixel, kCVImageBufferChromaLocationTopFieldKey, nil) as? String
     let bottom =
@@ -239,23 +237,22 @@ final class YUVCaptionCompositor: @unchecked Sendable {
     let pq = color.transfer == 16
     let hlg = color.transfer == 18
     let wide = color.primaries == 9
-    // BT.2087 linear BT.709 to BT.2020.
-    let primaries: [SIMD4<Float>] =
-      wide
-      ? [[0.6274, 0.3293, 0.0433, 0], [0.0691, 0.9195, 0.0114, 0], [0.0164, 0.0880, 0.8956, 0]]
-      : [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
-    let multiplier: Float = ten ? 4 : 1
-    let maximum: Float = ten ? 1023 : 255
-    let kg: Float = 1 - kr - kb
+    var gamut = KirinoVideoColorMatrix()
+    guard kirino_video_linear_gamut(1, wide ? 9 : 1, &gamut) == KIRINO_OK else {
+      throw YUVCompositionFailure.unsupportedColorMetadata
+    }
+    let matrix = coefficients.rgb_to_ycbcr
     return CaptionYUVParameters(
-      y: SIMD4(kr, kg, kb, full ? maximum : 219 * multiplier),
-      cb: SIMD4(
-        -kr / (2 * (1 - kb)), -kg / (2 * (1 - kb)), 0.5, full ? maximum : 224 * multiplier),
-      cr: SIMD4(0.5, -kg / (2 * (1 - kr)), -kb / (2 * (1 - kr)), 0),
+      y: SIMD4(matrix.row0.x, matrix.row0.y, matrix.row0.z, coefficients.y_span),
+      cb: SIMD4(matrix.row1.x, matrix.row1.y, matrix.row1.z, coefficients.chroma_span),
+      cr: SIMD4(matrix.row2.x, matrix.row2.y, matrix.row2.z, 0),
       offsets: SIMD4(
-        full ? 0 : 16 * multiplier, 128 * multiplier, ten ? 65535 / 64 : 255, maximum),
+        coefficients.y_offset, coefficients.chroma_center,
+        ten ? 65535 / 64 : 255, coefficients.code_max),
       layout: SIMD4(phase.x, phase.y, 0, pq ? 3 : hlg ? 2 : wide ? 1 : 0),
-      red: primaries[0], green: primaries[1], blue: primaries[2])
+      red: [gamut.row0.x, gamut.row0.y, gamut.row0.z, 0],
+      green: [gamut.row1.x, gamut.row1.y, gamut.row1.z, 0],
+      blue: [gamut.row2.x, gamut.row2.y, gamut.row2.z, 0])
   }
 
   /// A sample with the input's buffer, timing and format but attachments of its own.

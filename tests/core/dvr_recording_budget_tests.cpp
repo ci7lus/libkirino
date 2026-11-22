@@ -481,6 +481,63 @@ void all_disabled_recommendation_is_a_valid_explicit_cap() {
   kirino_dvr_release(d);
 }
 
+void rounded_history_capacity_and_required_layout() {
+  KirinoDVRLimits l{};
+  l.max_total_bytes = 1880000;
+  l.max_past_bytes = 1880001;
+  l.max_index_bytes = 262144;
+  l.max_index_entries = 16;
+  l.max_snapshot_bytes = 262144;
+  KirinoDVR *d = nullptr;
+  KirinoDVRFailureDetail detail{};
+  CHECK_EQ(kirino_dvr_validate_limits(&l, &detail), KIRINO_OK);
+  CHECK_EQ(detail.native_status, KIRINO_OK);
+  CHECK(!detail.has_resource);
+  CHECK_EQ(kirino_dvr_create(nullptr, &l, &d, &detail), KIRINO_OK);
+  CHECK_EQ(d->store->capacity_bytes(), 1880000u);
+  kirino_dvr_release(d);
+  for (auto member : {&KirinoDVRLimits::max_index_bytes, &KirinoDVRLimits::max_index_entries,
+                      &KirinoDVRLimits::max_snapshot_bytes}) {
+    auto invalid = l;
+    invalid.*member = 0;
+    d = nullptr;
+    CHECK_EQ(kirino_dvr_validate_limits(&invalid, &detail), KIRINO_OK);
+    CHECK_EQ(detail.native_status, KIRINO_OK);
+    CHECK(!detail.has_resource);
+    CHECK_EQ(kirino_dvr_create(nullptr, &invalid, &d, &detail), KIRINO_INVALID_DATA);
+    CHECK(!d);
+    CHECK_EQ(detail.stage, KIRINO_DVR_STAGE_CREATE);
+    CHECK_EQ(detail.native_status, KIRINO_INVALID_DATA);
+  }
+  auto overflowing = l;
+  overflowing.max_index_bytes = UINT64_MAX;
+  CHECK_EQ(kirino_dvr_validate_limits(&overflowing, &detail), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_create(nullptr, &overflowing, &d, &detail), KIRINO_INVALID_DATA);
+  CHECK(!d);
+  auto zero = l;
+  zero.max_total_bytes = 0;
+  CHECK_EQ(kirino_dvr_validate_limits(&zero, &detail), KIRINO_INVALID_DATA);
+  l.max_total_bytes = 1879999;
+  CHECK_EQ(kirino_dvr_validate_limits(&l, &detail), KIRINO_INVALID_DATA);
+  CHECK_EQ(kirino_dvr_create(nullptr, &l, &d, &detail), KIRINO_INVALID_DATA);
+  CHECK(!d);
+  CHECK_EQ(kirino_dvr_validate_limits(nullptr, &detail), KIRINO_INVALID_DATA);
+  l = write_limits();
+  l.max_total_bytes = kirino::dvr::budget_layout(l).live_bytes - 1;
+  CHECK_EQ(kirino_dvr_validate_limits(&l, &detail), KIRINO_OK);
+  CHECK_EQ(detail.native_status, KIRINO_OK);
+  CHECK(!detail.has_resource);
+  CHECK_EQ(kirino_dvr_create(nullptr, &l, &d, &detail), KIRINO_LIMIT);
+  CHECK(!d);
+  CHECK_EQ(detail.resource.kind, KIRINO_DVR_RESOURCE_TOTAL);
+  l.max_total_bytes =
+      kirino::dvr::budget_layout(l).live_bytes + kirino::dvr::budget_layout(l).framing_bytes;
+  CHECK_EQ(kirino_dvr_validate_limits(&l, &detail), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_create(nullptr, &l, &d, &detail), KIRINO_LIMIT);
+  CHECK(!d);
+  CHECK_EQ(detail.resource.kind, KIRINO_DVR_RESOURCE_HISTORY);
+}
+
 void recommended_and_validation_contract() {
   auto l = write_limits();
   uint64_t recommended = 0, other = 0;
@@ -625,9 +682,10 @@ int main(int argc, char **argv) {
       recommended_covers_full_history_and_restart(true);
       disabled_history_feed_and_record_share_framing(false);
       disabled_history_feed_and_record_share_framing(true);
+      rounded_history_capacity_and_required_layout();
       recommended_and_validation_contract();
     }
-    std::cout << "dvr_recording_budget: " << (argc == 1 ? 20 : 1) << " passed\n";
+    std::cout << "dvr_recording_budget: " << (argc == 1 ? 21 : 1) << " passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

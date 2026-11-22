@@ -14,6 +14,7 @@ struct DVRLayout {
 };
 
 DVRLayout budget_layout(KirinoDVRLimits);
+void validate_limits(KirinoDVRLimits);
 size_t write_job_bytes();
 size_t write_buffer_bytes(size_t chunk, uint64_t span, size_t ts_receipts, size_t tlv_receipts);
 size_t write_result_bytes(size_t path_bytes, size_t ranges);

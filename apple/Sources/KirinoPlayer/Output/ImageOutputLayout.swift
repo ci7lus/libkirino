@@ -82,57 +82,22 @@ enum ImageVideoMetadata {
     }
     return (numerator, denominator)
   }
-  private static func videoFormat(_ pixel: CVPixelBuffer) -> [String: NSNumber]? {
-    CVBufferCopyAttachment(pixel, "org.libkirino.video-format" as CFString, nil)
-      as? [String: NSNumber]
-  }
-
-  private static func declared(_ raw: [String: NSNumber]?, _ field: ImageCaptureColorField)
-    -> UInt16?
-  {
-    guard let code = raw?[field.rawValue]?.intValue, let value = UInt16(exactly: code),
-      value != 0, field == .range || value != 2
-    else { return nil }
-    return value
-  }
-
-  private static func tagged(_ pixel: CVPixelBuffer, _ field: ImageCaptureColorField) -> UInt16? {
-    let key: CFString
-    let convert: (CFString) -> Int32
-    switch field {
-    case .primaries:
-      key = kCVImageBufferColorPrimariesKey
-      convert = CVColorPrimariesGetIntegerCodePointForString
-    case .transfer:
-      key = kCVImageBufferTransferFunctionKey
-      convert = CVTransferFunctionGetIntegerCodePointForString
-    case .matrix:
-      key = kCVImageBufferYCbCrMatrixKey
-      convert = CVYCbCrMatrixGetIntegerCodePointForString
-    case .range:
-      let format = CVPixelBufferGetPixelFormatType(pixel)
-      switch format {
-      case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
-        return 1
-      case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-        kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
-        return 2
-      default: return nil
-      }
+  private static func colorInput(_ pixel: CVPixelBuffer) throws -> KirinoVideoColorInput {
+    var input = KirinoVideoColorInput()
+    guard kirino_apple_video_color_read(pixel, &input) == KIRINO_OK else {
+      throw ImageCaptureFailure.invalidRequest
     }
-    guard let value = CVBufferCopyAttachment(pixel, key, nil) as? String,
-      let code = UInt16(exactly: convert(value as CFString)), code != 0, code != 2
-    else { return nil }
-    return code
+    return input
   }
 
-  private static func canonical(_ code: UInt16, _ field: ImageCaptureColorField) -> UInt16 {
-    switch (field, code) {
-    case (.matrix, 5): return 6
-    case (.transfer, 6), (.transfer, 14), (.transfer, 15): return 1
-    default: return code
-    }
+  private static func fields(_ mask: UInt8) -> Set<ImageCaptureColorField> {
+    let fields: [(ImageCaptureColorField, UInt8)] = [
+      (.primaries, UInt8(KIRINO_VIDEO_COLOR_PRIMARIES)),
+      (.transfer, UInt8(KIRINO_VIDEO_COLOR_TRANSFER)),
+      (.matrix, UInt8(KIRINO_VIDEO_COLOR_MATRIX)),
+      (.range, UInt8(KIRINO_VIDEO_COLOR_RANGE)),
+    ]
+    return Set(fields.compactMap { mask & $0.1 != 0 ? $0.0 : nil })
   }
 
   static func resolveColor(_ sample: CMSampleBuffer) throws -> CapturedImageColorInterpretation {
@@ -143,73 +108,31 @@ enum ImageVideoMetadata {
   }
 
   static func resolveColor(_ pixel: CVPixelBuffer) throws -> CapturedImageColorInterpretation {
-    let raw = videoFormat(pixel)
-    var inferred: Set<ImageCaptureColorField> = []
-    var conflicts: Set<ImageCaptureColorField> = []
-    func choose(_ field: ImageCaptureColorField) -> UInt16? {
-      let original = declared(raw, field)
-      let attached = tagged(pixel, field)
-      if let original, let attached, canonical(original, field) != canonical(attached, field) {
-        conflicts.insert(field)
-      }
-      if field == .range {
-        if original == nil, attached != nil { inferred.insert(field) }
-        return attached
-      }
-      if original == nil && (attached == nil || raw?[field.rawValue] != nil) {
-        inferred.insert(field)
-      }
-      return original ?? attached
-    }
-
-    guard let range = choose(.range) else { throw ImageCaptureFailure.unsupportedPixelFormat }
-    let transfer = choose(.transfer) ?? 1
-    let declaredPrimaries = choose(.primaries)
-    let declaredMatrix = choose(.matrix)
-    let hdr = transfer == 16 || transfer == 18
-    let matrix = declaredMatrix ?? (hdr ? 9 : declaredPrimaries ?? 1)
-    let primaries = declaredPrimaries ?? (hdr ? 9 : matrix)
-    guard [1, 5, 6, 9].contains(primaries), [1, 5, 6, 9].contains(matrix),
-      [1, 6, 11, 13, 14, 15, 16, 18].contains(transfer)
-    else { throw ImageCaptureFailure.unsupportedColorMetadata }
-    if hdr {
-      let format = CVPixelBufferGetPixelFormatType(pixel)
-      guard primaries == 9, matrix == 9,
-        format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-          || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-      else { throw ImageCaptureFailure.unsupportedColorMetadata }
+    var input = try colorInput(pixel)
+    guard input.bit_depth != 0 else { throw ImageCaptureFailure.unsupportedPixelFormat }
+    var result = KirinoVideoColorInterpretation()
+    guard kirino_video_color_resolve(&input, &result) == KIRINO_OK else {
+      throw ImageCaptureFailure.unsupportedColorMetadata
     }
     return CapturedImageColorInterpretation(
-      primaries: primaries, transfer: transfer, matrix: matrix, range: UInt8(range),
-      inferredFields: inferred, conflictingFields: conflicts)
+      primaries: result.codes.primaries, transfer: result.codes.transfer,
+      matrix: result.codes.matrix, range: result.codes.range,
+      inferredFields: fields(result.inferred_fields),
+      conflictingFields: fields(result.conflicting_fields))
   }
 
   static func apply(_ color: CapturedImageColorInterpretation, to pixel: CVPixelBuffer) {
-    let tags = [
-      (
-        kCVImageBufferColorPrimariesKey,
-        CVColorPrimariesGetStringForIntegerCodePoint(Int32(color.primaries))
-      ),
-      (
-        kCVImageBufferTransferFunctionKey,
-        CVTransferFunctionGetStringForIntegerCodePoint(Int32(canonical(color.transfer, .transfer)))
-      ),
-      (
-        kCVImageBufferYCbCrMatrixKey,
-        CVYCbCrMatrixGetStringForIntegerCodePoint(Int32(canonical(color.matrix, .matrix)))
-      ),
-    ]
-    for (key, tag) in tags {
-      if let value = tag?.takeUnretainedValue() {
-        CVBufferSetAttachment(pixel, key, value, .shouldPropagate)
-      }
-    }
+    kirino_apple_video_color_apply(
+      pixel,
+      KirinoVideoColorCodes(
+        primaries: color.primaries, transfer: color.transfer,
+        matrix: color.matrix, range: color.range), false)
   }
 
   static func read(_ pixel: CVPixelBuffer) throws -> (TrackVideoMetadata, UInt64, UInt64) {
-    let raw = videoFormat(pixel)
-    func original(_ field: ImageCaptureColorField) -> UInt16 {
-      raw?[field.rawValue] == nil ? tagged(pixel, field) ?? 0 : declared(raw, field) ?? 0
+    let input = try colorInput(pixel)
+    func original(_ field: UInt8, _ declared: UInt16, _ attached: UInt16) -> UInt16 {
+      input.declared_fields & field != 0 ? declared : attached
     }
     let (numerator, denominator) = try pixelAspectRatio(pixel)
     var metadata = KirinoVideoMetadata()
@@ -218,10 +141,16 @@ enum ImageVideoMetadata {
     let hasSAR = CVBufferCopyAttachment(pixel, kCVImageBufferPixelAspectRatioKey, nil) != nil
     metadata.sar_num = hasSAR ? Int32(numerator) : 0
     metadata.sar_den = hasSAR ? Int32(denominator) : 0
-    metadata.color_primaries = original(.primaries)
-    metadata.transfer_characteristics = original(.transfer)
-    metadata.matrix_coefficients = original(.matrix)
-    metadata.color_range = UInt8(clamping: original(.range))
+    metadata.color_primaries = original(
+      UInt8(KIRINO_VIDEO_COLOR_PRIMARIES), input.declared.primaries, input.attached.primaries)
+    metadata.transfer_characteristics = original(
+      UInt8(KIRINO_VIDEO_COLOR_TRANSFER), input.declared.transfer, input.attached.transfer)
+    metadata.matrix_coefficients = original(
+      UInt8(KIRINO_VIDEO_COLOR_MATRIX), input.declared.matrix, input.attached.matrix)
+    metadata.color_range = UInt8(
+      original(
+        UInt8(KIRINO_VIDEO_COLOR_RANGE), UInt16(input.declared.range), UInt16(input.attached.range))
+    )
     metadata.dimensions_evidence = KIRINO_EVIDENCE_DECODED
     metadata.sar_evidence = hasSAR ? KIRINO_EVIDENCE_DECODED : KIRINO_EVIDENCE_UNKNOWN
     metadata.color_evidence =

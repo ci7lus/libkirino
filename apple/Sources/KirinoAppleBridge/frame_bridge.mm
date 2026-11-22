@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "KirinoFrameBridge.h"
+#include "KirinoVideoColor.h"
 #include "api/frame_internal.hpp"
 #include "api/status_boundary.hpp"
 #include "pixel_buffer.hpp"
@@ -133,20 +134,6 @@ extern "C" void kirino_apple_video_converter_destroy(KirinoAppleVideoConverter *
   delete converter;
 }
 
-template <auto StringForCode, auto CodeForString> static CFStringRef colour(int32_t code) {
-  if (code <= 0 || code == 2)
-    return nullptr;
-  auto value = StringForCode(code);
-  return value && CodeForString(value) == code ? value : nullptr;
-}
-
-// H.273 transfer characteristics 6, 14 and 15 use the BT.709 transfer function.
-// CoreVideo has no separate string for them and names them ITU_R_709_2, which
-// reads back as 1; the original code stays in the libkirino video-format record.
-static int32_t transfer_function(int32_t code) {
-  return code == 6 || code == 14 || code == 15 ? 1 : code;
-}
-
 static KirinoStatus hdr_metadata(CVPixelBufferRef pixel, const AVFrame *frame) {
   for (auto key :
        {kCVImageBufferMasteringDisplayColorVolumeKey, kCVImageBufferContentLightLevelInfoKey,
@@ -228,27 +215,13 @@ static void metadata(CVPixelBufferRef pixel, const KirinoFrameView &v) {
   };
   CVBufferSetAttachment(pixel, CFSTR("org.libkirino.video-format"),
                         (__bridge CFDictionaryRef)source, kCVAttachmentMode_ShouldPropagate);
-
-  const struct {
-    CFStringRef key;
-    CFStringRef value;
-  } colours[] = {
-      {kCVImageBufferColorPrimariesKey,
-       colour<CVColorPrimariesGetStringForIntegerCodePoint,
-              CVColorPrimariesGetIntegerCodePointForString>(v.colour_primaries)},
-      {kCVImageBufferTransferFunctionKey, colour<CVTransferFunctionGetStringForIntegerCodePoint,
-                                                 CVTransferFunctionGetIntegerCodePointForString>(
-                                              transfer_function(v.colour_transfer))},
-      {kCVImageBufferYCbCrMatrixKey,
-       colour<CVYCbCrMatrixGetStringForIntegerCodePoint, CVYCbCrMatrixGetIntegerCodePointForString>(
-           v.colour_matrix == 5 ? 6 : v.colour_matrix)}};
-
-  for (auto pair : colours) {
-    if (pair.value)
-      CVBufferSetAttachment(pixel, pair.key, pair.value, kCVAttachmentMode_ShouldPropagate);
-    else
-      CVBufferRemoveAttachment(pixel, pair.key);
-  }
+  auto code = [](int32_t value) -> uint16_t {
+    return value > 0 && value <= UINT16_MAX ? uint16_t(value) : 0;
+  };
+  kirino_apple_video_color_apply(pixel,
+                                 {code(v.colour_primaries), code(v.colour_transfer),
+                                  code(v.colour_matrix), uint8_t(v.colour_range)},
+                                 true);
   if (v.sar_num > 0 && v.sar_den > 0) {
     NSDictionary *sar = @{
       (__bridge NSString *)kCVImageBufferPixelAspectRatioHorizontalSpacingKey : @(v.sar_num),

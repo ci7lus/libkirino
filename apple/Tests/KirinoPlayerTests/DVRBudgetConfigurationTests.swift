@@ -43,6 +43,59 @@ final class DVRBudgetConfigurationTests: XCTestCase, @unchecked Sendable {
       ).native)
   }
 
+  func testParentConfigurationUsesRoundedNativeHistoryCapacity() throws {
+    var limits = DVRResourceLimits(maxTotalBytes: 1_880_000)
+    limits.indexBytes = 262144
+    limits.indexEntries = 16
+    limits.snapshotBytes = 262144
+    limits.bootstrapBytes = 0
+    limits.readers = 0
+    limits.readerBytes = 0
+    limits.jobs = 0
+    limits.exportPinBytes = 0
+    limits.writerQueueBytes = 0
+    let configuration = DVRConfiguration(
+      buffers: .init(pastBufferBytes: 1_880_001, futureBufferBytes: 0), resourceLimits: limits)
+    var native = KirinoDVRLimits(
+      max_total_bytes: 1_880_000, max_past_bytes: 1_880_001,
+      max_future_bytes: 0, max_index_bytes: 262144, max_index_entries: 16,
+      max_bootstrap_bytes: 0, max_readers: 0, max_reader_bytes: 0, max_jobs: 0,
+      max_export_pin_bytes: 0, max_writer_queue_bytes: 0, max_snapshot_bytes: 262144)
+    var handle: OpaquePointer?
+    var detail = KirinoDVRFailureDetail()
+    XCTAssertEqual(kirino_dvr_validate_limits(&native, &detail), KIRINO_OK)
+    XCTAssertEqual(kirino_dvr_create(nil, &native, &handle, &detail), KIRINO_OK)
+    defer { if let handle { kirino_dvr_release(handle) } }
+    let parent = try LiveInputConfiguration(forDVR: configuration)
+    XCTAssertEqual(parent.maxTotalBytes, limits.maxTotalBytes + 65536 + 262144 + 262144)
+  }
+
+  func testParentConfigurationDefersMissingHistoryRequirementsUntilCreation() throws {
+    var missingIndexBytes = DVRResourceLimits()
+    missingIndexBytes.indexBytes = 0
+    var missingSnapshot = DVRResourceLimits()
+    missingSnapshot.snapshotBytes = 0
+    var missingIndexEntries = DVRResourceLimits()
+    missingIndexEntries.indexEntries = 0
+    for limits in [missingIndexBytes, missingSnapshot, missingIndexEntries] {
+      let configuration = DVRConfiguration(
+        buffers: .init(pastBufferBytes: 188, futureBufferBytes: 0), resourceLimits: limits)
+      var native = try configuration.native
+      XCTAssertEqual(native.max_index_bytes, UInt64(limits.indexBytes))
+      XCTAssertEqual(
+        native.max_index_entries,
+        limits.indexEntries.map(UInt64.init) ?? KIRINO_DVR_AUTOMATIC_INDEX_ENTRIES)
+      XCTAssertEqual(native.max_snapshot_bytes, UInt64(limits.snapshotBytes))
+      _ = try LiveInputConfiguration(forDVR: configuration)
+      var handle: OpaquePointer?
+      var detail = KirinoDVRFailureDetail()
+      XCTAssertEqual(kirino_dvr_validate_limits(&native, &detail), KIRINO_OK)
+      XCTAssertEqual(kirino_dvr_create(nil, &native, &handle, &detail), KIRINO_INVALID_DATA)
+      XCTAssertNil(handle)
+      XCTAssertEqual(detail.stage, KIRINO_DVR_STAGE_CREATE)
+    }
+  }
+
   func testRecommendationRejectsNegativeAndOverflowingInputs() {
     for buffers in [
       PlaybackBufferConfiguration(pastBufferBytes: -1, futureBufferBytes: 0),

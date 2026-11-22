@@ -7,7 +7,7 @@ final class RemoteRecordingCache: @unchecked Sendable {
   let identity: SourceIdentity
   init(identity: SourceIdentity, configuration: DVRConfiguration) throws {
     self.identity = identity
-    var limits = try configuration.native
+    var limits = try configuration.nativeLimits()
     var value: OpaquePointer?
     var detail = KirinoDVRFailureDetail()
     let result = kirino_remote_cache_create(

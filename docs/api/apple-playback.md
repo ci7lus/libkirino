@@ -239,6 +239,7 @@ if let data = image.encodedData {
 `sdrVideo`は8ビットsRGB画像の符号化を指定します。`hdrVideo`の`.preserve(HDRImageEncoding?)`はHLGまたはPQの伝達特性を保って10ビットBT.2100の画像を返します。既定値は`.preserve(nil)`です。`.sdr(ImageEncoding?)`はHDRを8ビットsRGBに変換します。`nil`は画像だけを返し、符号化する場合はSDRにPNG・JPEG・HEIF、HDR保持にHEIFを指定できます。JPEGとHEIFの品質は0以上1以下の有限値です。結果の`encoding`で`encodedData`の形式を確認できます。  
 HDRのSDR変換では、203 cd/m²を基準白とする線形輝度に直します。基準白の0.8倍までは輝度を保ち、それより明るい部分は1に近づくよう圧縮してから字幕を合成します。HDRを保持する画像では字幕の白を203 cd/m²に合わせます。`metadata.outputColor`は`.sRGB`、`.sRGBMappedFromHLG`、`.sRGBMappedFromPQ`、`.hlg`、`.pq`のいずれかです。  
 色変換はBT.601、BT.709、BT.2020のSDR、xvYCC、HLG、プログレッシブのHEVC Main 10のPQに対応します。未指定の色項目を補い、レンジは画素形式を使います。矛盾を解消した項目と補完した項目は`metadata.colorInterpretation`に記録し、元の宣言と根拠は`metadata.sourceVideoMetadata`に保持します。解釈できない明示的な色の指定には`unsupportedColorMetadata`を返します。  
+画像取得とYUV字幕合成では同じ[コアC APIの色解釈と係数](core.md#video-color)を使います。  
 画像処理は再生アクターとメインアクターの外で実行します。  
 待ち行列を設けずに同時に2件の処理を受け付け、画像の所有者を4件まで保持します。  
 ImageIOの書き込み先は予約容量を超える書き込みを拒否します。  

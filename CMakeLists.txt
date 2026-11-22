@@ -367,7 +367,7 @@ add_library(kirino_core ${KIRINO_LIBRARY_TYPE}
 target_include_directories(kirino_core PUBLIC core/include PRIVATE core/src)
 target_sources(kirino_core PRIVATE core/src/timing/recording_seek.cpp core/src/timing/recording_time.cpp)
 target_sources(kirino_core PRIVATE core/src/commercial/scene.cpp core/src/commercial/end_marker.cpp)
-target_sources(kirino_core PRIVATE core/src/decode/video_budget.cpp core/src/decode/video_storage.cpp)
+target_sources(kirino_core PRIVATE core/src/decode/video_budget.cpp core/src/decode/video_storage.cpp core/src/decode/video_color.cpp)
 target_sources(kirino_core PRIVATE core/src/mmt/initialization.cpp core/src/mmt/hevc_format.cpp core/src/mmt/latm.cpp core/src/mmt/index.cpp core/src/mmt/resume.cpp core/src/mmt/duration.cpp core/src/caption/caption_stream.cpp core/src/caption/caption_renderer.cpp core/src/caption/caption_snapshot.cpp core/src/caption/caption_timing.cpp core/src/demux/header_inspection.cpp core/src/demux/mmt_demux.cpp)
 target_link_libraries(kirino_core PRIVATE kirino_analysis FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil FFmpeg::swscale aribcaption::aribcaption)
 target_compile_options(kirino_core PRIVATE -Wall -Wextra -Werror)
@@ -564,11 +564,16 @@ if(BUILD_TESTING)
   add_executable(hevc_decode_tests tests/core/hevc_decode_tests.cpp)
   target_include_directories(hevc_decode_tests PRIVATE tests/support core/src)
   target_link_libraries(hevc_decode_tests PRIVATE kirino_core FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil)
+  add_executable(video_color_tests tests/core/video_color_tests.cpp)
+  target_include_directories(video_color_tests PRIVATE tests/support)
+  target_link_libraries(video_color_tests PRIVATE kirino_core)
+  add_test(NAME video_color COMMAND video_color_tests)
   if(APPLE)
     enable_language(OBJCXX)
     add_executable(hevc_output_tests tests/core/hevc_output_tests.mm
       apple/Sources/KirinoAppleBridge/frame_bridge.mm
       apple/Sources/KirinoAppleBridge/video_backing.mm
+      apple/Sources/KirinoAppleBridge/video_color.mm
       apple/Sources/KirinoAppleBridge/video_scaler.mm
       apple/Sources/KirinoAppleBridge/video_scale_layout.mm)
     target_include_directories(hevc_output_tests PRIVATE tests/support core/src apple/Sources/KirinoAppleBridge/include)

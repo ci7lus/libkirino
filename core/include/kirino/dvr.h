@@ -114,6 +114,9 @@ typedef struct {
   uint64_t max_writer_queue_bytes, max_snapshot_bytes;
 } KirinoDVRLimits;
 
+/* 履歴容量と総上限の事前検証。索引などの条件は作成時に検査し、資源の確保・予約は行わない。 */
+KirinoStatus kirino_dvr_validate_limits(const KirinoDVRLimits *, KirinoDVRFailureDetail *);
+
 /* TS/MMT共通の推奨総量。max_total_bytesだけを無視し、失敗時は*outを0にする。 */
 KirinoStatus kirino_dvr_recommended_total_bytes(const KirinoDVRLimits *, uint64_t *out,
                                                 KirinoDVRFailureDetail *);

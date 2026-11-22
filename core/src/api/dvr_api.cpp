@@ -58,6 +58,16 @@ KirinoStatus edge_locked(KirinoDVR *d, const KirinoDVRPlaybackSelection &selecti
 } // namespace
 
 extern "C" {
+KirinoStatus kirino_dvr_validate_limits(const KirinoDVRLimits *limits,
+                                        KirinoDVRFailureDetail *detail) {
+  return kirino::dvr::call(detail, KIRINO_DVR_STAGE_CREATE, [&]() -> KirinoStatus {
+    if (!limits)
+      return KIRINO_INVALID_DATA;
+    kirino::dvr::validate_limits(*limits);
+    return KIRINO_OK;
+  });
+}
+
 KirinoStatus kirino_dvr_recommended_total_bytes(const KirinoDVRLimits *limits, uint64_t *out,
                                                 KirinoDVRFailureDetail *detail) {
   if (out)

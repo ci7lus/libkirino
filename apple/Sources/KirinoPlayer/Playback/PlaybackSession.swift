@@ -2879,7 +2879,13 @@ public actor PlaybackSession {
     recordUserOperation()
     guard service.isValid else { throw PlaybackFailure.invalidValue }
     let configuration = DVRConfiguration(buffers: buffering, resourceLimits: resourceLimits)
-    _ = try configuration.native
+    if case .http(let request) = source.source, request.kind == .recording,
+      buffering.pastBufferBytes > 0
+    {
+      _ = try configuration.nativeLimits()
+    } else {
+      _ = try configuration.native
+    }
     if case .http(let request) = source.source, request.kind == .live, buffering.pastBufferBytes > 0
     {
       let queueBytes = max(

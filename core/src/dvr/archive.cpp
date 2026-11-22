@@ -49,10 +49,9 @@ KirinoDVR::KirinoDVR(KirinoSourceIdentity *source, KirinoDVRLimits l)
     : limits(kirino::dvr::resolve_limits(l)) {
   if (!kirino::api::allocate_monotonic(next_dvr_id, id))
     throw kirino::api::Error{KIRINO_LIMIT};
+  kirino::dvr::validate_limits(l);
   auto layout = kirino::dvr::budget_layout(l);
   auto capacity = layout.history_capacity;
-  if (!l.max_total_bytes || l.max_total_bytes > SIZE_MAX || capacity > l.max_total_bytes)
-    throw kirino::api::Error{KIRINO_INVALID_DATA};
   if (layout.live_bytes > l.max_total_bytes)
     throw kirino::dvr::ResourceError(KIRINO_DVR_RESOURCE_TOTAL, KIRINO_DVR_UNIT_BYTES,
                                      layout.live_bytes, 0, l.max_total_bytes);

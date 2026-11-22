@@ -7,6 +7,7 @@ int main(void) {
   limits.max_total_bytes = 65536;
   limits.max_snapshot_bytes = 4096;
   limits.max_future_bytes = 188 * 64;
+  assert(kirino_dvr_validate_limits(&limits, NULL) == KIRINO_OK);
   KirinoDVR *dvr = 0;
   assert(kirino_dvr_create(0, &limits, &dvr, NULL) == KIRINO_OK);
   KirinoDVRSnapshot *snapshot = 0;

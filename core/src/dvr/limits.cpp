@@ -33,6 +33,14 @@ size_t native(uint64_t value) {
     throw api::Error{KIRINO_INVALID_DATA};
   return size_t(value);
 }
+
+size_t history_capacity(KirinoDVRLimits limits) {
+  const auto past = native(limits.max_past_bytes), future = native(limits.max_future_bytes);
+  if ((past && past < 188) || (future && future < 188))
+    throw api::Error{KIRINO_INVALID_DATA};
+  (void)add(past, future);
+  return past ? add(past / 188 * 188, future / 188 * 188) : 0;
+}
 } // namespace
 
 size_t write_job_bytes() {
@@ -54,19 +62,20 @@ size_t recording_storage_bytes(size_t queue, size_t ranges) {
   return add(queue, mul(ranges, sizeof(KirinoTSSavedRange)));
 }
 
+void validate_limits(KirinoDVRLimits input) {
+  const auto capacity = history_capacity(input);
+  if (!input.max_total_bytes || input.max_total_bytes > SIZE_MAX ||
+      capacity > input.max_total_bytes)
+    throw api::Error{KIRINO_INVALID_DATA};
+}
+
 DVRLayout budget_layout(KirinoDVRLimits input) {
   auto l = resolve_limits(input);
   for (auto value : {l.max_past_bytes, l.max_future_bytes, l.max_index_bytes, l.max_index_entries,
                      l.max_bootstrap_bytes, l.max_snapshot_bytes, l.max_reader_bytes, l.max_readers,
                      l.max_jobs, l.max_export_pin_bytes, l.max_writer_queue_bytes})
     (void)native(value);
-  if ((l.max_past_bytes && l.max_past_bytes < 188) ||
-      (l.max_future_bytes && l.max_future_bytes < 188))
-    throw api::Error{KIRINO_INVALID_DATA};
-  (void)add(native(l.max_past_bytes), native(l.max_future_bytes));
-  const auto capacity = l.max_past_bytes ? add(native(l.max_past_bytes / 188 * 188),
-                                               native(l.max_future_bytes / 188 * 188))
-                                         : 0;
+  const auto capacity = history_capacity(l);
   if (capacity && (!l.max_index_bytes || !l.max_index_entries || !l.max_snapshot_bytes))
     throw api::Error{KIRINO_INVALID_DATA};
   constexpr size_t page = BytePageRing::page_size;

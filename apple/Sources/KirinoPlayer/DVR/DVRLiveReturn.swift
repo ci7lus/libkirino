@@ -5,6 +5,7 @@ import Foundation
 public enum DVRReturnMode: Sendable, Equatable {
   case immediate
   case catchUp(rate: Double)
+  case preserveDelay
   func validatedRate() throws -> Double {
     if case .catchUp(let rate) = self {
       guard rate.isFinite, rate > 1, rate <= 2 else {
@@ -17,7 +18,7 @@ public enum DVRReturnMode: Sendable, Equatable {
   }
 }
 public struct DVRReturnResult: Sendable {
-  public enum Reason: Sendable { case alreadyLive, jumped, caughtUp }
+  public enum Reason: Sendable { case alreadyLive, jumped, caughtUp, delayPreserved }
   public let mode: DVRReturnMode
   public let requested, actual: DVRPosition?
   public let reason: Reason
@@ -35,7 +36,24 @@ public struct DVRReturnProgress: Sendable {
 enum DVRPlaybackMode {
   case history
   case catchingUp(UUID, Double)
-  case followingLive
+  case followingLive, delayedLive
+}
+final class DVRReturnCommitGate: @unchecked Sendable {
+  private enum State { case pending, cancelled, committed }
+  private let lock = NSLock()
+  private var state = State.pending
+  func invalidate() {
+    lock.withLock { if case .pending = state { state = .cancelled } }
+  }
+  func commit(_ body: () throws -> Void) throws {
+    try lock.withLock {
+      guard case .pending = state else {
+        throw DVRFailure.cancelled(operation: .returnToLive, stage: .returnToLive)
+      }
+      try body()
+      state = .committed
+    }
+  }
 }
 enum DVRReturnPolicy {
   static func tolerance(videoDuration: CMTime?) -> Int64 {

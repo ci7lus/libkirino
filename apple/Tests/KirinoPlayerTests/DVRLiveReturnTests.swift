@@ -129,9 +129,13 @@ final class DVRLiveReturnTests: XCTestCase, @unchecked Sendable {
   func testCatchUpSurvivesDisplayTrailingTheClock() async throws {
     try await checkCatchUp(outputFlush: false, displayTrailsClock: true)
   }
+  func testPreserveDelayAfterCatchUpAndExplicitHistorySeekIsNotAlreadyLive() async throws {
+    try await checkCatchUp(outputFlush: false, seekAfterCompletion: true)
+  }
   private func checkCatchUp(
     outputFlush: Bool, flushOnRate: Bool = false,
-    displayTrailsClock: Bool = false, filledRollingIndex: Bool = false
+    displayTrailsClock: Bool = false, filledRollingIndex: Bool = false,
+    seekAfterCompletion: Bool = false
   ) async throws {
     let h = try await DVRPlaybackHarness(indexEntries: filledRollingIndex ? 128 : 8192)
     addTeardownBlock {
@@ -269,6 +273,22 @@ final class DVRLiveReturnTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(try await h.dvr.snapshot().window, .rolling)
     let after = await h.session.presentationInformation()
     XCTAssertEqual(after.identity?.scope.generation, before.identity?.scope.generation)
+    if seekAfterCompletion {
+      let history = try await h.dvr.snapshot()
+      _ = try await h.session.seekDVR(to: try XCTUnwrap(history.ranges.first?.begin))
+      do {
+        _ = try await h.session.returnToLive(mode: .preserveDelay)
+        XCTFail("Explicit history selection must not retain the following-live marker")
+      } catch PlaybackFailure.dvr(let failure) {
+        XCTAssertEqual(failure.context.cause, .precondition(.unavailable))
+      }
+      inputAssertEqual(try await h.dvr.snapshot().window, .rolling)
+      let fixed = try await h.session.enterDVR(h.dvr)
+      XCTAssertEqual(fixed.window, .active)
+      let preserved = try await h.session.returnToLive(mode: .preserveDelay)
+      XCTAssertEqual(preserved.reason, .delayPreserved)
+      inputAssertEqual(try await h.dvr.snapshot().window, .rolling)
+    }
   }
   func testCancellationAndReplacementCannotRestoreOldRate() async throws {
     let h = try await DVRPlaybackHarness()

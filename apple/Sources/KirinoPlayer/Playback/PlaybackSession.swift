@@ -1088,6 +1088,8 @@ public actor PlaybackSession {
   private var audioInterruption = AudioInterruptionCoordinator()
   var audioInterruptionState: AudioInterruptionState { audioInterruption.state }
   private func recordUserOperation() {
+    dvrReturnGate?.invalidate()
+    dvrReturnGate = nil
     pipRecovery?.task.cancel()
     pipRecovery = nil
     if userOperationRevision < .max { userOperationRevision += 1 }
@@ -1102,10 +1104,11 @@ public actor PlaybackSession {
     }
     dvrReturnID = nil
     dvrTemporaryRate = nil
-    dvrPlaybackMode = .history
+    if case .catchingUp = dvrPlaybackMode { dvrPlaybackMode = .history }
     refreshIntent()
   }
   private func advanceSourceIncarnation() {
+    dvrPlaybackMode = .history
     pipRecovery?.task.cancel()
     pipRecovery = nil
     pipBindingGate?.invalidate(.invalidated)
@@ -2035,6 +2038,7 @@ public actor PlaybackSession {
   private var playbackRate: Double = 1
   private var dvrTemporaryRate: Double?
   private var dvrReturnID: UUID?
+  private var dvrReturnGate: DVRReturnCommitGate?
   private var dvrPlaybackMode = DVRPlaybackMode.history
   private var dvrReturnProgress: DVRReturnProgress?
   private nonisolated let dvrReturnNotices = DVRReturnUpdates()
@@ -3087,6 +3091,7 @@ public actor PlaybackSession {
   }
   public func enterDVR(_ dvr: DVRSession) async throws -> DVRSnapshot {
     recordUserOperation()
+    dvrPlaybackMode = .history
     return try await enterDVRImpl(dvr)
   }
   #if DEBUG
@@ -3190,6 +3195,7 @@ public actor PlaybackSession {
     videoConfigurationOperations += 1
     defer { videoConfigurationOperations -= 1 }
     recordUserOperation()
+    if case .followingLive = dvrPlaybackMode { dvrPlaybackMode = .history }
     return try await playDVRImpl(dvr, at: position)
   }
   private func playDVRImpl(_ dvr: DVRSession, at position: DVRPosition) async throws
@@ -3254,10 +3260,14 @@ public actor PlaybackSession {
     recordUserOperation()
     let id = UUID()
     let operation = userOperationRevision
+    let previousMode = dvrPlaybackMode
     dvrReturnID = id
     var requested: DVRPosition?
     publishDVRReturn(id, mode: mode, phase: .starting)
     do {
+      if mode == .preserveDelay {
+        return try await preserveDVRDelay(id, operation: operation)
+      }
       if mode == .immediate {
         guard source?.currentDVR != nil || livePhase == .suspended else {
           guard source?.isLive == true else { throw PlaybackFailure.invalidState }
@@ -3431,7 +3441,8 @@ public actor PlaybackSession {
       if dvrReturnID == id {
         dvrTemporaryRate = nil
         dvrReturnID = nil
-        dvrPlaybackMode = .history
+        dvrPlaybackMode = previousMode
+        dvrReturnGate = nil
         refreshIntent()
         publishDVRReturn(
           id, mode: mode, phase: failure.kind == .cancelled ? .cancelled : .failed,
@@ -3439,6 +3450,89 @@ public actor PlaybackSession {
         await applyRate()
       }
       throw PlaybackFailure.dvr(failure)
+    }
+  }
+  #if DEBUG
+    enum DVRReturnCheckpoint: Sendable { case prepared, committed }
+    private var returnCheckpoint: (@Sendable (DVRReturnCheckpoint) async -> Void)?
+    func observeDVRReturn(_ observer: (@Sendable (DVRReturnCheckpoint) async -> Void)?) {
+      returnCheckpoint = observer
+    }
+  #endif
+  private func preserveDVRDelay(_ id: UUID, operation: UInt64) async throws -> DVRReturnResult {
+    let mode = DVRReturnMode.preserveDelay
+    guard let initial = source?.currentDVR else {
+      guard source?.isLive == true else { throw PlaybackFailure.invalidState }
+      finishDVRReturn(id, mode: mode, requested: nil, actual: nil)
+      return DVRReturnResult(mode: mode, requested: nil, actual: nil, reason: .alreadyLive)
+    }
+    if case .followingLive = dvrPlaybackMode {
+      finishDVRReturn(id, mode: mode, requested: nil, actual: nil)
+      return DVRReturnResult(mode: mode, requested: nil, actual: nil, reason: .alreadyLive)
+    }
+    let delayed: Bool
+    if case .delayedLive = dvrPlaybackMode { delayed = true } else { delayed = false }
+    let gate = DVRReturnCommitGate()
+    dvrReturnGate = gate
+    return try await withTaskCancellationHandler {
+      if !delayed {
+        let status = await initial.owner.status()
+        try checkDVRReturn(id, operation: operation)
+        if status.window == .sealed {
+          throw DVRFailure.rejected(
+            status.reason, operation: .returnToLive, stage: .returnToLive, status: status)
+        }
+        guard status.lifecycle == .receiving, status.captureActive, !status.inputFinished else {
+          throw DVRFailure.precondition(
+            .notReceiving, operation: .returnToLive, stage: .returnToLive, status: status)
+        }
+      }
+      guard audioIntent.requested != .disabled || videoIntent.requested != .disabled,
+        !outputRecovering
+      else {
+        throw DVRFailure.rejected(
+          DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE), operation: .returnToLive, stage: .returnToLive
+        )
+      }
+      if state == .paused {
+        let proof = try await presentedDVRSourcePosition()
+        let position = try await initial.owner.resolvePresentedPosition(proof)
+        try checkDVRReturn(id, operation: operation)
+        _ = try await playDVRImpl(initial.owner, at: position)
+        try checkDVRReturn(id, operation: operation)
+      }
+      guard let payload = source?.currentDVR, hasEffectiveOutput, !outputRecovering else {
+        throw DVRFailure.rejected(
+          DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE), operation: .returnToLive, stage: .returnToLive
+        )
+      }
+      let position = try await currentDVRPosition()
+      try checkDVRReturn(id, operation: operation)
+      #if DEBUG
+        if let returnCheckpoint { await returnCheckpoint(.prepared) }
+      #endif
+      try checkDVRReturn(id, operation: operation)
+      if !delayed {
+        try await payload.owner.resumeRollingPreservingDelay(
+          expectedScope: payload.scope,
+          expectedDVRID: payload.requested.native.dvr_id, expectedReception: payload.reception,
+          gate: gate)
+      } else {
+        try gate.commit {}
+      }
+      #if DEBUG
+        if let returnCheckpoint { await returnCheckpoint(.committed) }
+      #endif
+      guard dvrReturnID == id, operation == userOperationRevision else {
+        throw DVRFailure.cancelled(operation: .returnToLive, stage: .returnToLive)
+      }
+      playbackRate = 1
+      finishDVRReturn(id, mode: mode, requested: position, actual: position)
+      await applyRate()
+      return DVRReturnResult(
+        mode: mode, requested: position, actual: position, reason: .delayPreserved)
+    } onCancel: {
+      gate.invalidate()
     }
   }
   private func checkDVRReturn(_ id: UUID, operation: UInt64) throws {
@@ -3486,7 +3580,8 @@ public actor PlaybackSession {
     guard dvrReturnID == id else { return }
     dvrTemporaryRate = nil
     dvrReturnID = nil
-    dvrPlaybackMode = .followingLive
+    dvrReturnGate = nil
+    dvrPlaybackMode = mode == .preserveDelay && actual != nil ? .delayedLive : .followingLive
     refreshIntent()
     publishDVRReturn(id, mode: mode, phase: .completed, requested: requested, current: actual)
   }

@@ -47,6 +47,79 @@ final class MMTDVRPlaybackTests: XCTestCase, @unchecked Sendable {
   private static let buffers = PlaybackBufferConfiguration(
     pastBufferBytes: 64 << 20, futureBufferBytes: 32 << 20)
 
+  func testPreserveDelayKeepsSyntheticMMTWorkerAndReception() async throws {
+    let fixture = MMTApplicationLiveFixture(entry: .broadcast)
+    let server = try HTTPFixtureServer(.persistent, body: fixture.initial)
+    let gate = DVRHeaderGate()
+    let input = try LiveInputSession(
+      request: .init(url: server.url, kind: .live, headers: { await gate.headers() }),
+      configuration: .init(
+        maxTotalBytes: 160 << 20, liveReaderBytes: 4 << 20, dvrIngressBytes: 4 << 20))
+    let dvr = try DVRSession(
+      configuration: .init(buffers: .init(pastBufferBytes: 4 << 20, futureBufferBytes: 4 << 20)))
+    let backend = await FakeOutput()
+    await OutputActor.run {
+      backend.autoComplete = true
+      backend.onVideoSample = { [weak backend] sample in
+        guard let backend else { return }
+        backend.displayedSample = sample
+        backend.currentTime = CMSampleBufferGetPresentationTimeStamp(sample)
+      }
+    }
+    let session = PlaybackSession(
+      output: await AppleOutput(backend: backend), workerFactory: { MediaWorker() })
+    addTeardownBlock {
+      await session.stop()
+      _ = await dvr.cancel()
+      server.stop()
+    }
+    async let capture: Void = dvr.start(input)
+    async let preparing = session.prepare(input)
+    let deadline = ContinuousClock.now + .seconds(3)
+    while await input.statistics().reservedBytes < 8 << 20, ContinuousClock.now < deadline {
+      await Task.yield()
+    }
+    await gate.release()
+    _ = try await (capture, preparing)
+    try await session.play()
+    server.sendLive(fixture.media(groups: 4..<8))
+    var resolved: DVRPosition?
+    while resolved == nil, ContinuousClock.now < deadline + .seconds(3) {
+      if let proof = try? await session.presentedDVRSourcePosition() {
+        resolved = try? await dvr.resolvePresentedPosition(proof)
+      }
+      if resolved == nil { try await Task.sleep(for: .milliseconds(5)) }
+    }
+    XCTAssertNotNil(resolved)
+    let history = try await session.enterDVR(dvr)
+    await OutputActor.run {
+      backend.onVideoSample = { [weak backend] sample in
+        guard let backend, backend.displayedSample == nil else { return }
+        backend.displayedSample = sample
+        backend.currentTime = CMSampleBufferGetPresentationTimeStamp(sample)
+      }
+    }
+    _ = try await session.seekDVR(to: try XCTUnwrap(history.ranges.first?.begin))
+    let before = await session.videoDiagnosticScope
+    let position = await session.presentationInformation().position
+    let connection = await input.statistics().connectionRevision
+    let flushes = await backend.physicalFlushCount
+    let result = try await session.returnToLive(mode: .preserveDelay)
+    XCTAssertEqual(result.reason, .delayPreserved)
+    XCTAssertTrue(try XCTUnwrap(result.actual).isTLV)
+    inputAssertEqual(await session.videoDiagnosticScope, before)
+    inputAssertEqual(await session.presentationInformation().position, position)
+    inputAssertEqual(await input.statistics().connectionRevision, connection)
+    inputAssertEqual(await backend.physicalFlushCount, flushes)
+    inputAssertEqual(await backend.rate, 1)
+    inputAssertEqual(try await dvr.snapshot().window, .rolling)
+    do {
+      _ = try await session.observeMMTApplicationPresentation()
+      XCTFail("Delayed DVR must retain its application restriction")
+    } catch let error as MMTApplicationDataError { XCTAssertEqual(error, .unsupported) }
+    XCTAssertEqual(server.requests.count, 1)
+  }
+
   func testFreshSharedMMTReceptionDoesNotSeedTheEarlierSource() async throws {
     try await freshSharedReception(Self.capture(32 << 20))
   }

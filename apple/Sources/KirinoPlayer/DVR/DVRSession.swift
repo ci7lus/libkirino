@@ -631,6 +631,37 @@ public actor DVRSession {
     await retirement?.task.value
     completeRetirement(retirement)
   }
+  func resumeRollingPreservingDelay(
+    expectedScope: NativeDVRScope, expectedDVRID: UInt64,
+    expectedReception: DVRReceptionScope, gate: DVRReturnCommitGate
+  ) throws {
+    try gate.commit {
+      let current = status()
+      guard let native, native === expectedScope, current.dvrID == expectedDVRID,
+        let reception, reception.receptionID == expectedReception.receptionID,
+        reception.connectionRevision == expectedReception.connectionRevision
+      else {
+        throw DVRFailure.cancelled(operation: .returnToLive, stage: .returnToLive, status: current)
+      }
+      if current.window == .sealed {
+        throw DVRFailure.rejected(
+          current.reason, operation: .returnToLive, stage: .returnToLive, status: current)
+      }
+      guard lifecycle == .receiving, captureActive, !current.inputFinished else {
+        throw DVRFailure.precondition(
+          .notReceiving, operation: .returnToLive, stage: .returnToLive, status: current)
+      }
+      guard !receptionRecoveryRequired, receptionOperation == nil else {
+        throw DVRFailure.precondition(
+          .recoveryRequired, operation: .returnToLive, stage: .returnToLive, status: current)
+      }
+      guard current.window == .active else {
+        throw DVRFailure.precondition(
+          .unavailable, operation: .returnToLive, stage: .returnToLive, status: current)
+      }
+      try nativeCall(.returnToLive, .returnToLive) { kirino_dvr_resume_rolling(native.handle, $0) }
+    }
+  }
   func prepareLiveReturn() async throws {
     guard let native, let input else {
       throw DVRFailure.precondition(

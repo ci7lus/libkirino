@@ -45,10 +45,15 @@ void BytePageRing::append(std::span<const uint8_t> bytes, uint64_t offset) {
     auto size = std::min(page_size, capacity_ - slot * page_size);
     auto &page = pages_[slot];
     if (!page || page.use_count() > 1) {
-      auto replacement =
-          std::make_shared<Page>(size, budget_, page ? std::move(page->replacement) : nullptr);
-      if (page)
+      auto credit = page ? page->replacement : nullptr;
+      if (page && !credit)
+        credit = budget_->reserve(size + sizeof(Page), LeaseKind::reservation);
+      auto replacement = std::make_shared<Page>(size, budget_, std::move(credit));
+      if (page) {
         std::memcpy(replacement->data.get(), page->data.get(), size);
+        replacement->lease->exchange_domains(*page->lease);
+        page->replacement.reset();
+      }
       page = std::move(replacement);
     }
     auto n = std::min(bytes.size(), size - within);

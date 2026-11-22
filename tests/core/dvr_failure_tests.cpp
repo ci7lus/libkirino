@@ -244,6 +244,57 @@ void test_snapshot_system_failure_is_not_a_quota_failure() {
   kirino_dvr_snapshot_release(snapshot);
 }
 
+void test_cow_allocation_failure_preserves_page_and_reservation() {
+  using namespace kirino::dvr;
+  const size_t charge = BytePageRing::page_size + sizeof(Page);
+  const size_t history = sizeof(std::shared_ptr<Page>) + charge;
+  auto budget = std::make_shared<Budget>(history + 2 * charge, KIRINO_DVR_RESOURCE_TOTAL, history);
+  {
+    BytePageRing ring(BytePageRing::page_size, budget);
+    Bytes initial(BytePageRing::page_size, 0x11), next(BytePageRing::page_size, 0x22);
+    ring.append(initial, 0);
+    auto pins = ring.pin(ring.begin(), ring.end());
+    const auto page = pins[0].page.get();
+    const auto reservation = page->replacement.get();
+    allocation_failure::arm(BytePageRing::page_size);
+    bool failed = false;
+    try {
+      ring.append(next, ring.end());
+    } catch (const std::bad_alloc &) {
+      failed = true;
+    }
+    CHECK(failed);
+    CHECK_EQ(allocation_failure::next_size.load(), 0u);
+    CHECK_EQ(ring.begin(), 0u);
+    CHECK_EQ(ring.end(), initial.size());
+    CHECK_EQ(ring.page_at(0).get(), page);
+    CHECK_EQ(page->replacement.get(), reservation);
+    CHECK_EQ(budget->used(), history + charge);
+    CHECK_EQ(budget->storage(), history);
+    Bytes actual(initial.size());
+    CHECK_EQ(ring.copy(0, actual), initial.size());
+    CHECK_EQ(actual, initial);
+    bool full = false;
+    try {
+      budget->reserve(1, LeaseKind::storage, AllocationDomain::history);
+    } catch (const ResourceError &e) {
+      CHECK_EQ(e.resource.kind, KIRINO_DVR_RESOURCE_HISTORY);
+      CHECK_EQ(e.resource.used, history);
+      full = true;
+    }
+    CHECK(full);
+    ring.append(next, ring.end());
+    CHECK_EQ(ring.copy(ring.begin(), actual), next.size());
+    CHECK_EQ(actual, next);
+    CHECK_EQ(Bytes(page->data.get(), page->data.get() + initial.size()), initial);
+    BytePageRing::unpin(pins[0]);
+    CHECK_EQ(budget->used(), history);
+    CHECK_EQ(budget->storage(), history);
+  }
+  CHECK_EQ(budget->used(), 0u);
+  CHECK_LE(budget->peak(), history + 2 * charge);
+}
+
 int main() {
   try {
     test_index_capacity_drains_retained_history_to_eof();
@@ -254,7 +305,8 @@ int main() {
     test_history_allocation_failure_preserves_no_memory_and_recording();
     test_history_gap_quota_failure_preserves_resource_detail();
     test_snapshot_system_failure_is_not_a_quota_failure();
-    std::cout << "dvr_failure: 8 passed\n";
+    test_cow_allocation_failure_preserves_page_and_reservation();
+    std::cout << "dvr_failure: 9 passed\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

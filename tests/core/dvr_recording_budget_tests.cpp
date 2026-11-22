@@ -78,6 +78,134 @@ void history_capacity_keeps_live_edge(bool tlv) {
   kirino_dvr_release(d);
 }
 
+void released_cow_keeps_live_edge(bool tlv) {
+  auto l = tight_limits(tlv);
+  KirinoDVR *d = nullptr;
+  CHECK_EQ(kirino_dvr_create(nullptr, &l, &d, nullptr), KIRINO_OK);
+  uint64_t raw = 0;
+  unsigned converted = 0;
+  auto feed = [&](unsigned packets) {
+    Bytes bytes;
+    if (tlv)
+      bytes = tlv_packets(packets);
+    else
+      for (unsigned n = 0; n < packets; ++n) {
+        auto p = packet(0x1fff, uint8_t(raw / 188 + n));
+        bytes.insert(bytes.end(), p.begin(), p.end());
+      }
+    CHECK_EQ(kirino_dvr_feed(d, bytes.data(), bytes.size(), raw, nullptr), KIRINO_OK);
+    raw += bytes.size();
+  };
+  feed(tlv ? 8 : 64);
+  for (unsigned n = 0; n < 24 && d->window.state != KIRINO_DVR_SEALED; ++n) {
+    feed(tlv ? 1 : 2);
+    if (d->window.state == KIRINO_DVR_SEALED)
+      break;
+    auto pins = d->store->pin(d->store->end() - 1, d->store->end());
+    feed(tlv ? 11 : 62);
+    for (auto &slice : pins)
+      kirino::dvr::BytePageRing::unpin(slice);
+    ++converted;
+  }
+  for (unsigned n = 0; n < 200 && d->window.state != KIRINO_DVR_SEALED; ++n)
+    feed(tlv ? 12 : 64);
+  CHECK_EQ(d->window.state, KIRINO_DVR_SEALED);
+  CHECK_GT(converted, 1u);
+  CHECK(d->jobs.empty());
+  CHECK_EQ(d->reader_count, 0u);
+  CHECK_EQ(d->snapshots->used(), 0u);
+  CHECK_EQ(d->readers->used(), 0u);
+  CHECK_EQ(d->export_pins->used(), 0u);
+  Directory dir;
+  KirinoDVRRecordingStart start{KIRINO_DVR_RECORD_LIVE_EDGE, {}};
+  KirinoTSWriteJob *job = nullptr;
+  KirinoDVRFailureDetail detail{};
+  const auto history_used = d->last_history_end.detail.resource.used;
+  const auto used = d->budget->used();
+  auto status = kirino_dvr_record_create(d, &start, dir.file().c_str(), nullptr, &job, &detail);
+  std::cerr << (tlv ? "TLV" : "TS") << " released COW: record status=" << status
+            << " expected=" << KIRINO_OK << " converted=" << converted
+            << " history=" << history_used << " used=" << used
+            << " free=" << l.max_total_bytes - used << '\n';
+  CHECK_EQ(status, KIRINO_OK);
+  CHECK_EQ(d->last_history_end.detail.resource.kind, KIRINO_DVR_RESOURCE_HISTORY);
+  CHECK_EQ(used, history_used);
+  auto bytes = tlv ? tlv_packets(8) : ts_packets();
+  CHECK_EQ(kirino_dvr_feed(d, bytes.data(), bytes.size(), raw, nullptr), KIRINO_OK);
+  CHECK_EQ(kirino_ts_write_job_finish(job, nullptr), KIRINO_OK);
+  auto result = drain(job);
+  CHECK_EQ(read_file(dir.file()), bytes);
+  CHECK_LE(d->budget->peak(), l.max_total_bytes);
+  kirino_ts_write_result_release(result);
+  kirino_ts_write_job_release(job);
+  kirino_dvr_release(d);
+}
+
+void cow_keeps_current_page_in_history() {
+  using namespace kirino::dvr;
+  const size_t charge = BytePageRing::page_size + sizeof(Page);
+  const size_t history = sizeof(std::shared_ptr<Page>) + charge;
+  for (bool pinned : {false, true}) {
+    auto budget =
+        std::make_shared<Budget>(history + 2 * charge, KIRINO_DVR_RESOURCE_TOTAL, history);
+    auto check_history_full = [&] {
+      bool full = false;
+      try {
+        budget->reserve(1, LeaseKind::storage, AllocationDomain::history);
+      } catch (const ResourceError &e) {
+        CHECK_EQ(e.resource.kind, KIRINO_DVR_RESOURCE_HISTORY);
+        CHECK_EQ(e.resource.used, history);
+        CHECK_EQ(e.resource.limit, history);
+        full = true;
+      }
+      CHECK(full);
+    };
+    {
+      BytePageRing ring(BytePageRing::page_size, budget);
+      Bytes bytes(BytePageRing::page_size, 0x11);
+      ring.append(bytes, 0);
+      for (unsigned n = 0; n < 4; ++n) {
+        auto reader = pinned ? nullptr : ring.page_at(ring.begin());
+        auto first = pinned ? ring.pin(ring.begin(), ring.end()) : std::vector<PageSlice>{};
+        auto second = pinned ? ring.pin(ring.begin(), ring.end()) : std::vector<PageSlice>{};
+        CHECK_EQ(budget->used(), history + (pinned ? charge : 0));
+        CHECK_EQ(budget->storage(), history);
+        const auto previous = bytes;
+        bytes.assign(bytes.size(), uint8_t(n + 1));
+        bool copied = true;
+        try {
+          ring.append(bytes, ring.end());
+        } catch (const kirino::api::Error &) {
+          copied = false;
+        }
+        CHECK(copied);
+        CHECK_EQ(budget->used(), history + charge);
+        CHECK_EQ(budget->storage(), history + charge);
+        check_history_full();
+        Bytes actual(bytes.size());
+        CHECK_EQ(ring.copy(ring.begin(), actual), bytes.size());
+        CHECK_EQ(actual, bytes);
+        if (pinned) {
+          CHECK_EQ(first[0].page, second[0].page);
+          CHECK_EQ(Bytes(first[0].page->data.get(), first[0].page->data.get() + bytes.size()),
+                   previous);
+          BytePageRing::unpin(first[0]);
+          CHECK_EQ(budget->used(), history + charge);
+          BytePageRing::unpin(second[0]);
+        } else {
+          CHECK_EQ(Bytes(reader->data.get(), reader->data.get() + bytes.size()), previous);
+          reader.reset();
+        }
+        CHECK_EQ(budget->used(), history);
+        CHECK_EQ(budget->storage(), history);
+        check_history_full();
+      }
+    }
+    CHECK_EQ(budget->used(), 0u);
+    CHECK_LE(budget->peak(), history + 2 * charge);
+  }
+}
+
 void history_seals_during_recording(bool tlv) {
   auto l = tight_limits(tlv);
   KirinoDVR *d = nullptr;
@@ -478,6 +606,12 @@ int main(int argc, char **argv) {
       history_capacity_keeps_live_edge(true);
     if (argc == 1 || std::string_view(argv[1]) == "disabled")
       all_disabled_recommendation_is_a_valid_explicit_cap();
+    if (argc == 1 || std::string_view(argv[1]) == "cow-ts")
+      released_cow_keeps_live_edge(false);
+    if (argc == 1 || std::string_view(argv[1]) == "cow-tlv")
+      released_cow_keeps_live_edge(true);
+    if (argc == 1 || std::string_view(argv[1]) == "cow-domains")
+      cow_keeps_current_page_in_history();
     if (argc == 1) {
       history_seals_during_recording(false);
       history_seals_during_recording(true);
@@ -493,7 +627,7 @@ int main(int argc, char **argv) {
       disabled_history_feed_and_record_share_framing(true);
       recommended_and_validation_contract();
     }
-    std::cout << "dvr_recording_budget: " << (argc == 1 ? 17 : 1) << " passed\n";
+    std::cout << "dvr_recording_budget: " << (argc == 1 ? 20 : 1) << " passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

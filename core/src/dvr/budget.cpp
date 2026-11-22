@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "budget.hpp"
 #include <algorithm>
+#include <cassert>
 
 namespace kirino::dvr {
 std::shared_ptr<Lease> Budget::reserve(size_t bytes, LeaseKind kind, AllocationDomain domain) {
@@ -43,6 +44,12 @@ void Lease::commit() {
     budget_->reserved_ -= bytes_;
     kind_ = LeaseKind::storage;
   }
+}
+
+void Lease::exchange_domains(Lease &other) {
+  assert(budget_ == other.budget_ && bytes_ == other.bytes_);
+  std::lock_guard lock(budget_->mutex_);
+  std::swap(domain_, other.domain_);
 }
 
 Lease::~Lease() {

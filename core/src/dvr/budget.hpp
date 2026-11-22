@@ -23,6 +23,7 @@ class Lease {
 public:
   ~Lease();
   void commit();
+  void exchange_domains(Lease &);
   Lease(const Lease &) = delete;
   Lease &operator=(const Lease &) = delete;
 };

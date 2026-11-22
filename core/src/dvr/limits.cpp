@@ -94,6 +94,7 @@ DVRLayout budget_layout(KirinoDVRLimits input) {
   recommended = add(recommended, add(pin, mul(pin ? 1 + (pin - 1) / page : 0, sizeof(Page))));
   if (recording)
     recommended = add(recommended, add(sizeof(RecordingIngress), add(job, result)));
-  return {l, capacity, slots, framing, ranges, storage, job, result, live, recommended};
+  return {l,       capacity, slots,  framing, ranges,
+          storage, job,      result, live,    std::max(size_t(1), recommended)};
 }
 } // namespace kirino::dvr

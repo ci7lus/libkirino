@@ -335,6 +335,24 @@ void disabled_history_feed_and_record_share_framing(bool tlv) {
   kirino_dvr_release(d);
 }
 
+void all_disabled_recommendation_is_a_valid_explicit_cap() {
+  KirinoDVRLimits l{};
+  l.max_total_bytes = 123;
+  uint64_t recommended = 0;
+  KirinoDVRFailureDetail detail{};
+  CHECK_EQ(kirino_dvr_recommended_total_bytes(&l, &recommended, &detail), KIRINO_OK);
+  l.max_total_bytes = recommended;
+  KirinoDVR *d = nullptr;
+  auto status = kirino_dvr_create(nullptr, &l, &d, &detail);
+  std::cerr << "all-disabled recommended=" << recommended << " create status=" << status
+            << " expected=" << KIRINO_OK << '\n';
+  CHECK_EQ(status, KIRINO_OK);
+  CHECK_GT(recommended, 0u);
+  CHECK_EQ(d->limits.max_total_bytes, recommended);
+  CHECK_EQ(d->budget->used(), 0u);
+  kirino_dvr_release(d);
+}
+
 void recommended_and_validation_contract() {
   auto l = write_limits();
   uint64_t recommended = 0, other = 0;
@@ -458,6 +476,8 @@ int main(int argc, char **argv) {
       history_capacity_keeps_live_edge(false);
     if (argc == 1 || std::string_view(argv[1]) == "tlv")
       history_capacity_keeps_live_edge(true);
+    if (argc == 1 || std::string_view(argv[1]) == "disabled")
+      all_disabled_recommendation_is_a_valid_explicit_cap();
     if (argc == 1) {
       history_seals_during_recording(false);
       history_seals_during_recording(true);
@@ -473,7 +493,7 @@ int main(int argc, char **argv) {
       disabled_history_feed_and_record_share_framing(true);
       recommended_and_validation_contract();
     }
-    std::cout << "dvr_recording_budget: " << (argc == 1 ? 16 : 1) << " passed\n";
+    std::cout << "dvr_recording_budget: " << (argc == 1 ? 17 : 1) << " passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

@@ -149,13 +149,7 @@ final class DVREntryFailureTests: XCTestCase, @unchecked Sendable {
     }
     withExtendedLifetime(held) {}
   }
-  func testSuccessfulLiveReturnReleasesHistoryReader() async throws {
-    try await checkSuccessfulReturn()
-  }
   func testEnterReturnAndEnterAgainReopensAdmission() async throws {
-    try await checkSuccessfulReturn()
-  }
-  private func checkSuccessfulReturn() async throws {
     let h = try await DVRPlaybackHarness()
     addTeardownBlock {
       await h.session.observeDVREntry(nil)

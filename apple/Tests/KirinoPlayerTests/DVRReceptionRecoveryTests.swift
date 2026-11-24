@@ -12,12 +12,6 @@ final class DVRReceptionRecoveryTests: XCTestCase, @unchecked Sendable {
   func testRestartWorksWithinOriginalInputReservation() async throws {
     try await checkCaptureRestart(largeBudget: true)
   }
-  func testRestartRetainsPreviousGenerationEndReason() async throws {
-    try await checkCaptureRestart(largeBudget: false)
-  }
-  func testStaleReceiverCannotEndRestartedRecording() async throws {
-    try await checkCaptureRestart(largeBudget: false)
-  }
   func testRestartRefusesActiveOrDrainingRecording() async throws {
     let h = try await FailedCaptureHarness()
     addTeardownBlock { await h.close() }

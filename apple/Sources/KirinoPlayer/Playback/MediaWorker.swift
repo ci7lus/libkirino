@@ -497,6 +497,13 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     config.max_kd_frames = limits.maxKDFrames
     config.max_kd_bytes = limits.maxKDBytes
     config.deinterlace = deinterlace.native
+    if var clock = opened.dvrClock?.native {
+      config.start_mode = KIRINO_APPLE_START_POSITIONED_DVR
+      return try withUnsafePointer(to: &clock) {
+        config.demux.dvr_clock = $0
+        return try OpenedMediaInput(raw: opened, prepared: prepared, config: &config)
+      }
+    }
     if let seek {
       config.start_mode = KIRINO_APPLE_START_RECORDING_SEEK
       config.seek_preroll_milliseconds = limits.seekPrerollMilliseconds
@@ -508,7 +515,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         config.seek_target.kind = KIRINO_APPLE_SEEK_MEDIA_TIME
         config.seek_target.media_time = KirinoTime(
           value: time.value, timescale: time.timescale, epoch: 0, valid: time.valid)
-      case .byteOffset(let offset):
+      case .byteOffset(let offset, _):
         config.seek_target.kind = KIRINO_APPLE_SEEK_PHYSICAL_BYTE
         config.seek_target.physical_byte = offset
         if let timeline = prepared.mmtTimelineOrigin {
@@ -527,13 +534,6 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           config.demux.mmt_timeline_origin_us = timeline
         }
         if case .http = prepared.source { config.initialize_at_byte_seek = true }
-      }
-    }
-    if var clock = opened.dvrClock?.native {
-      config.start_mode = KIRINO_APPLE_START_POSITIONED_DVR
-      return try withUnsafePointer(to: &clock) {
-        config.demux.dvr_clock = $0
-        return try OpenedMediaInput(raw: opened, prepared: prepared, config: &config)
       }
     }
     return try OpenedMediaInput(raw: opened, prepared: prepared, config: &config)

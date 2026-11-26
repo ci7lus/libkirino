@@ -170,6 +170,43 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(await headers.count, count)
     await owner.close()
   }
+  func testUnvalidatedCacheReplayStaysWithinOneHTTPResponse() async throws {
+    let data = dvrTransport()
+    let server = try HTTPFixtureServer(.noValidator, body: data, maximumRangeBytes: data.count / 2)
+    let owner = try RemoteRecordingInput(
+      request: HTTPRequest(url: server.url, kind: .recording),
+      identity: SourceIdentity(),
+      configuration: .init(
+        buffers: .init(
+          pastBufferBytes: data.count * 2, futureBufferBytes: 0)), capacity: 4096)
+    addTeardownBlock {
+      await owner.close()
+      server.stop()
+    }
+    let opened = try await owner.openFresh()
+    try confirmTS(opened, owner: owner)
+    XCTAssertEqual(try readToEnd(opened.driver), data)
+    opened.driver.cancel()
+    XCTAssertEqual(server.requests.count, 2)
+    XCTAssertEqual(opened.driver.identityWitness.evidence.confidence, .uncertain)
+
+    let early = PlaybackTime(value: 3, timescale: 1)
+    XCTAssertNotNil(try owner.cache.admit(at: early))
+    if case .hit = try await owner.makeReader(at: early) {
+      XCTFail("Replay crosses the HTTP response boundary")
+    }
+    guard
+      case .hit(let replay, let clock) = try await owner.makeReader(
+        at: .init(value: 12, timescale: 1))
+    else {
+      return XCTFail("Replay within the latest HTTP response missed")
+    }
+    XCTAssertGreaterThanOrEqual(clock.native.bootstrap_begin, UInt64(data.count / 2))
+    XCTAssertEqual(
+      try readToEnd(replay.driver), data.suffix(from: Int(clock.native.bootstrap_begin)))
+    replay.driver.cancel()
+    XCTAssertEqual(server.requests.count, 2)
+  }
   func testMissingBootstrapMissesAndFreshOpenUsesExistingIdentityValidation() async throws {
     let data = dvrTransport()
     let server = try HTTPFixtureServer(.range, body: data)
@@ -221,7 +258,7 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
     }
     await session.pause()
     let observed = await session.presentationInformation()
-    let position = try XCTUnwrap(observed.position)
+    _ = try XCTUnwrap(observed.position)
     let requests = server.requests.count
     let oldEpoch = await session.epoch
     let snapshot = await session.position()
@@ -232,11 +269,21 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
     inputAssertTrue(await session.state != .failed)
   }
   func testCachedBackwardSeekRetainsMeasuredRecordingDuration() async throws {
+    try await assertCachedBackwardSeek(response: .range, mode: .exact)
+  }
+
+  func testApproximateBackwardSeekUsesUnvalidatedCacheWithoutNewRange() async throws {
+    try await assertCachedBackwardSeek(response: .noValidator, mode: nil)
+  }
+
+  private func assertCachedBackwardSeek(
+    response: HTTPFixtureServer.Mode, mode: RecordingSeekMode?
+  ) async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let data = try Data(
       contentsOf: root.appendingPathComponent(".local/acceptance/duration-vbr.ts"))
-    let server = try HTTPFixtureServer(.range, body: data)
+    let server = try HTTPFixtureServer(response, body: data)
     let output = await OutputActor.run {
       let backend = FakeOutput()
       backend.autoComplete = true
@@ -275,7 +322,12 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
     let requests = server.requests.count
     let target = PlaybackTime(
       value: elapsed.value - Int64(elapsed.timescale), timescale: elapsed.timescale)
-    _ = try await session.seek(toElapsed: target, mode: .exact)
+    let seek =
+      if let mode {
+        try await session.seek(toElapsed: target, mode: mode)
+      } else {
+        try await session.seek(toElapsed: target)
+      }
     let after = await session.position()
     let current = try XCTUnwrap(after.recordingTime)
     XCTAssertEqual(server.requests.count, requests)
@@ -285,13 +337,15 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(current.knownSeekRange, range)
     XCTAssertEqual(current.confidence, measured.confidence)
     XCTAssertFalse(current.mediaTimelineDiscontinuous)
-    XCTAssertNotNil(after.elapsed)
+    let landed = try XCTUnwrap(seek.actual.elapsed)
+    XCTAssertEqual(landed.cmTime.seconds, target.cmTime.seconds, accuracy: 0.1)
     let information = await session.inputInformation()
     XCTAssertEqual(information.recordingTime, information.capabilities?.recordingTime)
     XCTAssertEqual(information.recordingTime?.duration, duration)
-    _ = try await session.seek(toElapsed: target, mode: .exact)
+    _ = try await session.seek(toElapsed: target, mode: mode ?? .approximate)
     let repeated = await session.position()
     XCTAssertEqual(server.requests.count, requests)
+    inputAssertEqual(await session.inputCapabilities?.recordingCache, .hit)
     XCTAssertEqual(repeated.recordingTime?.duration, duration)
     XCTAssertEqual(repeated.recordingTime?.knownSeekRange, range)
     XCTAssertFalse(try XCTUnwrap(repeated.recordingTime).mediaTimelineDiscontinuous)

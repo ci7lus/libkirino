@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 import KirinoAppleBridge
 
-public enum RecordingSeekMode: Sendable, Equatable { case exact, approximate }
+public enum RecordingSeekMode: Sendable, Equatable {
+  case exact
+  /// Uses the recording cache when it covers the requested time, or seeks to an estimated byte offset.
+  case approximate
+}
 struct ApproximateSeekContext: Sendable {
   var scope: RecordingSeekScope?
   var state: PlaybackState

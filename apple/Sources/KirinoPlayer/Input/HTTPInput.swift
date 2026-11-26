@@ -38,6 +38,7 @@ final class HTTPInput: InputDriver, @unchecked Sendable {
   var peakBufferBytes: Int { connection.peakBufferBytes }
   var waitingReaders: Int { connection.waitingReaders }
   var hasValidatedResponse: Bool { connection.hasValidatedResponse }
+  var validatedResponseRange: Range<UInt64>? { connection.validatedResponseRange }
   #if DEBUG
     func diagnosticSnapshot() -> InputDiagnosticSnapshot { connection.diagnosticSnapshot() }
   #endif
@@ -271,7 +272,7 @@ private final class HTTPConnection: @unchecked Sendable {
   private var buffer: InputBuffer
   private var info: InputCapabilities
   private var revision: UInt64 = 0
-  private var validatedRevision: UInt64?
+  private var validatedResponse: (revision: UInt64, range: Range<UInt64>?)?
   private var producer: Task<Void, Never>?
   private var transfer: HTTPTransfer?
   private var validator: HTTPValidator?
@@ -332,7 +333,7 @@ private final class HTTPConnection: @unchecked Sendable {
         value.transportBytes = UInt64(
           completedTransportBytes
             + min(max(0, transfer?.bytesReceived ?? 0), Int64.max - completedTransportBytes))
-        value.validatedResponse = validatedRevision == revision && value.phase == "ready"
+        value.validatedResponse = validatedResponse?.revision == revision && value.phase == "ready"
         return (value, buffer)
       }
       var result = value
@@ -358,7 +359,13 @@ private final class HTTPConnection: @unchecked Sendable {
   var hasValidatedResponse: Bool {
     lock.withLock {
       guard case .ready = phase else { return false }
-      return validatedRevision == revision
+      return validatedResponse?.revision == revision
+    }
+  }
+  var validatedResponseRange: Range<UInt64>? {
+    lock.withLock {
+      guard case .ready = phase, validatedResponse?.revision == revision else { return nil }
+      return validatedResponse?.range
     }
   }
 
@@ -483,7 +490,11 @@ private final class HTTPConnection: @unchecked Sendable {
     lock.lock()
     var opening: CheckedContinuation<InputCapabilities, Error>?
     if token == revision {
-      validatedRevision = token
+      let range: Range<UInt64>? =
+        if case .segment(let start, let end, _) = plan {
+          start..<end
+        } else { nil }
+      validatedResponse = (token, range)
       if case .opening(let continuation) = phase {
         phase = .ready
         opening = continuation

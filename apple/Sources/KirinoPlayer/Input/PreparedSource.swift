@@ -453,10 +453,18 @@ final class PreparedSource: @unchecked Sendable {
       return opened
     }
     if let remoteRecording, purpose != .durationProbe {
+      let admission: RecordingCacheAdmission
+      switch (purpose, seek) {
+      case (.recordingSeek, .mediaTime(let time)):
+        admission = try await remoteRecording.makeReader(at: time)
+      case (.recordingSeek, .byteOffset(_, let cache?)):
+        admission = try await remoteRecording.makeReader(
+          at: cache.mediaTime, serviceID: cache.serviceID)
+      default:
+        admission = .miss
+      }
       let opened: OpenedRawInput
-      if purpose == .recordingSeek, case .mediaTime(let seekTo) = seek,
-        case .hit(let hit, _) = try await remoteRecording.makeReader(at: seekTo)
-      {
+      if case .hit(let hit, _) = admission {
         opened = hit
         lock.withLock { recordingCache = .hit }
       } else {

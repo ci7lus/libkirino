@@ -88,18 +88,27 @@ final class RemoteRecordingInput: @unchecked Sendable {
       throw error
     }
   }
-  func makeReader(at time: PlaybackTime) async throws -> RecordingCacheAdmission {
-    let witness = lock.withLock { baseline }
-    let evidence = sourceContext?.witness?.evidence ?? self.witness.evidence
-    guard witness?.rangeValidated == true, evidence.confidence == .verified,
+  func makeReader(at time: PlaybackTime, serviceID: UInt16? = nil) async throws
+    -> RecordingCacheAdmission
+  {
+    let (input, baseline) = lock.withLock { (self.input, self.baseline) }
+    guard let input, let baseline, baseline.rangeValidated, input.hasValidatedResponse,
       let reader = try cache.admit(at: time)
     else { return .miss }
+    let clock = reader.clock
+    let begin = clock.native.bootstrap_begin
     let source = reader.source
     let end = source.info!(source.context).length
-    guard lock.withLock({ input != nil && tail == end }) else { return .miss }
-    let driver = RemoteRecordingReader(
-      owner: self, cursor: reader.clock.native.bootstrap_begin, replay: reader)
-    return .hit(try opened(reader: driver, clock: reader.clock), reader.clock)
+    guard serviceID == nil || serviceID == clock.native.ts_service_id,
+      lock.withLock({ self.input === input && tail == end })
+    else { return .miss }
+    let evidence = sourceContext?.witness?.evidence ?? InputWitness.http(baseline).evidence
+    if evidence.confidence != .verified {
+      guard let range = input.validatedResponseRange, range.contains(begin), end <= range.upperBound
+      else { return .miss }
+    }
+    let driver = RemoteRecordingReader(owner: self, cursor: begin, replay: reader)
+    return .hit(try opened(reader: driver, clock: clock), clock)
   }
   private func opened(reader: RemoteRecordingReader, clock: DVRClockBinding?) throws
     -> OpenedRawInput

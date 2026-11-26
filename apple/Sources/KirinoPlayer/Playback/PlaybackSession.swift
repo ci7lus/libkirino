@@ -3666,10 +3666,21 @@ public actor PlaybackSession {
     switch mode {
     case .approximate:
       _ = informationPublication()
+      let info = currentRecordingSeekInformation
       let plan = try ApproximateSeekPlanner.plan(
-        toElapsed: requested,
-        context: recordingSeekContext(information: currentRecordingSeekInformation))
-      return try await performSeek(.byteOffset(plan.physicalOffset), requested: requested)
+        toElapsed: requested, context: recordingSeekContext(information: info))
+      var cache: RecordingCacheTarget?
+      if catalog?.capabilities.buffering == .active, plan.scope.serviceID != 0,
+        let origin = continuousRecordingOrigin(info)
+      {
+        let media = CMTimeAdd(origin.cmTime, requested.cmTime)
+        if media.isNumeric, media.value >= 0 {
+          cache = RecordingCacheTarget(
+            mediaTime: PlaybackTime(media, epoch: 0), serviceID: plan.scope.serviceID)
+        }
+      }
+      return try await performSeek(
+        .byteOffset(plan.physicalOffset, cache: cache), requested: requested)
     case .exact:
       return try await seekExactly(toElapsed: requested)
     }

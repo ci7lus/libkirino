@@ -137,26 +137,50 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
   func testHTTPApproximationUsesOneRangeAndMeasuredLanding() async throws {
+    try await assertHTTPApproximationUsesOneRange(mode: .range)
+  }
+
+  func testHTTPApproximateCacheMissUsesOneRangeAndMeasuredLanding() async throws {
+    try await assertHTTPApproximationUsesOneRange(
+      mode: .noValidator,
+      buffering: .init(pastBufferBytes: 188 * 64, futureBufferBytes: 0))
+  }
+
+  private func assertHTTPApproximationUsesOneRange(
+    mode: HTTPFixtureServer.Mode, buffering: PlaybackBufferConfiguration? = nil
+  ) async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
     let data = try Data(
       contentsOf: root.appendingPathComponent(".local/acceptance/duration-vbr.ts"))
-    let server = try HTTPFixtureServer(.range, body: data)
-    defer { server.stop() }
+    let server = try HTTPFixtureServer(mode, body: data)
     let (output, _) = await output()
     let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
-    let catalog = try await session.prepare(
-      PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))))
+    addTeardownBlock {
+      await session.stop()
+      server.stop()
+    }
+    let source = try PlaybackSourceContext(.http(.init(url: server.url, kind: .recording)))
+    let catalog =
+      if let buffering {
+        try await session.prepare(source, buffering: buffering)
+      } else {
+        try await session.prepare(source)
+      }
     let measured = try XCTUnwrap(catalog.capabilities.recordingTime?.duration)
     let before = server.requests.count
     let result = try await session.seek(toElapsed: .init(value: 12, timescale: 1))
-    XCTAssertEqual(server.requests.count, before + 1)
+    let requests = Array(server.requests.dropFirst(before))
+    XCTAssertEqual(requests.count, 1)
+    XCTAssertTrue(requests.first?.lowercased().contains("\r\nrange: bytes=") == true)
+    if buffering != nil {
+      inputAssertEqual(await session.inputCapabilities?.recordingCache, .miss)
+    }
     XCTAssertEqual(result.actual.recordingTime?.duration, measured)
     XCTAssertTrue(try XCTUnwrap(result.actual.elapsed).valid)
     XCTAssertNotEqual(result.actual.elapsed?.cmTime.seconds, 12)
     XCTAssertGreaterThan(try XCTUnwrap(result.actual.bytePosition?.offset), 0)
-    await session.stop()
   }
   private func rateWithoutAnchor(
     _ session: PlaybackSession, catalog: PlaybackCatalog,

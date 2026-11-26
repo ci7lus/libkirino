@@ -12,9 +12,13 @@ final class NativeRecordingOrigin: @unchecked Sendable {
   }
   deinit { kirino_recording_origin_release(handle) }
 }
+struct RecordingCacheTarget: Sendable, Equatable {
+  let mediaTime: PlaybackTime
+  let serviceID: UInt16
+}
 enum RecordingSeekTarget: Sendable, Equatable {
   case mediaTime(PlaybackTime)
-  case byteOffset(UInt64)
+  case byteOffset(UInt64, cache: RecordingCacheTarget? = nil)
   /// A media-time seek without a lookup: MMT has none, and a commercial skip
   /// already knows the byte. The seek starts at a byte position before the
   /// time and drops output before it; `readAllowance` widens the pre-roll

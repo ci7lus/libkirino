@@ -15,10 +15,11 @@ void test_raw_cache_replays_original_wrappers_and_keeps_pin_on_receive() {
     limits.max_bootstrap_bytes = 65536;
     limits.max_readers = 4;
     limits.max_reader_bytes = 65536;
+    constexpr size_t capacity = 188 * 193;
     KirinoRemoteCache *cache = nullptr;
-    CHECK_EQ(kirino_remote_cache_create(nullptr, 188 * 128, &limits, &cache, nullptr), KIRINO_OK);
+    CHECK_EQ(kirino_remote_cache_create(nullptr, capacity, &limits, &cache, nullptr), KIRINO_OK);
     Stream stream;
-    for (unsigned n = 0; n < 8; ++n) {
+    for (unsigned n = 0; n < 40; ++n) {
       stream.headers();
       stream.pcr(90000 + n * 9000);
       stream.pes(90000 + n * 9000, mpeg2());
@@ -48,13 +49,24 @@ void test_raw_cache_replays_original_wrappers_and_keeps_pin_on_receive() {
     CHECK_EQ(replay, Bytes(raw.begin() + result.clock.bootstrap_begin, raw.end()));
     CHECK_EQ(source.seek(source.context, result.clock.bootstrap_begin, KIRINO_SEEK_SET).status,
              KIRINO_OK);
-    Bytes more(188 * 128, 0xff);
+    Bytes more(capacity, 0xff);
     CHECK_EQ(kirino_remote_cache_feed(cache, more.data(), more.size(), raw.size(), nullptr),
              KIRINO_OK);
     Bytes pinned(replay.size());
     auto read = source.read(source.context, pinned.data(), pinned.size());
     pinned.resize(read.count);
     CHECK_EQ(pinned, Bytes(replay.begin(), replay.begin() + pinned.size()));
+    constexpr size_t page = kirino::dvr::BytePageRing::page_size;
+    for (size_t at : {2 * page, page - 1, raw.size() - 1, page}) {
+      CHECK_EQ(source.seek(source.context, at, KIRINO_SEEK_SET).status, KIRINO_OK);
+      Bytes part(256);
+      auto result = source.read(source.context, part.data(), part.size());
+      CHECK_EQ(result.status, KIRINO_OK);
+      CHECK_EQ(result.physical_offset, at);
+      auto end = std::min(at + part.size(), raw.size());
+      CHECK_EQ(result.count, end - at);
+      CHECK(std::equal(part.begin(), part.begin() + result.count, raw.begin() + at));
+    }
     kirino_dvr_reader_release(result.reader);
     kirino_remote_cache_release(cache);
   }

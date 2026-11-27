@@ -103,15 +103,14 @@ KirinoReadResult RemoteReader::read(uint8_t *data, size_t maximum) {
     return {KIRINO_END, 0, cursor};
   auto start = cursor;
   auto count = size_t(std::min<uint64_t>({maximum, 65424, end - cursor}));
-  for (const auto &slice : slices) {
-    if (cursor < slice.logical_offset || cursor >= slice.logical_offset + slice.count)
-      continue;
-    auto within = size_t(cursor - slice.logical_offset);
-    auto n = std::min(count - size_t(cursor - start), slice.count - within);
-    std::memcpy(data + (cursor - start), slice.page->data.get() + slice.offset + within, n);
+  auto first = std::partition_point(slices.begin(), slices.end(), [this](const PageSlice &slice) {
+    return slice.logical_offset + slice.count <= cursor;
+  });
+  for (auto slice = first; slice != slices.end() && cursor - start < count; ++slice) {
+    auto within = size_t(cursor - slice->logical_offset);
+    auto n = std::min(count - size_t(cursor - start), slice->count - within);
+    std::memcpy(data + (cursor - start), slice->page->data.get() + slice->offset + within, n);
     cursor += n;
-    if (cursor - start == count)
-      break;
   }
   return {KIRINO_OK, size_t(cursor - start), start};
 }

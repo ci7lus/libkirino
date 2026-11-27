@@ -592,6 +592,59 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(h.server.requests.count, 1)
   }
 
+  func testDVRSeekWaitsForPresentationAfterOutputEpochChanges() async throws {
+    let h = try await DVRPlaybackHarness()
+    addTeardownBlock {
+      await h.session.stop()
+      _ = await h.dvr.cancel()
+      h.server.stop()
+    }
+    try await h.session.play()
+    await waitForPresentation(h.session)
+    let snapshot = try await h.session.enterDVR(h.dvr)
+    let target = try XCTUnwrap(snapshot.ranges.first?.begin)
+    let submitted = await OutputActor.run {
+      let backend = h.output.backend as! FakeOutput
+      backend.onVideoSample = nil
+      return backend.videoPTS.count
+    }
+    let seeking = Task { try await h.session.seekDVR(to: target) }
+    defer { seeking.cancel() }
+    let deadline = ContinuousClock.now + .seconds(3)
+    while await OutputActor.run({ (h.output.backend as! FakeOutput).videoPTS.count }) == submitted,
+      ContinuousClock.now < deadline
+    { try await Task.sleep(for: .milliseconds(5)) }
+    let epochBeforeFlush = await h.session.epoch
+    let seekGeneration = await h.session.generation
+    let firstAfterFlush = DVRFirstPresentation()
+    await OutputActor.run {
+      let backend = h.output.backend as! FakeOutput
+      XCTAssertGreaterThan(backend.videoPTS.count, submitted)
+      backend.onGlobalFlush = { [weak backend] in
+        backend?.onVideoSample = { [weak backend] sample in
+          guard firstAfterFlush.time == nil else { return }
+          backend?.displayedSample = sample
+          backend?.currentTime = CMSampleBufferGetPresentationTimeStamp(sample)
+          firstAfterFlush.observe(sample)
+        }
+      }
+      backend.onEvent?(.automaticFlush(at: backend.currentTime))
+    }
+    let result = try await seeking.value
+    let displayed = await h.session.presentationInformation()
+    XCTAssertGreaterThan(result.presentationEpoch, epochBeforeFlush)
+    XCTAssertEqual(displayed.identity?.scope.generation, seekGeneration)
+    XCTAssertEqual(displayed.identity?.scope.epoch, result.presentationEpoch)
+    XCTAssertEqual(result.actual.sourceID, target.sourceID)
+    XCTAssertEqual(result.actual.time.epoch, target.time.epoch)
+    let firstPTS = try XCTUnwrap(firstAfterFlush.time)
+    XCTAssertEqual(
+      CMTimeConvertScale(
+        firstPTS, timescale: result.actual.time.timescale,
+        method: .roundHalfAwayFromZero
+      ).value, result.actual.time.value)
+  }
+
   func testRapidDVRSeeksCannotCommitAnOlderPresentation() async throws {
     let h = try await DVRPlaybackHarness()
     addTeardownBlock {

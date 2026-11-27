@@ -1006,6 +1006,7 @@ public actor PlaybackSession {
   private(set) var epoch: UInt64 = 0 {
     didSet {
       if oldValue != epoch {
+        dvrFirstPresented = nil
         broadcastControl.invalidatePresentation()
         if source?.isLive == true, !changingOperation {
           // A new native/output clock scope does not replace this input's
@@ -2795,7 +2796,6 @@ public actor PlaybackSession {
     completingSeek = nil
     pumpFinished.signal()
     pending.clear()
-    dvrFirstPresented = nil
     evidence.clear()
     history.clear()
     currentPCMLayout = .unknown
@@ -3219,26 +3219,31 @@ public actor PlaybackSession {
     commandIntent = .playing
     try await reconnectLive(purpose: .dvrPlayback)
     let token = generation
-    let presentationEpoch = epoch
-    let deadline = ContinuousClock.now + .milliseconds(Int(limits.maxPrepareMilliseconds))
-    while ContinuousClock.now < deadline {
-      guard token == generation, presentationEpoch == epoch, !Task.isCancelled else {
+    func checkOperation() throws {
+      guard operation == userOperationRevision, token == generation, !Task.isCancelled else {
         throw PlaybackFailure.cancelled
       }
+    }
+    let deadline = ContinuousClock.now + .milliseconds(Int(limits.maxPrepareMilliseconds))
+    while ContinuousClock.now < deadline {
+      try checkOperation()
       await captureFirstDVRPresentation()
+      try checkOperation()
       if let first = dvrFirstPresented, first.generation == token {
+        let presentationEpoch = epoch
+        let resolved: Result<DVRPosition, DVRFailure>
         do {
           let proof = try first.proof.dvrPosition(
             scope: payload.reception, at: first.snapshot.position,
             mmtTimelineOrigin: payload.clock.mmtTimelineOrigin)
-          let actual = try await dvr.resolvePresentedPosition(proof)
-          guard token == generation, presentationEpoch == epoch else {
-            throw PlaybackFailure.cancelled
-          }
-          return DVRSeekResult(
-            requested: position, accessPoint: payload.accessPoint,
-            actual: actual, presentationEpoch: presentationEpoch)
-        } catch let failure as DVRFailure { throw PlaybackFailure.dvr(failure) }
+          resolved = .success(try await dvr.resolvePresentedPosition(proof))
+        } catch let failure as DVRFailure { resolved = .failure(failure) }
+        try checkOperation()
+        guard presentationEpoch == epoch else { continue }
+        return DVRSeekResult(
+          requested: position, accessPoint: payload.accessPoint,
+          actual: try resolved.mapError(PlaybackFailure.dvr).get(),
+          presentationEpoch: presentationEpoch)
       }
       if let terminalFailure { throw terminalFailure }
       try await Task.sleep(for: .milliseconds(5))

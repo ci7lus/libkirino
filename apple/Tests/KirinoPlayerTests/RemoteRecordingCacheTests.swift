@@ -84,6 +84,33 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
     try owner.confirm(transport)
     XCTAssertEqual(opened.driver.seek(0, whence: KIRINO_SEEK_SET).status, KIRINO_OK)
   }
+  func testForwardByteSeekIntoPreviouslyCachedDataAfterReopen() async throws {
+    let data = dvrTransport()
+    let server = try HTTPFixtureServer(.range, body: data)
+    let owner = try RemoteRecordingInput(
+      request: HTTPRequest(url: server.url, kind: .recording),
+      identity: SourceIdentity(),
+      configuration: .init(
+        buffers: .init(
+          pastBufferBytes: data.count * 2, futureBufferBytes: 0)), capacity: 4096)
+    addTeardownBlock {
+      await owner.close()
+      server.stop()
+    }
+    let first = try await owner.openFresh()
+    try confirmTS(first, owner: owner)
+    XCTAssertEqual(try readToEnd(first.driver), data)
+    first.driver.cancel()
+
+    let reopened = try await owner.openFresh()
+    let offset = 188 * 3
+    let seek = reopened.driver.seek(Int64(offset), whence: KIRINO_SEEK_SET)
+    XCTAssertEqual(seek.status, KIRINO_OK)
+    XCTAssertEqual(seek.actual_offset, Int64(offset))
+    XCTAssertEqual(
+      try readExactly(reopened.driver, count: 188), data.subdata(in: offset..<offset + 188))
+  }
+
   func testDeferredReopenValidatesResponseBeforeUsingOldCache() async throws {
     let data = dvrTransport()
     let server = try HTTPFixtureServer(.reopenChanged, body: data)

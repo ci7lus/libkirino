@@ -10,7 +10,7 @@ final class RemoteRecordingInput: @unchecked Sendable {
   private let lock = NSLock()
   private var input: HTTPInput?
   private var closed = false
-  private var tail: UInt64 = 0
+  private var received: Range<UInt64> = 0..<0
   private var baseline: HTTPIdentityWitness?
   private let sourceContext: PlaybackSourceContext?
   private var revision: UInt64 = 0
@@ -67,7 +67,7 @@ final class RemoteRecordingInput: @unchecked Sendable {
         request: request, capacity: capacity, expected: expected,
         connectionTimeout: connectionTimeout, deferredUntilSeek: deferredUntilSeek)
       input = driver
-      tail = 0
+      received = 0..<0
       revision += 1
       transport = .pending([], 0)
       return driver
@@ -100,7 +100,7 @@ final class RemoteRecordingInput: @unchecked Sendable {
     let source = reader.source
     let end = source.info!(source.context).length
     guard serviceID == nil || serviceID == clock.native.ts_service_id,
-      lock.withLock({ self.input === input && tail == end })
+      lock.withLock({ self.input === input && received.upperBound == end })
     else { return .miss }
     let evidence = sourceContext?.witness?.evidence ?? InputWitness.http(baseline).evidence
     if evidence.confidence != .verified {
@@ -138,7 +138,7 @@ final class RemoteRecordingInput: @unchecked Sendable {
     }
   }
   func read(at cursor: UInt64, maximum: Int, whileWaiting: (() -> Void)? = nil) -> InputRead {
-    let (input, tail) = lock.withLock { (self.input, self.tail) }
+    let (input, tail) = lock.withLock { (self.input, received.upperBound) }
     #if DEBUG
       lock.withLock { diagnosticReadMode = cursor < tail ? "cacheReplay" : "network" }
     #endif
@@ -157,7 +157,8 @@ final class RemoteRecordingInput: @unchecked Sendable {
           return .bytes(
             chunk.0.subdata(in: begin..<min(chunk.0.count, begin + maximum)), offset: cursor)
         }
-        return cache.copy(at: cursor, maximum: maximum) ?? .failure(.ioError)
+        let count = Int(min(UInt64(maximum), tail - cursor))
+        return cache.copy(at: cursor, maximum: count) ?? .failure(.ioError)
       }
     }
     guard cursor == tail else { return .failure(.invalidRequest) }
@@ -174,24 +175,31 @@ final class RemoteRecordingInput: @unchecked Sendable {
         case .ts: cache.feed(data, at: offset)
         case .bypass: break
         }
-        self.tail = offset + UInt64(data.count)
+        let begin = offset == received.upperBound ? received.lowerBound : offset
+        received = begin..<(offset + UInt64(data.count))
         return result
       }
     }
     return result
   }
   func seek(_ offset: Int64, whence: KirinoSeekWhence, cursor: UInt64) -> KirinoSeekResult {
-    let (input, tail) = lock.withLock { (self.input, self.tail) }
+    let (input, range) = lock.withLock { (self.input, received) }
     guard let input, let length = input.capabilities.length,
       let position = inputSeekPosition(offset, whence: whence, cursor: cursor, length: length)
     else {
       return KirinoSeekResult(status: KIRINO_UNSUPPORTED, actual_offset: -1)
     }
-    if input.hasValidatedResponse, position == tail || cache.copy(at: position, maximum: 1) != nil {
+    if input.hasValidatedResponse,
+      position == range.upperBound
+        || (range.contains(position) && cache.copy(at: position, maximum: 1) != nil)
+    {
       return KirinoSeekResult(status: KIRINO_OK, actual_offset: Int64(position))
     }
     let result = input.seek(Int64(position), whence: KIRINO_SEEK_SET)
-    if result.status == KIRINO_OK { lock.withLock { self.tail = UInt64(result.actual_offset) } }
+    if result.status == KIRINO_OK {
+      let start = UInt64(result.actual_offset)
+      lock.withLock { received = start..<start }
+    }
     return result
   }
   func interrupt() { lock.withLock { input }?.interrupt() }

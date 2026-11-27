@@ -19,9 +19,16 @@ public struct DVRResourceLimits: Sendable {
   public var readerBytes = 262144
   public var jobs = 4
   public var exportPinBytes = 16 * 1024 * 1024
-  public var writerQueueBytes = 1024 * 1024
+  public var writerQueueBytes: Int
   public var snapshotBytes = 2 * 1024 * 1024
-  public init(maxTotalBytes: Int = 128 * 1024 * 1024) { self.maxTotalBytes = maxTotalBytes }
+  public init(maxTotalBytes: Int = 128 * 1024 * 1024) {
+    self.maxTotalBytes = maxTotalBytes
+    writerQueueBytes = max(1024 * 1024, Self.liveQueueBytes(for: maxTotalBytes))
+  }
+
+  static func liveQueueBytes(for totalBytes: Int) -> Int {
+    min(4 * 1024 * 1024, totalBytes / 16)
+  }
 
   public func recommended(for buffers: PlaybackBufferConfiguration) throws -> DVRResourceLimits {
     var copy = self

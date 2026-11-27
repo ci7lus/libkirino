@@ -2916,7 +2916,8 @@ public actor PlaybackSession {
     if case .http(let request) = source.source, request.kind == .live, buffering.pastBufferBytes > 0
     {
       let queueBytes = max(
-        limits.inputBufferBytes, min(4 * 1024 * 1024, resourceLimits.maxTotalBytes / 16))
+        limits.inputBufferBytes, DVRResourceLimits.liveQueueBytes(for: resourceLimits.maxTotalBytes)
+      )
       let input = try LiveInputSession(
         request: request,
         configuration: .init(

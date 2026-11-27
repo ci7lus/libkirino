@@ -627,6 +627,11 @@ void fixed_window_discards_old_audio_completed_before_or_after_entry() {
     feed(video_mpu_with_audio(15));
     const auto sealed = dvr.status();
     CHECK_EQ(sealed.window.state, KIRINO_DVR_SEALED);
+    KirinoDVRHistoryEnd event{};
+    CHECK(kirino_dvr_sealed_history_end(dvr.d, &event));
+    CHECK_EQ(event.kind, KIRINO_DVR_HISTORY_CAPACITY_LIMIT);
+    CHECK_EQ(event.event_revision, sealed.last_history_end.event_revision);
+    CHECK_EQ(event.detail.resource.kind, KIRINO_DVR_RESOURCE_INDEX);
     CHECK_EQ(sealed.last_history_end.kind, KIRINO_DVR_HISTORY_CAPACITY_LIMIT);
     CHECK(sealed.last_history_end.detail.has_resource);
     CHECK_EQ(sealed.last_history_end.detail.resource.kind, KIRINO_DVR_RESOURCE_INDEX);

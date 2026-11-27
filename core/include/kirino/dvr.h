@@ -187,6 +187,8 @@ typedef struct {
 } KirinoDVRStatus;
 
 KirinoStatus kirino_dvr_status(KirinoDVR *, KirinoDVRStatus *);
+/* Copies the current window's end event only while the window is sealed. */
+bool kirino_dvr_sealed_history_end(KirinoDVR *, KirinoDVRHistoryEnd *);
 
 typedef enum {
   KIRINO_DVR_NORMALIZED_TS,

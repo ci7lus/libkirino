@@ -44,9 +44,9 @@ final class DVRReceiver: Sendable {
             scope.handle, $0.bindMemory(to: UInt8.self).baseAddress, data.count, offset, &detail)
         }
         guard result == KIRINO_OK else { return .nativeFeed(.init(detail)) }
-        let state = scope.statusValue()
-        if state.window.state == KIRINO_DVR_SEALED {
-          return .windowSealed(DVRHistoryEnd(state.last_history_end))
+        var end = KirinoDVRHistoryEnd()
+        if kirino_dvr_sealed_history_end(scope.handle, &end) {
+          return .windowSealed(DVRHistoryEnd(end))
         }
       case .control: continue
       case .end: return .inputEnded

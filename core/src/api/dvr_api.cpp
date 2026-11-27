@@ -109,6 +109,16 @@ KirinoStatus kirino_dvr_window(KirinoDVR *d, KirinoDVRWindowResult *out) {
   return KIRINO_OK;
 }
 
+bool kirino_dvr_sealed_history_end(KirinoDVR *d, KirinoDVRHistoryEnd *out) {
+  if (!d || !out)
+    return false;
+  std::lock_guard lock(d->mutex);
+  if (d->window.state != KIRINO_DVR_SEALED)
+    return false;
+  *out = d->last_history_end;
+  return true;
+}
+
 KirinoStatus kirino_dvr_memory_usage(KirinoDVR *d, KirinoDVRMemoryUsage *out) {
   if (!d || !out)
     return KIRINO_INVALID_DATA;

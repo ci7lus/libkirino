@@ -119,15 +119,23 @@ void test_restart_preserves_previous_history_end() {
   auto l = write_limits();
   l.max_future_bytes = 0;
   Archive a(l);
+  KirinoDVRHistoryEnd sealed{};
+  CHECK(!kirino_dvr_sealed_history_end(a.handle, &sealed));
   auto position = a.handle->ts_index()->position(a.handle->ts_index()->points().back());
   KirinoDVRWindowResult window{};
   CHECK_EQ(enter_window(a.handle, &position, &window, nullptr), KIRINO_OK);
   auto previous = a.handle->last_history_end;
+  CHECK(kirino_dvr_sealed_history_end(a.handle, &sealed));
+  CHECK_EQ(sealed.dvr_id, previous.dvr_id);
+  CHECK_EQ(sealed.event_revision, previous.event_revision);
+  CHECK_EQ(sealed.offset, previous.offset);
+  CHECK_EQ(sealed.kind, previous.kind);
   CHECK_EQ(previous.kind, KIRINO_DVR_HISTORY_FUTURE_LIMIT);
   CHECK_EQ(kirino_dvr_restart_bound(a.handle, {901}, 3, 4, nullptr), KIRINO_OK);
   CHECK_EQ(a.handle->last_history_end.dvr_id, previous.dvr_id);
   CHECK_EQ(a.handle->last_history_end.event_revision, previous.event_revision);
   CHECK(a.handle->id != previous.dvr_id);
+  CHECK(!kirino_dvr_sealed_history_end(a.handle, &sealed));
 }
 
 void test_capture_resume_keeps_sealed_history_across_raw_gap() {

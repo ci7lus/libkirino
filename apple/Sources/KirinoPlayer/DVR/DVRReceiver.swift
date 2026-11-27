@@ -12,52 +12,47 @@ final class DVRReceiver: Sendable {
   ) {
     self.lease = lease
     completion = Task.detached {
-      func end(_ cause: DVRReceiveEnd.Cause) -> DVRReceiveEnd {
-        .init(
-          scopeID: scope.statusValue().dvr_id, receiverGeneration: generation,
-          receptionID: lease.receptionID,
-          connectionRevision: lease.connectionRevision, cause: cause)
-      }
       while true {
-        let read: InputRead = await withCheckedContinuation { continuation in
-          DispatchQueue.global().async { continuation.resume(returning: lease.driver.read(4096)) }
+        let cause: DVRReceiveEnd.Cause = await withCheckedContinuation { continuation in
+          DispatchQueue.global().async {
+            continuation.resume(returning: Self.receive(scope: scope, lease: lease))
+          }
         }
-        switch read {
-        case .bytes(let data, let offset):
-          var detail = KirinoDVRFailureDetail()
-          let result = data.withUnsafeBytes {
-            kirino_dvr_feed(
-              scope.handle, $0.bindMemory(to: UInt8.self).baseAddress, data.count, offset, &detail)
-          }
-          if result != KIRINO_OK {
-            await ended(end(.nativeFeed(.init(detail))))
-            lease.driver.cancel()
-            await lease.driver.join()
-            return
-          }
-          let state = scope.statusValue()
-          if state.window.state == KIRINO_DVR_SEALED {
-            if !(await sealed(end(.windowSealed(DVRHistoryEnd(state.last_history_end))))) {
-              lease.driver.cancel()
-              await lease.driver.join()
-              return
-            }
-          }
-        case .control: continue
-        case .end:
-          await ended(end(.inputEnded))
-          lease.driver.cancel()
-          await lease.driver.join()
-          return
-        case .failure(let error):
-          let cause: DVRReceiveEnd.Cause =
-            error == .cancelled
-            ? .cancelled : .inputFailure(.init(error), lease.driver.failureResource)
-          await ended(end(cause))
-          lease.driver.cancel()
-          await lease.driver.join()
-          return
+        let event = DVRReceiveEnd(
+          scopeID: scope.statusValue().dvr_id, receiverGeneration: generation,
+          receptionID: lease.receptionID, connectionRevision: lease.connectionRevision, cause: cause
+        )
+        if case .windowSealed = cause {
+          if await sealed(event) { continue }
+        } else {
+          await ended(event)
         }
+        lease.driver.cancel()
+        await lease.driver.join()
+        return
+      }
+    }
+  }
+
+  private static func receive(scope: NativeDVRScope, lease: LiveInputLease) -> DVRReceiveEnd.Cause {
+    while true {
+      switch lease.driver.read(4096) {
+      case .bytes(let data, let offset):
+        var detail = KirinoDVRFailureDetail()
+        let result = data.withUnsafeBytes {
+          kirino_dvr_feed(
+            scope.handle, $0.bindMemory(to: UInt8.self).baseAddress, data.count, offset, &detail)
+        }
+        guard result == KIRINO_OK else { return .nativeFeed(.init(detail)) }
+        let state = scope.statusValue()
+        if state.window.state == KIRINO_DVR_SEALED {
+          return .windowSealed(DVRHistoryEnd(state.last_history_end))
+        }
+      case .control: continue
+      case .end: return .inputEnded
+      case .failure(let error):
+        return error == .cancelled
+          ? .cancelled : .inputFailure(.init(error), lease.driver.failureResource)
       }
     }
   }

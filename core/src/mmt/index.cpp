@@ -8,11 +8,14 @@
 #include <algorithm>
 #include <cstring>
 #include <tuple>
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#else
 extern "C" {
 #include <libavutil/mem.h>
 #include <libavutil/sha.h>
 }
-
+#endif
 namespace kirino::mmt {
 namespace {
 using SteadyClock = std::chrono::steady_clock;
@@ -69,17 +72,41 @@ bool same_source_receipts(const std::optional<SourceTiming> &expected,
   return receipt(*expected) == receipt(*actual);
 }
 
+// Both providers hash the same bounded chunks used by the resume verifier.
+class WitnessSHA256 {
+#ifdef __APPLE__
+  CC_SHA256_CTX context_;
+
+public:
+  WitnessSHA256() { CC_SHA256_Init(&context_); }
+
+  void update(const uint8_t *data, uint32_t size) { CC_SHA256_Update(&context_, data, size); }
+
+  void finish(uint8_t *out) { CC_SHA256_Final(out, &context_); }
+#else
+  std::unique_ptr<AVSHA, decltype(&av_free)> context_{av_sha_alloc(), av_free};
+
+public:
+  WitnessSHA256() {
+    if (!context_ || av_sha_size > 256)
+      throw api::Error{KIRINO_NO_MEMORY};
+    av_sha_init(context_.get(), 256);
+  }
+
+  void update(const uint8_t *data, uint32_t size) { av_sha_update(context_.get(), data, size); }
+
+  void finish(uint8_t *out) { av_sha_final(context_.get(), out); }
+#endif
+};
+
 std::array<uint8_t, 32> digest(const Sample &sample, Operation *operation = nullptr) {
-  std::unique_ptr<AVSHA, decltype(&av_free)> sha(av_sha_alloc(), av_free);
-  if (!sha)
-    throw api::Error{KIRINO_NO_MEMORY};
-  (void)av_sha_init(sha.get(), 256);
+  WitnessSHA256 sha;
   const auto hash = [&](std::span<const uint8_t> bytes) {
     for (size_t begin = 0; begin < bytes.size();) {
       const auto count = std::min<size_t>(4096, bytes.size() - begin);
       if (operation)
         operation->consume(count);
-      av_sha_update(sha.get(), bytes.data() + begin, count);
+      sha.update(bytes.data() + begin, static_cast<uint32_t>(count));
       begin += count;
     }
   };
@@ -92,7 +119,7 @@ std::array<uint8_t, 32> digest(const Sample &sample, Operation *operation = null
     hash(resource.bytes);
   }
   std::array<uint8_t, 32> out{};
-  av_sha_final(sha.get(), out.data());
+  sha.finish(out.data());
   return out;
 }
 
@@ -126,18 +153,15 @@ uint64_t bounded(uint64_t requested, uint64_t ceiling) {
 } // namespace
 
 std::array<uint8_t, 32> RawWitnessHash::value() const {
-  std::unique_ptr<AVSHA, decltype(&av_free)> sha(av_sha_alloc(), av_free);
-  if (!sha || av_sha_size > 256)
-    throw api::Error{KIRINO_NO_MEMORY};
-  (void)av_sha_init(sha.get(), 256);
-  av_sha_update(sha.get(), chain.data(), chain.size());
+  WitnessSHA256 sha;
+  sha.update(chain.data(), chain.size());
   std::array<uint8_t, 8> length{};
   for (unsigned i = 0; i < length.size(); ++i)
     length[i] = uint8_t(pending >> (i * 8));
-  av_sha_update(sha.get(), length.data(), length.size());
-  av_sha_update(sha.get(), block.data(), pending);
+  sha.update(length.data(), length.size());
+  sha.update(block.data(), static_cast<uint32_t>(pending));
   std::array<uint8_t, 32> out{};
-  av_sha_final(sha.get(), out.data());
+  sha.finish(out.data());
   return out;
 }
 

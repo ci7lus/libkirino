@@ -1231,10 +1231,26 @@ static void real_ring_wrap_and_fresh_parse_after_original_destruction() {
   CHECK_EQ(range.references, 1);
 }
 
+static void raw_witness_hash_matches_chained_sha256() {
+  std::array<uint8_t, 2065> bytes{};
+  for (size_t i = 0; i < bytes.size(); ++i)
+    bytes[i] = static_cast<uint8_t>(i % 251);
+  // SHA-256 of each previous digest, little-endian block length, and block.
+  const std::array<uint8_t, 32> expected{0xaa, 0xe6, 0xd6, 0xb9, 0xec, 0x00, 0xf4, 0xe2,
+                                         0x18, 0xb0, 0x47, 0x1a, 0xfb, 0xe2, 0x85, 0x71,
+                                         0x77, 0x71, 0x1c, 0x8a, 0x20, 0x7d, 0x9f, 0xe0,
+                                         0x5d, 0xee, 0xfc, 0xbf, 0xc5, 0x90, 0x37, 0xee};
+  kirino::mmt::RawWitnessHash hash;
+  hash.update(std::span(bytes).first(1000));
+  hash.update(std::span(bytes).subspan(1000));
+  CHECK(hash.value() == expected);
+}
+
 int main() {
   try {
     supplementary_declaration_refusal_does_not_change_replay_receipts();
     chronological_full_header_is_required_before_used_receipts();
+    raw_witness_hash_matches_chained_sha256();
     primary_alias_is_rejected_before_io();
     independent_io_certifies_owned_raw_and_preserves_primary();
     refusals_preserve_primary_and_previous_proof();

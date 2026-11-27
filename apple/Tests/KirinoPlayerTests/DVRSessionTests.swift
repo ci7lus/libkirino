@@ -6,6 +6,49 @@ import XCTest
 @testable import KirinoPlayer
 
 final class DVRSessionTests: XCTestCase, @unchecked Sendable {
+  func testPresentedPositionResolvesAfterCaptureQueueDiscardsInput() throws {
+    let input = try LiveInputSession(
+      request: .init(url: URL(string: "http://127.0.0.1/unused")!, kind: .live),
+      configuration: .init(maxTotalBytes: 256 << 20))
+    let scope = try NativeDVRScope(
+      configuration: .init(
+        buffers: .init(pastBufferBytes: 1 << 20, futureBufferBytes: 0)), input: input)
+    let source = KirinoSourceID(value: 901)
+    XCTAssertEqual(kirino_dvr_bind_source(scope.handle, source, 1, 1, nil), KIRINO_OK)
+    let transport = dvrTransport()
+    let frameBytes = 4 * 188  // PAT, PMT, PCR and video PES in dvrTransport().
+    let chunkBytes = frameBytes - 17  // Leave a partial TS packet on either side of the gap.
+    let fanout = LiveInputFanout()
+    let queue = fanout.add(UUID(), kind: .captureFeed, capacity: chunkBytes)
+    for (chunk, offset) in stride(from: 0, to: transport.count, by: chunkBytes).enumerated() {
+      let end = min(offset + chunkBytes, transport.count)
+      fanout.publish(transport.subdata(in: offset..<end), offset: UInt64(offset))
+      if chunk == 4 { continue }  // Leave the reader full when chunk 5 arrives.
+      guard case .bytes(let bytes, let physicalOffset) = queue.read(chunkBytes) else {
+        return XCTFail("Expected captured TS packets")
+      }
+      bytes.withUnsafeBytes {
+        XCTAssertEqual(
+          kirino_dvr_feed(
+            scope.handle, $0.bindMemory(to: UInt8.self).baseAddress,
+            bytes.count, physicalOffset, nil), KIRINO_OK)
+      }
+    }
+    XCTAssertEqual(fanout.discardedCaptureBytes, chunkBytes)
+    let frame = 12
+    var proof = KirinoDVRSourcePosition()
+    proof.reception_id = 1
+    proof.connection_revision = 1
+    proof.raw_observation = KirinoObservationID(source: source, acquisition_epoch: 1)
+    proof.ts_service_id = 100
+    proof.pes_offset = UInt64(frame * frameBytes + 3 * 188)
+    proof.raw_pts90k = UInt64((frame + 1) * 90000)
+    var result = KirinoDVRPositionResult()
+    XCTAssertEqual(
+      kirino_dvr_resolve_source_position(scope.handle, &proof, &result, nil), KIRINO_OK)
+    XCTAssertEqual(result.reason, KIRINO_DVR_AVAILABLE)
+  }
+
   func testRetainedSnapshotAllowsRefreshWithDefaultQuota() async throws {
     let part = dvrTransport()
     var body = Data()

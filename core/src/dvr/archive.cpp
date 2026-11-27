@@ -260,8 +260,13 @@ void KirinoDVR::ingest(std::span<const uint8_t> bytes, uint64_t offset, bool eof
       tlv_framer->feed(bytes, offset, *this);
     return;
   }
-  if (framer)
-    framer->feed(bytes, offset, eof, *this);
+  if (!framer)
+    return;
+  if (!bytes.empty() && framer->has_gap_before(offset)) {
+    gap(framer->next_offset());
+    framer->clear();
+  }
+  framer->feed(bytes, offset, eof, *this);
 }
 
 void KirinoDVR::flush_prefix(bool final) {

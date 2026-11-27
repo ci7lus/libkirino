@@ -121,6 +121,7 @@ func saveRange(
 宣言は[`kirino/dvr.h`](../../core/include/kirino/dvr.h)、入力と解析の契約は[コアC API](../api/core.md)を参照してください。
 
 1. `KirinoDVRLimits`の各上限を設定し、`kirino_dvr_validate_limits`で検査します。`kirino_dvr_recommended_total_bytes`は総量の計算用です。索引件数の自動設定には`KIRINO_DVR_AUTOMATIC_INDEX_ENTRIES`を使います。明示的な0は無効です。
+2. `kirino_dvr_create`で所有者を作り、`kirino_dvr_bind_source`で生入力・受信・接続を関連付けます。`kirino_dvr_feed`へ元の入力オフセットとバイト列を渡します。前方の欠落は部分パケットを破棄し、新しい履歴時系列を始めます。
 3. `kirino_dvr_snapshot`と`kirino_dvr_position`から位置を取得します。提示位置から移る場合は`kirino_dvr_resolve_source_position`で同じ受信との対応を解決します。`kirino_dvr_entry_prepare`後に準備内容を確認し、`kirino_dvr_entry_commit`で固定範囲とリーダーを確定します。未確定のリーダーは読めません。中止時は`kirino_dvr_entry_abort`を使います。
 4. `kirino_dvr_reader_source`の借用コールバックを、返された時計の関連付けとともにデマルチプレクサーへ接続します。コールバックの利用中はリーダーを保持します。TSとTLVの座標・タイムスケールを混同しないでください。
 

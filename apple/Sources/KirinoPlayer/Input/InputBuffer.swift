@@ -114,7 +114,7 @@ final class InputBuffer: @unchecked Sendable {
 
   private var admissionFailure: DVRResourceFailure?
   private var discarded = 0
-  private var discarding = false
+  private var gapBytes = 0
   var failureResource: DVRResourceFailure? { condition.withLock { admissionFailure } }
 
   var bufferedBytes: Int { condition.withLock { count } }
@@ -150,18 +150,19 @@ final class InputBuffer: @unchecked Sendable {
         condition.broadcast()
         return false
       }
-      guard !discarding || count == 0, data.count <= storage.count - count else {
+      guard gapBytes == 0 || count == 0, data.count <= storage.count - count else {
         if overflow == .stopReader {
           rememberFailure(.readerFellBehind, write: data.count)
           state = .failed(.readerFellBehind)
           condition.broadcast()
           return false
         }
-        discarding = true
+        gapBytes += data.count
         discarded += data.count
         return true
       }
-      discarding = false
+      offset += UInt64(gapBytes)
+      gapBytes = 0
       copyIn(data, offset: 0, length: data.count)
       count += data.count
       peak = max(peak, count)

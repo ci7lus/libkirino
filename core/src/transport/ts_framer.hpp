@@ -27,6 +27,8 @@ public:
     started_ = false;
   }
 
+  bool has_gap_before(uint64_t offset) const { return started_ && next_ < offset; }
+
   uint64_t next_offset() const { return next_; }
 
   size_t stride() const { return stride_; }

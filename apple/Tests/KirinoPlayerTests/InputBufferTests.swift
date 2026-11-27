@@ -93,7 +93,13 @@ final class InputBufferTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(queue.read(8), .bytes(Data([4, 5, 6, 7]), offset: 4))
     inputAssertTrue(queue.appendWithoutWaiting(Data([16, 17])))
     XCTAssertEqual(queue.discardedBytes, 8)
-    inputAssertEqual(queue.read(8), .bytes(Data([16, 17]), offset: 8))
+    inputAssertEqual(queue.read(8), .bytes(Data([16, 17]), offset: 16))
+    inputAssertTrue(queue.appendWithoutWaiting(Data(18..<26)))
+    inputAssertTrue(queue.appendWithoutWaiting(Data([26, 27, 28])))
+    inputAssertEqual(queue.read(8), .bytes(Data(18..<26), offset: 18))
+    inputAssertTrue(queue.appendWithoutWaiting(Data([29])))
+    inputAssertEqual(queue.read(8), .bytes(Data([29]), offset: 29))
+    XCTAssertEqual(queue.discardedBytes, 11)
   }
 
   func testChunkLargerThanTheQueueStillFails() {

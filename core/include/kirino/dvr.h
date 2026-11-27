@@ -435,6 +435,8 @@ KirinoStatus kirino_dvr_bind_source(KirinoDVR *, KirinoSourceID raw_source, uint
 KirinoStatus kirino_dvr_resume_capture(KirinoDVR *, KirinoSourceID raw_source,
                                        uint64_t reception_id, uint64_t connection_revision,
                                        KirinoDVRFailureDetail *detail);
+/* source_offset is the byte position in the received stream. A forward gap
+ * discards a partial packet and starts a new history timeline. */
 KirinoStatus kirino_dvr_feed(KirinoDVR *, const uint8_t *, size_t, uint64_t source_offset,
                              KirinoDVRFailureDetail *detail);
 KirinoStatus kirino_dvr_finish(KirinoDVR *, KirinoDVRReason, KirinoDVRFailureDetail *detail);

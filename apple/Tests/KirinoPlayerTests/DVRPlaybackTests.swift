@@ -488,6 +488,58 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
     XCTAssertGreaterThan(result.completePacketBytes, 0)
   }
 
+  func testImmediateLiveReturnAfterDVRReaderHitsTimelineBoundary() async throws {
+    let h = try await DVRPlaybackHarness(reconnectTimestampOffset: 1_800_000)
+    addTeardownBlock {
+      await h.session.stop()
+      _ = await h.dvr.cancel()
+      h.server.stop()
+    }
+    try await h.session.play()
+    await waitForPresentation(h.session)
+    let snapshot = try await h.session.enterDVR(h.dvr)
+    let start = try XCTUnwrap(snapshot.ranges.first?.begin)
+    _ = try await h.session.playDVR(h.dvr, at: start)
+
+    h.server.sendLive(Data(repeating: 0, count: 188) + dvrShiftedTimestamps(h.data, ticks: 900000))
+    let deadline = ContinuousClock.now + .seconds(5)
+    while await h.session.state != .failed, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    let report = await h.session.failureReport
+    guard case .dvr(let failure) = report?.failure else {
+      return XCTFail("Missing DVR reader failure: \(String(describing: report?.failure))")
+    }
+    XCTAssertEqual(failure.context.operation, .reader)
+    XCTAssertEqual(failure.context.stage, .readerRead)
+    XCTAssertEqual(
+      failure.context.cause,
+      .native(
+        status: Int32(KIRINO_SOURCE_CHANGED.rawValue),
+        reason: DVRReason(KIRINO_DVR_TIMELINE_BOUNDARY)))
+
+    let returning = Task { try await h.session.returnToLive(mode: .immediate) }
+    await waitForLiveSubscription(h.input)
+    h.server.sendLive(dvrShiftedTimestamps(h.data, ticks: 1_800_000))
+    let result = try await returning.value
+    XCTAssertEqual(result.reason, .jumped)
+    await waitForPresentation(h.session)
+    let resumed = await h.session.observation()
+    var observation = resumed
+    let outputDeadline = ContinuousClock.now + .seconds(3)
+    while observation.audioSamples == 0 || !observation.audioCoversClock
+      || observation.displayedWorkerGeneration != resumed.generation
+    {
+      if ContinuousClock.now >= outputDeadline { break }
+      try await Task.sleep(for: .milliseconds(5))
+      observation = await h.session.observation()
+    }
+    XCTAssertEqual(observation.displayedWorkerGeneration, resumed.generation)
+    XCTAssertGreaterThan(observation.videoFrames, 0)
+    XCTAssertGreaterThan(observation.audioSamples, 0)
+    XCTAssertTrue(observation.audioCoversClock)
+  }
+
   func testReturnFailurePreservesFrozenFrameWithoutResumingDVR() async throws {
     let h = try await DVRPlaybackHarness(futureBytes: 0)
     addTeardownBlock {

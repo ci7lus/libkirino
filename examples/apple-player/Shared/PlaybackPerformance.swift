@@ -14,8 +14,10 @@ import KirinoPlayer
     let rendererFailed, videoDisplayed, audioCoversClock: Bool
     let uiUpdates, informationUpdates, positionUpdates: Int
     let informationWork: InformationWorkStatistics
+    let droppedVideoFrames, expiredAudioBuffers, temporaryAudioMissingEpisodes: Int
+    let nonfiniteAudioSamples: UInt64
+    let displayedSeconds: Double?
     #if DEBUG
-      var droppedVideoFrames: Int? = nil
       var loggerDroppedRecords: UInt64? = nil
       var loggerTruncatedSamples: UInt64? = nil
     #endif
@@ -77,14 +79,18 @@ import KirinoPlayer
           uiUpdates: model.performanceUIUpdates,
           informationUpdates: model.performanceInformationUpdates,
           positionUpdates: model.performancePositionUpdates,
-          informationWork: observation.informationWork)
-        #if DEBUG
-          sample.droppedVideoFrames = observation.droppedVideoFrames
-          #if os(macOS)
-            let logger = model.diagnosticLog.statistics
-            sample.loggerDroppedRecords = logger.loss.droppedRecords
-            sample.loggerTruncatedSamples = logger.loss.truncatedSamples
-          #endif
+          informationWork: observation.informationWork,
+          droppedVideoFrames: observation.droppedVideoFrames,
+          expiredAudioBuffers: observation.expiredAudioBuffers,
+          temporaryAudioMissingEpisodes: observation.temporaryAudioMissingEpisodes,
+          nonfiniteAudioSamples: observation.nonfiniteAudioSamples,
+          displayedSeconds: observation.displayedVideoPTS.flatMap {
+            $0.valid ? Double($0.value) / Double($0.timescale) : nil
+          })
+        #if DEBUG && os(macOS)
+          let logger = model.diagnosticLog.statistics
+          sample.loggerDroppedRecords = logger.loss.droppedRecords
+          sample.loggerTruncatedSamples = logger.loss.truncatedSamples
         #endif
         report.samples.append(sample)
         if observation.state == .failed || observation.state == .ended { break }

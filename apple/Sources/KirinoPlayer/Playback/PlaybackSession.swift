@@ -4834,7 +4834,13 @@ public actor PlaybackSession {
       && !outputRecovering && !pipEnabled && pipTransition == nil && !holdingFrozen
   }
   private var monitorMilliseconds: Int {
-    steadyPlayback ? limits.steadyMonitorMilliseconds : limits.monitorMilliseconds
+    guard steadyPlayback else { return limits.monitorMilliseconds }
+    guard normalActivity == .active, pending.first(.video) != nil else {
+      return limits.steadyMonitorMilliseconds
+    }
+    return limits.steadyMonitorInterval(
+      videoLead: CMTimeSubtract(videoSupply.submittedEnd, positionClock.cmTime),
+      rate: playbackRate)
   }
 
   private func monitorStep(id: UUID) async -> Int? {

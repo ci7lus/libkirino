@@ -18,6 +18,21 @@ final class MediaAdmissionTests: XCTestCase {
       presentationTime: PlaybackTime(value: pts, timescale: 1000, epoch: 1),
       duration: PlaybackTime(value: 16, timescale: 1000))
   }
+  func testSteadyMonitorRetriesBeforeQueuedVideoRunsOutAtPlaybackRate() {
+    let limits = PlaybackLimits(connectionTimeout: .seconds(1))
+    func interval(_ milliseconds: Int64, rate: Double = 1) -> Int {
+      limits.steadyMonitorInterval(
+        videoLead: CMTime(value: milliseconds, timescale: 1000), rate: rate)
+    }
+    XCTAssertEqual(interval(40), limits.monitorMilliseconds)
+    XCTAssertEqual(interval(100), limits.steadyMonitorMilliseconds)
+    XCTAssertEqual(interval(100, rate: 2), limits.monitorMilliseconds)
+    XCTAssertEqual(interval(-10), limits.monitorMilliseconds)
+    XCTAssertEqual(interval(40, rate: 0), limits.steadyMonitorMilliseconds)
+    XCTAssertEqual(
+      limits.steadyMonitorInterval(videoLead: .invalid, rate: 1), limits.steadyMonitorMilliseconds)
+  }
+
   func testVideoDemandRefillsInBatchesBetweenWatermarks() throws {
     let limits = PlaybackLimits()
     let ledger = MediaAdmission(limits: limits)

@@ -38,6 +38,28 @@ final class MediaEvidenceHistoryTests: XCTestCase {
       .filter { $0.pts.valid && CMTimeCompare($0.pts.cmTime, clock) <= 0 }
       .max { CMTimeCompare($0.pts.cmTime, $1.pts.cmTime) < 0 }
   }
+  func testTrimKeepsTiesAndFutureSamplesPerKindInArrivalOrder() throws {
+    var history = MediaEvidenceHistory(maxRecordsPerKind: 5)
+    let entries: [(PlaybackTrack.Kind, Int64)] = [
+      (.video, 4), (.audio, 2), (.video, 2), (.caption, 0), (.video, 1),
+      (.audio, 1), (.video, 2), (.audio, 3), (.audio, 4), (.video, 3),
+    ]
+    for (index, entry) in entries.enumerated() {
+      history.append(
+        try media(entry.0, offset: Int64(index), pts: .invalid, samplePTS: entry.1),
+        epoch: 1)
+    }
+    func offsets() -> [Int64] { history.records.compactMap { $0.stamp?.offset } }
+    history.trim(at: .invalid)
+    XCTAssertEqual(offsets(), Array(0..<10))
+    history.trim(at: .init(value: 2, timescale: 1))
+    XCTAssertEqual(offsets(), [0, 1, 2, 3, 6, 7, 8, 9])
+    history.trim(at: .init(value: 2, timescale: 1))
+    XCTAssertEqual(offsets(), [0, 1, 2, 3, 6, 7, 8, 9])
+    history.trim(at: .init(value: 4, timescale: 1))
+    XCTAssertEqual(offsets(), [0, 3, 8])
+  }
+
   func testSelectionMatchesOriginalAcrossOrderKindsAndClocks() throws {
     let inputs: [(PlaybackTrack.Kind, Int64?, PlaybackTime, Int64)] = [
       (.video, 10, .init(value: 1, timescale: 1), 100),

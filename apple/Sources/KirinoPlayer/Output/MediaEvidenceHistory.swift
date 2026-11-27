@@ -30,17 +30,39 @@ struct MediaEvidenceHistory: Sendable {
   let maxRecordsPerKind: Int
   mutating func append(_ media: OwnedMedia, epoch: UInt64) {
     records.append(Record(media, epoch: epoch))
-    while records.filter({ $0.kind == media.kind }).count > maxRecordsPerKind {
-      records.remove(at: records.firstIndex { $0.kind == media.kind }!)
+    if records.count > maxRecordsPerKind,
+      records.lazy.filter({ $0.kind == media.kind }).count > maxRecordsPerKind,
+      let oldest = records.firstIndex(where: { $0.kind == media.kind })
+    {
+      records.remove(at: oldest)
     }
   }
   mutating func trim(at clock: CMTime) {
     guard clock.isNumeric else { return }
-    for kind in [PlaybackTrack.Kind.audio, .video] {
-      let latest = records.filter { $0.kind == kind && CMTimeCompare($0.pts, clock) <= 0 }
-        .map(\.pts).max { CMTimeCompare($0, $1) < 0 }
-      if let latest {
-        records.removeAll { $0.kind == kind && CMTimeCompare($0.pts, latest) < 0 }
+    var needsRemoval = false
+    func consider(_ pts: CMTime, latest: inout CMTime?) {
+      if let previous = latest {
+        let order = CMTimeCompare(pts, previous)
+        if order != 0 { needsRemoval = true }
+        if order <= 0 { return }
+      }
+      latest = pts
+    }
+    var audio: CMTime?
+    var video: CMTime?
+    for record in records where CMTimeCompare(record.pts, clock) <= 0 {
+      switch record.kind {
+      case .audio: consider(record.pts, latest: &audio)
+      case .video: consider(record.pts, latest: &video)
+      default: break
+      }
+    }
+    guard needsRemoval else { return }
+    records.removeAll { record in
+      switch record.kind {
+      case .audio: audio.map { CMTimeCompare(record.pts, $0) < 0 } ?? false
+      case .video: video.map { CMTimeCompare(record.pts, $0) < 0 } ?? false
+      default: false
       }
     }
   }
@@ -61,7 +83,7 @@ struct MediaEvidenceHistory: Sendable {
     at position: CMTime, source: PlaybackSourceID, generation: UInt64,
     nativeEpoch: UInt64, videoRevision: UInt64
   ) -> CaptionVideoRecord? {
-    records.compactMap(\.video).filter {
+    records.lazy.compactMap(\.video).filter {
       $0.source == source && $0.generation == generation && $0.nativeEpoch == nativeEpoch
         && $0.videoRevision == videoRevision && CMTimeCompare($0.pts, position) <= 0
     }.max { CMTimeCompare($0.pts, $1.pts) < 0 }

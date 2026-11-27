@@ -265,9 +265,9 @@ extension CaptionResolutionTests {
         videoRevision: revision,
         workerGeneration: generation)
     }
-    var history = OutputHistory(maxFrames: 4, maxBytes: 100000)
-    history.append(try media(1))
-    history.append(try media(5))
+    var history = MediaEvidenceHistory(maxRecordsPerKind: 4)
+    history.append(try media(1), epoch: 6)
+    history.append(try media(5), epoch: 6)
     XCTAssertNil(
       history.captionVideo(
         at: .zero, source: source, generation: 3, nativeEpoch: 4, videoRevision: 2))
@@ -276,7 +276,7 @@ extension CaptionResolutionTests {
         at: CMTime(value: 2, timescale: 1), source: source, generation: 3, nativeEpoch: 4,
         videoRevision: 2)?.pts, CMTime(value: 1, timescale: 1))
     history.trim(at: CMTime(value: 3, timescale: 1))
-    XCTAssertEqual(history.samples.count, 1)
+    XCTAssertEqual(history.records.count, 2)
     XCTAssertEqual(
       history.captionVideo(
         at: CMTime(value: 3, timescale: 1), source: source, generation: 3, nativeEpoch: 4,
@@ -364,7 +364,7 @@ extension CaptionResolutionTests {
     XCTAssertNil(second)
     XCTAssertNil(beforeFirst.video)
     XCTAssertNil(
-      history.captionVideo(
+      evidence.captionVideo(
         at: beforeChange.position.cmTime, source: source, generation: 3,
         nativeEpoch: 4, videoRevision: 2))
     XCTAssertEqual(try ready(.video, beforeChange.video).target.pixelWidth, 64)

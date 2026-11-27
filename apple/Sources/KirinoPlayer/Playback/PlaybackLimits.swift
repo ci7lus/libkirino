@@ -46,6 +46,14 @@ struct PlaybackLimits: Sendable {
   /// Steady playback is also pumped by every delivered media unit and the output keeps
   /// a lead of many frames, so the monitor only needs about one 29.97 Hz frame period.
   let steadyMonitorMilliseconds = 33
+  /// A backpressured renderer can accept just one field on its next wake.
+  /// Retry sooner while queued video has less than two monitor periods of headroom.
+  func steadyMonitorInterval(videoLead: CMTime, rate: Double) -> Int {
+    guard videoLead.isNumeric, rate > 0 else { return steadyMonitorMilliseconds }
+    let leadMilliseconds = videoLead.seconds * 1000 / rate
+    return leadMilliseconds <= Double(steadyMonitorMilliseconds * 2)
+      ? monitorMilliseconds : steadyMonitorMilliseconds
+  }
   /// Steady pumping may reuse the displayed-frame copy for one display refresh.
   let steadyDisplayedReuse = Duration.milliseconds(16)
   /// How far behind the clock the renderer may still put a frame on screen.

@@ -120,6 +120,40 @@ KirinoStatus downmix_pcm(const AVFrame *native, const KirinoFrameView &v, const 
 }
 } // namespace kirino::apple
 
+static KirinoStatus copy_direct_pcm(const AVFrame *native, const KirinoFrameView &v,
+                                    std::vector<float> &pcm) {
+  pcm.resize(size_t(v.sample_count) * v.channels);
+  if (native->format == AV_SAMPLE_FMT_FLT ||
+      (native->format == AV_SAMPLE_FMT_FLTP && v.channels == 1)) {
+    std::memcpy(pcm.data(), native->extended_data[0], pcm.size() * sizeof(float));
+    return KIRINO_OK;
+  }
+  if (native->format == AV_SAMPLE_FMT_FLTP) {
+    for (int channel = 0; channel < v.channels; ++channel) {
+      const auto *plane = reinterpret_cast<const float *>(native->extended_data[channel]);
+      for (size_t i = 0; i < size_t(v.sample_count); ++i)
+        pcm[i * v.channels + channel] = plane[i];
+    }
+    return KIRINO_OK;
+  }
+  SwrContext *raw = nullptr;
+  auto cleanup = [](SwrContext *p) { swr_free(&p); };
+  if (swr_alloc_set_opts2(&raw, &native->ch_layout, AV_SAMPLE_FMT_FLT, v.sample_rate,
+                          &native->ch_layout, static_cast<AVSampleFormat>(native->format),
+                          v.sample_rate, 0, nullptr) < 0)
+    return KIRINO_NO_MEMORY;
+  std::unique_ptr<SwrContext, decltype(cleanup)> context(raw, cleanup);
+  if (swr_init(raw) < 0)
+    return KIRINO_UNSUPPORTED;
+  uint8_t *destination[] = {reinterpret_cast<uint8_t *>(pcm.data())};
+  const uint8_t *source[kirino::max_audio_channels]{};
+  for (size_t i = 0; i < v.plane_count; ++i)
+    source[i] = native->extended_data[i];
+  if (swr_convert(raw, destination, v.sample_count, source, v.sample_count) != v.sample_count)
+    return KIRINO_IO_ERROR;
+  return KIRINO_OK;
+}
+
 KirinoStatus kirino::apple::copy_audio_sample(const KirinoFrame *frame,
                                               KirinoAppleAudioOutput output,
                                               const KirinoAudioMix *proven_mix,
@@ -170,15 +204,14 @@ KirinoStatus kirino::apple::copy_audio_sample(const KirinoFrame *frame,
                                                           : 24;
   const bool convert = v.channels > limit;
   return kirino::api::boundary([&] {
-    std::vector<uint8_t> pcm;
+    std::vector<float> pcm;
     std::array<AudioChannelLabel, kirino::max_audio_channels> labels{};
     int channels = v.channels;
     if (convert) {
-      std::vector<float> mixed;
       const auto target = output == KIRINO_APPLE_AUDIO_SURROUND
                               ? kirino::decode::MixTarget::surround
                               : kirino::decode::MixTarget::stereo;
-      if (auto status = kirino::apple::downmix_pcm(native, v, mix, target, mixed);
+      if (auto status = kirino::apple::downmix_pcm(native, v, mix, target, pcm);
           status != KIRINO_OK)
         return status;
       static constexpr KirinoAudioChannel surround[] = {
@@ -187,25 +220,9 @@ KirinoStatus kirino::apple::copy_audio_sample(const KirinoFrame *frame,
       channels = target == kirino::decode::MixTarget::surround ? 6 : 2;
       for (int i = 0; i < channels; ++i)
         labels[i] = channel_label(surround[i], false);
-      pcm.resize(mixed.size() * sizeof(float));
-      std::memcpy(pcm.data(), mixed.data(), pcm.size());
     } else {
-      SwrContext *raw = nullptr;
-      auto cleanup = [](SwrContext *p) { swr_free(&p); };
-      if (swr_alloc_set_opts2(&raw, &native->ch_layout, AV_SAMPLE_FMT_FLT, v.sample_rate,
-                              &native->ch_layout, static_cast<AVSampleFormat>(native->format),
-                              v.sample_rate, 0, nullptr) < 0)
-        return KIRINO_NO_MEMORY;
-      std::unique_ptr<SwrContext, decltype(cleanup)> context(raw, cleanup);
-      if (swr_init(raw) < 0)
-        return KIRINO_UNSUPPORTED;
-      pcm.resize(static_cast<size_t>(v.sample_count) * v.channels * sizeof(float));
-      uint8_t *destination[] = {pcm.data()};
-      const uint8_t *source[kirino::max_audio_channels]{};
-      for (size_t i = 0; i < v.plane_count; ++i)
-        source[i] = native->extended_data[i];
-      if (swr_convert(raw, destination, v.sample_count, source, v.sample_count) != v.sample_count)
-        return KIRINO_IO_ERROR;
+      if (auto status = copy_direct_pcm(native, v, pcm); status != KIRINO_OK)
+        return status;
       for (int i = 0; i < v.channels; ++i)
         labels[i] = channel_label(v.channel_order[i], v.audio_layout == KIRINO_LAYOUT_22_2);
     }
@@ -229,13 +246,14 @@ KirinoStatus kirino::apple::copy_audio_sample(const KirinoFrame *frame,
                                                    layout, 0, nullptr, nullptr, &format.value);
     if (platform != noErr)
       return platform_failure(platform, KIRINO_UNSUPPORTED);
+    const auto bytes = pcm.size() * sizeof(float);
     CFGuard<CMBlockBufferRef> block;
-    platform = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, nullptr, pcm.size(),
-                                                  kCFAllocatorDefault, nullptr, 0, pcm.size(), 0,
-                                                  &block.value);
+    platform =
+        CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, nullptr, bytes, kCFAllocatorDefault,
+                                           nullptr, 0, bytes, 0, &block.value);
     if (platform != noErr)
       return platform_failure(platform, KIRINO_NO_MEMORY);
-    platform = CMBlockBufferReplaceDataBytes(pcm.data(), block.value, 0, pcm.size());
+    platform = CMBlockBufferReplaceDataBytes(pcm.data(), block.value, 0, bytes);
     if (platform != noErr)
       return platform_failure(platform, KIRINO_IO_ERROR);
     CMSampleTimingInfo timing{CMTimeMake(1, v.sample_rate),

@@ -135,11 +135,13 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
       let view = kirino_frame_view(frame!.pointer)!.pointee
       let samples = view.sample_count
       inputAssertEqual(view.sample_format, KIRINO_SAMPLE_F32)
-      let expected = (0..<16).flatMap { index in
+      let expected = (0..<Int(samples)).flatMap { index in
         (0..<channels).map { channel in
           let plane = view.planes![view.planar ? channel : 0]
-          return plane.data!.withMemoryRebound(to: Float.self, capacity: Int(samples)) {
-            $0[view.planar ? index : index * channels + channel]
+          return plane.data!.withMemoryRebound(
+            to: Float.self, capacity: view.planar ? Int(samples) : Int(samples) * channels
+          ) {
+            $0[view.planar ? index : index * channels + channel].bitPattern
           }
         }
       }
@@ -161,7 +163,7 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
       inputAssertEqual(
         CMBlockBufferGetDataLength(CMSampleBufferGetDataBuffer(owned)!), Int(samples) * channels * 4
       )
-      var actual = [Float](repeating: 0, count: expected.count)
+      var actual = [UInt32](repeating: 0, count: expected.count)
       let copied = actual.withUnsafeMutableBytes {
         CMBlockBufferCopyDataBytes(
           CMSampleBufferGetDataBuffer(owned)!, atOffset: 0, dataLength: $0.count,

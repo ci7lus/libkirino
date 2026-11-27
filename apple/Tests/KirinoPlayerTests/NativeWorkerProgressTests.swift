@@ -34,6 +34,37 @@ final class NativeWorkerProgressTests: XCTestCase, @unchecked Sendable {
     try body(worker)
   }
 
+  func testCompatiblePicturesShareTheirVideoFormatDescription() async throws {
+    try await withWorker { worker in
+      var demand = KirinoAppleDemand(audio: false, video: true, position: .init())
+      var view = KirinoAppleStepView()
+      var descriptions: [CMVideoFormatDescription] = []
+      for _ in 0..<4096 {
+        _ = kirino_apple_worker_step(worker, &demand, &view)
+        guard view.video.available else { continue }
+        var raw: OpaquePointer?
+        XCTAssertEqual(
+          kirino_apple_worker_receive(worker, KIRINO_MEDIA_VIDEO, view.video.sequence, &raw),
+          KIRINO_OK)
+        let media = try XCTUnwrap(raw)
+        defer { kirino_apple_media_release(media) }
+        let sample = try XCTUnwrap(kirino_apple_media_sample(media))
+        let description = try XCTUnwrap(CMSampleBufferGetFormatDescription(sample))
+        let image = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+        var expected: CMVideoFormatDescription?
+        XCTAssertEqual(
+          CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: nil, imageBuffer: image, formatDescriptionOut: &expected), noErr)
+        XCTAssertTrue(
+          CMFormatDescriptionEqual(description, otherFormatDescription: try XCTUnwrap(expected)))
+        descriptions.append(description)
+        if descriptions.count == 2 { break }
+      }
+      XCTAssertEqual(descriptions.count, 2)
+      XCTAssertTrue(descriptions.first === descriptions.last)
+    }
+  }
+
   func testPrerollAdvancesWithoutOutput() async throws {
     try await withWorker(seek: true) { worker in
       var demand = KirinoAppleDemand(audio: true, video: true, position: .init())

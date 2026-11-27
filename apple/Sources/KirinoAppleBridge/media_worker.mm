@@ -767,6 +767,7 @@ struct KirinoAppleWorker {
 
   uint64_t sequence = 0, video_overflows = 0;
   uint64_t video_sample_serial = 0, video_frame_serial = 0;
+  CMVideoFormatDescriptionRef video_description = nullptr;
   uint64_t produced_audio_buffers = 0, produced_video_frames = 0, discarded_video_offers = 0;
   uint64_t invalid_data = 0, video_recovery_limits = 0;
   KirinoTime position{};
@@ -1212,6 +1213,8 @@ struct KirinoAppleWorker {
   }
 
   ~KirinoAppleWorker() {
+    if (video_description)
+      CFRelease(video_description);
     if (pending_pixel)
       CVPixelBufferRelease(pending_pixel);
   }
@@ -1254,23 +1257,28 @@ struct KirinoAppleWorker {
     };
     CVBufferSetAttachment(pixel, CFSTR("org.libkirino.presentation"),
                           (__bridge CFDictionaryRef)timing_info, kCVAttachmentMode_ShouldPropagate);
-    CMVideoFormatDescriptionRef description = nullptr;
-    auto platform =
-        CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pixel, &description);
-    if (platform != noErr) {
-      failure = {KIRINO_APPLE_FAILURE_FRAME_CONVERSION,
-                 KIRINO_UNSUPPORTED,
-                 KIRINO_OK,
-                 KIRINO_APPLE_PLATFORM_OS_STATUS,
-                 platform,
-                 false,
-                 true};
-      return KIRINO_UNSUPPORTED;
+    if (!video_description ||
+        !CMVideoFormatDescriptionMatchesImageBuffer(video_description, pixel)) {
+      CMVideoFormatDescriptionRef description = nullptr;
+      auto platform =
+          CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pixel, &description);
+      if (platform != noErr) {
+        failure = {KIRINO_APPLE_FAILURE_FRAME_CONVERSION,
+                   KIRINO_UNSUPPORTED,
+                   KIRINO_OK,
+                   KIRINO_APPLE_PLATFORM_OS_STATUS,
+                   platform,
+                   false,
+                   true};
+        return KIRINO_UNSUPPORTED;
+      }
+      if (video_description)
+        CFRelease(video_description);
+      video_description = description;
     }
     CMSampleTimingInfo timing{duration, pts, kCMTimeInvalid};
-    auto status = CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, pixel, description,
-                                                           &timing, &media->sample);
-    CFRelease(description);
+    auto status = CMSampleBufferCreateReadyWithImageBuffer(
+        kCFAllocatorDefault, pixel, video_description, &timing, &media->sample);
     if (status != noErr) {
       failure = {KIRINO_APPLE_FAILURE_FRAME_CONVERSION,
                  KIRINO_IO_ERROR,

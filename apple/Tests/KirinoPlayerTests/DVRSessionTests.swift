@@ -6,6 +6,78 @@ import XCTest
 @testable import KirinoPlayer
 
 final class DVRSessionTests: XCTestCase, @unchecked Sendable {
+  func testReceiverContinuingAfterSealReportsEachEventOnce() async throws {
+    let input = try LiveInputSession(
+      request: .init(url: URL(string: "http://127.0.0.1/unused")!, kind: .live),
+      configuration: .init(maxTotalBytes: 256 << 20))
+    let scope = try NativeDVRScope(
+      configuration: .init(
+        buffers: .init(pastBufferBytes: 1 << 20, futureBufferBytes: 0)), input: input)
+    let bytes = dvrTransport()
+    XCTAssertEqual(
+      bytes.withUnsafeBytes {
+        kirino_dvr_feed(scope.handle, $0.bindMemory(to: UInt8.self).baseAddress, $0.count, 0, nil)
+      }, KIRINO_OK)
+    func seal() throws -> DVRHistoryEnd {
+      var position = try XCTUnwrap(scope.snapshot(lifecycle: .receiving).ranges.first).begin.native
+      var entry: OpaquePointer?
+      XCTAssertEqual(kirino_dvr_entry_prepare(scope.handle, &position, &entry, nil), KIRINO_OK)
+      defer { kirino_dvr_entry_release(entry) }
+      var committed = KirinoDVREntryResult()
+      XCTAssertEqual(kirino_dvr_entry_commit(entry, &committed, nil), KIRINO_OK)
+      defer {
+        kirino_dvr_reader_release(committed.reader)
+        kirino_dvr_snapshot_release(committed.snapshot)
+      }
+      XCTAssertEqual(committed.window.state, KIRINO_DVR_SEALED)
+      return try XCTUnwrap(DVRHistoryEnd(scope.statusValue().last_history_end))
+    }
+    let first = try seal()
+
+    let id = UUID()
+    let offset = UInt64(bytes.count)
+    let queue = InputBuffer(capacity: bytes.count, offset: offset)
+    XCTAssertTrue(queue.appendWithoutWaiting(bytes))
+    let driver = SharedLiveInput(
+      queue: queue, owner: input, id: id,
+      capabilities: .init(finite: false, seekable: false, length: nil), witness: .unobserved)
+    let lease = LiveInputLease(
+      id: id, kind: .captureFeed, receptionID: 1, connectionRevision: 1,
+      sourceID: scope.identity.id, startOffset: offset, identity: scope.identity, driver: driver)
+    let seals = AsyncStream<DVRReceiveEnd>.makeStream()
+    let receiver = DVRReceiver(
+      scope: scope, lease: lease, generation: 1,
+      sealed: {
+        seals.continuation.yield($0)
+        return true
+      }, ended: { _ in })
+    addTeardownBlock {
+      receiver.cancel()
+      await receiver.join()
+    }
+    func waitUntilDrained(at end: UInt64) async throws {
+      let deadline = ContinuousClock.now + .seconds(3)
+      while queue.position < end || queue.waitingReaders == 0 {
+        guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+        try await Task.sleep(for: .milliseconds(2))
+      }
+    }
+    try await waitUntilDrained(at: offset * 2)
+    XCTAssertEqual(kirino_dvr_clear(scope.handle, true, nil), KIRINO_OK)
+    XCTAssertTrue(queue.appendWithoutWaiting(bytes))
+    try await waitUntilDrained(at: offset * 3)
+    let second = try seal()
+    XCTAssertNotEqual(first.revision, second.revision)
+    XCTAssertTrue(queue.appendWithoutWaiting(bytes))
+    queue.finish()
+    await receiver.join()
+    seals.continuation.finish()
+    var received: [DVRReceiveEnd.Cause] = []
+    for await event in seals.stream { received.append(event.cause) }
+    XCTAssertEqual(received, [.windowSealed(first), .windowSealed(second)])
+    XCTAssertEqual(queue.position, 4 * offset)
+  }
+
   func testPresentedPositionResolvesAfterCaptureQueueDiscardsInput() throws {
     let input = try LiveInputSession(
       request: .init(url: URL(string: "http://127.0.0.1/unused")!, kind: .live),

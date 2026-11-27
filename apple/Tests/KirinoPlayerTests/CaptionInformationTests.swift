@@ -48,7 +48,7 @@ final class CaptionInformationTests: XCTestCase, @unchecked Sendable {
         component: component, plane: plane, output: .normal, selectionRevision: 1,
         renderRevision: 1, fontRevision: 0, documentSerial: doc.serial,
         visible: state != .hidden), document: doc, image: state == .available ? image : nil,
-      position: time, state: state, failure: state == .failed ? .limit : nil)
+      position: time, state: state, failure: state == .failed ? .limit : nil, fonts: fonts)
   }
   func testNativeFontFallbackDiagnosticsSurviveImageAdoption() async throws {
     let result = try await Self.result()

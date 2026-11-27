@@ -778,7 +778,11 @@ public actor PlaybackSession {
     let job = try presentationBudget.reserveJob()
     defer { withExtendedLifetime(job) {} }
     let (source, scope, pipRevision) = try await acquireImageSource(request)
-    let task = Task.detached { [imageRenderer] in try imageRenderer(source, request) }
+    let task = Task.detached { [imageRenderer, captionCoordinator] in
+      let captions = try await ImageCapture.redrawCaptions(
+        for: source, request: request, coordinator: captionCoordinator)
+      return try imageRenderer(source, request, captions)
+    }
     let result = await withTaskCancellationHandler(
       operation: { await task.result },
       onCancel: { task.cancel() })
@@ -1039,7 +1043,8 @@ public actor PlaybackSession {
   private var recoveryStates: [PlaybackRecoveryState] = []
   private let presentationBudget = PresentationBudget()
   private let imageRenderer:
-    @Sendable (DisplayImageSource, ImageCaptureRequest) throws -> CapturedImage
+    @Sendable (DisplayImageSource, ImageCaptureRequest, ImageCapture.CaptionRaster?) throws ->
+      CapturedImage
   private let output: AppleOutput
   private let videoSurface: VideoSurface?
   @MainActor public let captionOverlay: CaptionOverlay
@@ -2141,7 +2146,7 @@ public actor PlaybackSession {
   public init(
     connectionTimeout: Duration = .seconds(60), deinterlace: DeinterlaceMode = DeinterlaceMode()
   ) async {
-    imageRenderer = { try ImageCapture.render($0, request: $1) }
+    imageRenderer = { try ImageCapture.render($0, request: $1, captionRaster: $2) }
     let chosen = PlaybackLimits(connectionTimeout: connectionTimeout)
     limits = chosen
     captionBudget = CaptionBudget(limits: chosen)
@@ -2170,8 +2175,9 @@ public actor PlaybackSession {
   init(
     output: AppleOutput, limits: PlaybackLimits = PlaybackLimits(),
     imageRenderer:
-      @escaping @Sendable (DisplayImageSource, ImageCaptureRequest) throws -> CapturedImage = {
-        try ImageCapture.render($0, request: $1)
+      @escaping @Sendable (DisplayImageSource, ImageCaptureRequest, ImageCapture.CaptionRaster?)
+      throws -> CapturedImage = {
+        try ImageCapture.render($0, request: $1, captionRaster: $2)
       },
     workerFactory: @escaping @Sendable () -> any MediaWorking
   ) {

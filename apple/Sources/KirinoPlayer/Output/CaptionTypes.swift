@@ -229,6 +229,7 @@ public struct AppliedCaptionPlane: Sendable {
   public let documentSerial: UInt64
   public let failure: CaptionFailure?
   let document: CaptionDocument?
+  let fonts: CaptionFontSettings
   static let unobserved = AppliedCaptionPlane()
   init(result: CaptionRenderResult? = nil) {
     let doc = result?.document
@@ -248,6 +249,7 @@ public struct AppliedCaptionPlane: Sendable {
     documentSerial = doc?.serial ?? 0
     failure = result?.failure
     document = doc
+    fonts = result?.fonts ?? .init()
   }
   private init(_ old: Self, visible: Bool, retainingImage: Bool = true) {
     state = visible ? old.state : .hidden
@@ -266,6 +268,7 @@ public struct AppliedCaptionPlane: Sendable {
     documentSerial = old.documentSerial
     failure = old.failure
     document = old.document
+    fonts = old.fonts
   }
   func result(
     plane: CaptionPlane, identity: PresentationIdentity, scope: CaptionScope,
@@ -284,7 +287,8 @@ public struct AppliedCaptionPlane: Sendable {
         documentEnd: end,
         managementRevision: document?.managementRevision ?? 0,
         nativeEpoch: document?.nativeEpoch ?? 0),
-      document: document, image: image, position: position, state: state, failure: failure)
+      document: document, image: image, position: position, state: state, failure: failure,
+      fonts: fonts)
   }
   func hiding() -> Self { Self(self, visible: false) }
   func releasingImage() -> Self { Self(self, visible: visible, retainingImage: false) }

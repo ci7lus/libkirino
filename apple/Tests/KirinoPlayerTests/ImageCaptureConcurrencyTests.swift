@@ -9,9 +9,11 @@ private final class ImageRenderGate: @unchecked Sendable {
   let entered = DispatchSemaphore(value: 0)
   let release = DispatchSemaphore(value: 0)
   func waitForEntry() -> DispatchTimeoutResult { entered.wait(timeout: .now() + 2) }
-  func render(_ source: DisplayImageSource, _ request: ImageCaptureRequest) throws -> CapturedImage
-  {
-    let result = try ImageCapture.render(source, request: request)
+  func render(
+    _ source: DisplayImageSource, _ request: ImageCaptureRequest,
+    _ captions: ImageCapture.CaptionRaster?
+  ) throws -> CapturedImage {
+    let result = try ImageCapture.render(source, request: request, captionRaster: captions)
     entered.signal()
     _ = release.wait(timeout: .now() + 3)
     return result
@@ -26,7 +28,7 @@ final class ImageCaptureConcurrencyTests: XCTestCase, @unchecked Sendable {
     backend.autoComplete = true
     let session = PlaybackSession(
       output: AppleOutput(backend: backend),
-      imageRenderer: { try gate.render($0, $1) },
+      imageRenderer: { try gate.render($0, $1, $2) },
       workerFactory: { FakeMediaWorker(sourceScopedIdentities: true) })
     let catalog = try await session.prepare(
       PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))

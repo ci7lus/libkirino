@@ -94,6 +94,42 @@ extension AppliedCaptionSnapshot {
 }
 
 enum ImageCapture {
+  typealias CaptionRaster = (image: CaptionImage, target: CaptionTarget)
+
+  static func redrawCaptions(
+    for source: DisplayImageSource, request: ImageCaptureRequest, coordinator: CaptionCoordinator
+  ) async throws -> CaptionRaster? {
+    guard request.includeCaptions, source.output == .normal,
+      let receipt = source.captions, receipt.image != nil
+    else { return nil }
+    let geometry = CaptionResolutionResolver.resolve(
+      resolution: .video, fit: .fit, video: CaptionVideoGeometry.read(source.sample), display: nil)
+    guard case .ready(let video) = geometry else {
+      throw geometry == .failed(.limit) ? ImageCaptureFailure.limit : .invalidRequest
+    }
+    guard receipt.geometry?.target != video.target else { return nil }
+
+    do {
+      var images: [CaptionImage] = []
+      for (_, plane) in receipt.planesForCapture where plane.image != nil {
+        guard let document = plane.document else { throw ImageCaptureFailure.encodingFailed }
+        images.append(
+          try await coordinator.renderImage(
+            document: document, target: video.target, fonts: plane.fonts))
+      }
+      guard let image = CaptionImage(combining: images) else {
+        throw ImageCaptureFailure.encodingFailed
+      }
+      return (image, video.target)
+    } catch PlaybackFailure.limit {
+      throw ImageCaptureFailure.limit
+    } catch is CancellationError {
+      throw ImageCaptureFailure.cancelled
+    } catch {
+      throw ImageCaptureFailure.encodingFailed
+    }
+  }
+
   static let bandRows = 256
   /// Peak footprint beyond the raster, measured per capture in a fresh process on
   /// Apple M1 Pro (ImageCaptureFootprintTests): PNG/JPEG about 16 MiB at 8K;
@@ -115,7 +151,7 @@ enum ImageCapture {
     }
   }
   static func render(
-    _ source: DisplayImageSource, request: ImageCaptureRequest,
+    _ source: DisplayImageSource, request: ImageCaptureRequest, captionRaster: CaptionRaster? = nil,
     bandRows: Int = ImageCapture.bandRows
   ) throws -> CapturedImage {
     return try autoreleasepool {
@@ -173,12 +209,12 @@ enum ImageCapture {
         customConversion
         ? try CaptureSDRColorConverter.image(for: pixel, color: interpretation)
         : CIImage(cvPixelBuffer: pixel)
-      if let captions = source.captions?.image,
+      if request.includeCaptions, let captions = captionRaster?.image ?? source.captions?.image,
         captions.size.width > 0,
         captions.size.height > 0
       {
         let videoRect: CGRect
-        if let target = source.captions?.geometry?.target {
+        if let target = captionRaster?.target ?? source.captions?.geometry?.target {
           videoRect = target.videoRect
         } else {
           let squareWidth = bounds.width * Double(numerator) / Double(denominator)

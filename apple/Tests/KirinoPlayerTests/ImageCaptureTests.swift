@@ -165,6 +165,88 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
       XCTAssertNotNil(captured.encodedData)
     }
   }
+  @OutputActor func testDisplayCaptureMatchesVideoRasterAfterResize() async throws {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let time = CMTime(value: 3, timescale: 1)
+    backend.onVideoSample = { [weak backend] sample in
+      if CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sample), time) <= 0 {
+        backend?.displayedSample = sample
+      }
+    }
+    let worker = MediaWorker()
+    let session = PlaybackSession(output: AppleOutput(backend: backend), workerFactory: { worker })
+    addTeardownBlock { await session.stop() }
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    _ = try await session.prepare(
+      PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/p5-two-planes.ts"))))
+    try await session.setCaptionSettings(
+      .init(fonts: .init(families: ["Hiragino Mincho ProN"])), for: .caption)
+    try await session.setCaptionResolution(.display)
+    let registration = session.captionDisplayRegistration.reserve()
+    try await session.play()
+    let decodeDeadline = ContinuousClock.now + .seconds(3)
+    while !worker.hasReachedEnd && ContinuousClock.now < decodeDeadline { await Task.yield() }
+    backend.currentTime = time
+    _ = await session.pump()
+    let displayed = try XCTUnwrap(backend.displayedSample)
+    backend.currentTime = CMSampleBufferGetPresentationTimeStamp(displayed)
+    _ = await session.pump()
+
+    func waitForCaptions(at size: CGSize) async throws {
+      let deadline = ContinuousClock.now + .seconds(3)
+      while ContinuousClock.now < deadline {
+        let receipt = await session.captionInformation()
+        if receipt.caption.image?.size == size, receipt.superimpose.image?.size == size { return }
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      let receipt = await session.captionInformation()
+      XCTAssertEqual(receipt.caption.image?.size, size)
+      XCTAssertEqual(receipt.superimpose.image?.size, size)
+    }
+
+    let request = ImageCaptureRequest(framePolicy: .displayedOnly)
+    var displayCaptures: [CapturedImage] = []
+    for (index, size) in [CGSize(width: 80, height: 64), CGSize(width: 119, height: 44)]
+      .enumerated()
+    {
+      await session.updateCaptionDisplay(
+        token: registration, sequence: UInt64(index + 1),
+        geometry: .init(pointSize: size, backingScale: 1))
+      try await waitForCaptions(at: size)
+      let captured: CapturedImage
+      do { captured = try await session.captureImage(request) } catch {
+        return XCTFail(
+          "Capture at \(backend.currentTime.seconds), video \(backend.videoPTS.count): \(error)")
+      }
+      XCTAssertEqual(captured.metadata.captionStatus, .applied)
+      XCTAssertEqual(captured.captions?.caption.image?.size, size)
+      XCTAssertEqual(captured.captions?.superimpose.image?.size, size)
+      displayCaptures.append(captured)
+    }
+
+    let bare = try await session.captureImage(
+      .init(includeCaptions: false, framePolicy: .displayedOnly))
+    XCTAssertEqual(bare.metadata.captionStatus, .notRequested)
+    XCTAssertNil(bare.captions)
+    try await session.setCaptionResolution(.video)
+    try await waitForCaptions(at: CGSize(width: bare.image.width, height: bare.image.height))
+    let videoCapture = try await session.captureImage(request)
+    let videoPixels = try rgba(videoCapture.image)
+    XCTAssertFalse(
+      try rgba(bare.image) == videoPixels, "The video-resolution render must contain captions")
+    for captured in displayCaptures {
+      XCTAssertEqual(captured.metadata.identity, videoCapture.metadata.identity)
+      XCTAssertEqual(
+        captured.captions?.caption.documentSerial, videoCapture.captions?.caption.documentSerial)
+      XCTAssertEqual(
+        captured.captions?.superimpose.documentSerial,
+        videoCapture.captions?.superimpose.documentSerial)
+      XCTAssertTrue(
+        try rgba(captured.image) == videoPixels, "Capture should use the video-resolution pixels")
+    }
+  }
   func testDisplayRasterExportsThroughItsCodedVideoRect() throws {
     let space = CGColorSpaceCreateDeviceRGB()
     let context = try XCTUnwrap(

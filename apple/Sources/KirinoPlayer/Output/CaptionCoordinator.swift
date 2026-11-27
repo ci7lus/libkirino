@@ -56,6 +56,21 @@ struct CaptionRenderResult: Sendable {
   let position: PlaybackTime
   let state: CaptionDisplayState
   let failure: CaptionFailure?
+  let fonts: CaptionFontSettings
+
+  init(
+    key: CaptionRequestKey, document: CaptionDocument?, image: CaptionImage?,
+    position: PlaybackTime, state: CaptionDisplayState, failure: CaptionFailure?,
+    fonts: CaptionFontSettings = .init()
+  ) {
+    self.key = key
+    self.document = document
+    self.image = image
+    self.position = position
+    self.state = state
+    self.failure = failure
+    self.fonts = fonts
+  }
 }
 actor CaptionCoordinator {
   private struct Slot: Hashable {
@@ -469,7 +484,7 @@ actor CaptionCoordinator {
       let image = try await raster(document, job.raster, job.fonts)
       return CaptionRenderResult(
         key: job.key, document: document, image: image, position: job.time,
-        state: .available, failure: nil)
+        state: .available, failure: nil, fonts: job.fonts)
     } catch {
       return CaptionRenderResult(
         key: job.key, document: job.frozen ? job.document : nil, image: nil,
@@ -552,14 +567,9 @@ extension CaptionCoordinator {
         nativeEpoch: document?.nativeEpoch ?? 0, storeIdentity: document?.storeIdentity)
       return CaptionRenderResult(
         key: key, document: document, image: nil,
-        position: time, state: state, failure: failure)
+        position: time, state: state, failure: failure, fonts: config.settings.fonts)
     }
-    return PiPCaptionPlan(
-      results: results, target: target,
-      fonts: Dictionary(
-        uniqueKeysWithValues: [CaptionPlane.caption, .superimpose].map {
-          ($0, (configurations[$0] ?? Configuration()).settings.fonts)
-        }))
+    return PiPCaptionPlan(results: results, target: target)
   }
   func renderVideoPlan(_ plan: PiPCaptionPlan) async -> [CaptionRenderResult] {
     var results: [CaptionRenderResult] = []
@@ -570,7 +580,7 @@ extension CaptionCoordinator {
           CaptionRenderResult(
             key: selected.key, document: selected.document,
             image: cached.image, position: selected.position, state: cached.state,
-            failure: nil))
+            failure: nil, fonts: cached.fonts))
         continue
       }
       guard selected.state == .available, let document = selected.document else {
@@ -582,12 +592,12 @@ extension CaptionCoordinator {
         var request = plan.target.request
         request.render_revision = selected.key.renderRevision
         request.font_revision = selected.key.fontRevision
-        let image = try await raster(document, request, plan.fonts[selected.key.plane]!)
+        let image = try await raster(document, request, selected.fonts)
         withExtendedLifetime(permit) {}
         guard videoKeyIsCurrent(selected.key), !Task.isCancelled else { return [] }
         let result = CaptionRenderResult(
           key: selected.key, document: document, image: image,
-          position: selected.position, state: .available, failure: nil)
+          position: selected.position, state: .available, failure: nil, fonts: selected.fonts)
         videoRasterCache[selected.key.plane] = result
         results.append(result)
       } catch {
@@ -634,5 +644,4 @@ extension CaptionCoordinator {
 struct PiPCaptionPlan: Sendable {
   let results: [CaptionRenderResult]
   let target: CaptionTarget
-  let fonts: [CaptionPlane: CaptionFontSettings]
 }

@@ -17,6 +17,7 @@ struct RecordingIngress;
 struct WriteControl {
   std::atomic<bool> cancelled{false}, terminal{false};
   std::shared_ptr<RecordingIngress> recording;
+  void cancel();
 };
 } // namespace kirino::dvr
 

@@ -124,5 +124,6 @@ func saveRange(
 2. `kirino_dvr_create`で所有者を作り、`kirino_dvr_bind_source`で生入力・受信・接続を関連付けます。`kirino_dvr_feed`へ元の入力オフセットとバイト列を渡します。前方の欠落は部分パケットを破棄し、新しい履歴時系列を始めます。
 3. `kirino_dvr_snapshot`と`kirino_dvr_position`から位置を取得します。提示位置から移る場合は`kirino_dvr_resolve_source_position`で同じ受信との対応を解決します。`kirino_dvr_entry_prepare`後に準備内容を確認し、`kirino_dvr_entry_commit`で固定範囲とリーダーを確定します。未確定のリーダーは読めません。中止時は`kirino_dvr_entry_abort`を使います。
 4. `kirino_dvr_reader_source`の借用コールバックを、返された時計の関連付けとともにデマルチプレクサーへ接続します。コールバックの利用中はリーダーを保持します。TSとTLVの座標・タイムスケールを混同しないでください。
+5. `kirino_dvr_export_create`または`kirino_dvr_record_create`で保存ジョブを作り、`kirino_ts_write_job_run`または`step`で進めます。`run`は入力やファイルI/Oで待つため、UIスレッドや受信ロック内で呼びません。結果とスナップショットを含む所有ハンドルは対応する`release`で解放します。
 
 Cの戻り値と結果の`reason`は別々に確認します。保存可否は再開根拠、デコード可否はコーデックと機器に依存します。録画開始UTCの根拠が不足する場合も、推測値で補わず不明として扱います。

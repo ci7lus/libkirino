@@ -70,13 +70,16 @@ public actor TSWriteJob {
     self.native = native
     self.recording = recording
     completion = Task.detached {
-      while true {
-        let status = kirino_ts_write_job_step(native.handle, nil)
-        if status == KIRINO_END { break }
-        if status == KIRINO_AGAIN { try? await Task.sleep(for: .milliseconds(5)) }
+      await withCheckedContinuation { continuation in
+        DispatchQueue.global().async {
+          let status = kirino_ts_write_job_run(native.handle, nil)
+          precondition(status == KIRINO_END)
+          continuation.resume()
+        }
       }
       var result: OpaquePointer?
-      precondition(kirino_ts_write_job_result(native.handle, &result, nil) == KIRINO_OK)
+      let status = kirino_ts_write_job_result(native.handle, &result, nil)
+      precondition(status == KIRINO_OK)
       let value = TSWriteResult(owner: NativeWriteResult(handle: result!, scope: native.scope))
       await onCompletion()
       return value

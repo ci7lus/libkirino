@@ -240,10 +240,7 @@ void KirinoTSWriteJob::finish(KirinoTSWriteEnd end, int error) {
     if ((end == KIRINO_TS_CANCELLED || end == KIRINO_TS_FINISHED) && ingress->ended &&
         (ingress->end == KIRINO_TS_QUEUE_LIMIT || ingress->end == KIRINO_TS_INPUT_FAILED))
       end = ingress->end;
-    if (!ingress->ended) {
-      ingress->ended = true;
-      ingress->end = end;
-    }
+    ingress->finish_locked(end);
   }
   auto &view = result->view;
   view.end = end;
@@ -459,9 +456,23 @@ KirinoStatus kirino_ts_write_job_step(KirinoTSWriteJob *job, KirinoDVRFailureDet
   });
 }
 
+KirinoStatus kirino_ts_write_job_run(KirinoTSWriteJob *job, KirinoDVRFailureDetail *detail) {
+  return kirino::dvr::call(detail, KIRINO_DVR_STAGE_WRITE, [&]() -> KirinoStatus {
+    if (!job)
+      return KIRINO_INVALID_DATA;
+    for (;;) {
+      auto status = job->step();
+      if (status == KIRINO_AGAIN)
+        job->control->recording->wait_for_input();
+      else if (status != KIRINO_OK)
+        return status;
+    }
+  });
+}
+
 void kirino_ts_write_job_cancel(KirinoTSWriteJob *job) {
   if (job)
-    job->control->cancelled = true;
+    job->control->cancel();
 }
 
 KirinoStatus kirino_ts_write_job_result(KirinoTSWriteJob *job, KirinoTSWriteResult **out,

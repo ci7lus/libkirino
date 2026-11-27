@@ -412,6 +412,9 @@ KirinoStatus kirino_dvr_record_create(KirinoDVR *, const KirinoDVRRecordingStart
                                       KirinoDVRFailureDetail *detail);
 KirinoStatus kirino_ts_write_job_finish(KirinoTSWriteJob *, KirinoDVRFailureDetail *detail);
 KirinoStatus kirino_ts_write_job_step(KirinoTSWriteJob *, KirinoDVRFailureDetail *detail);
+/* Drives the writer until its terminal result is available. May block on file
+ * I/O or recording input. Finish and cancel may be called from another thread. */
+KirinoStatus kirino_ts_write_job_run(KirinoTSWriteJob *, KirinoDVRFailureDetail *detail);
 void kirino_ts_write_job_cancel(KirinoTSWriteJob *);
 KirinoStatus kirino_ts_write_job_result(KirinoTSWriteJob *, KirinoTSWriteResult **,
                                         KirinoDVRFailureDetail *detail);

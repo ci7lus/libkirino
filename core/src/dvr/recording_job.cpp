@@ -5,6 +5,7 @@
 #include "limits.hpp"
 #include "tlv_index.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 namespace kirino::dvr {
@@ -12,7 +13,8 @@ RecordingIngress::RecordingIngress(std::shared_ptr<Budget> budget, size_t capaci
                                    uint64_t cutoff, uint64_t begin, KirinoSourceID id)
     : lease(budget->reserve(sizeof(RecordingIngress))),
       storage_lease(budget->reserve(recording_storage_bytes(capacity, ranges))), bytes(capacity),
-      max_ranges(ranges), accepted_end(cutoff), initial_begin(begin), source(id) {
+      max_ranges(ranges), wake_bytes(std::max<size_t>(capacity / 4, 1)), accepted_end(cutoff),
+      initial_begin(begin), source(id) {
   continuity.fill(-1);
   intervals.reserve(max_ranges);
   if (begin < cutoff)
@@ -21,10 +23,30 @@ RecordingIngress::RecordingIngress(std::shared_ptr<Budget> budget, size_t capaci
 
 void RecordingIngress::finish(KirinoTSWriteEnd reason) {
   std::lock_guard lock(mutex);
+  finish_locked(reason);
+}
+
+void RecordingIngress::finish_locked(KirinoTSWriteEnd reason) {
   if (!ended) {
     ended = true;
     end = reason;
+    ready.notify_all();
   }
+}
+
+void WriteControl::cancel() {
+  cancelled = true;
+  if (recording)
+    recording->finish(KIRINO_TS_CANCELLED);
+}
+
+void RecordingIngress::wait_for_input() {
+  std::unique_lock lock(mutex);
+  ready.wait(lock, [&] { return ended || occupied != 0; });
+  // Coalesce small arrivals for at most one writer interval. A burst or a
+  // terminal event wakes the writer immediately.
+  ready.wait_for(lock, std::chrono::milliseconds(5),
+                 [&] { return ended || occupied >= wake_bytes; });
 }
 
 void RecordingIngress::append(std::span<const uint8_t> packet, uint64_t offset) {
@@ -32,8 +54,7 @@ void RecordingIngress::append(std::span<const uint8_t> packet, uint64_t offset) 
   if (ended)
     return;
   if (offset != accepted_end) {
-    ended = true;
-    end = KIRINO_TS_INPUT_FAILED;
+    finish_locked(KIRINO_TS_INPUT_FAILED);
     return;
   }
   if (!tlv) {
@@ -52,14 +73,12 @@ void RecordingIngress::append(std::span<const uint8_t> packet, uint64_t offset) 
   }
   bool new_range = intervals.empty() || pending_gap;
   if (packet.size() > bytes.size() - occupied || (new_range && intervals.size() == max_ranges)) {
-    ended = true;
-    end = KIRINO_TS_QUEUE_LIMIT;
+    finish_locked(KIRINO_TS_QUEUE_LIMIT);
     return;
   }
   if (pending_gap) {
     if (transport_epoch == UINT64_MAX) {
-      ended = true;
-      end = KIRINO_TS_QUEUE_LIMIT;
+      finish_locked(KIRINO_TS_QUEUE_LIMIT);
       return;
     }
     ++transport_epoch;
@@ -71,9 +90,12 @@ void RecordingIngress::append(std::span<const uint8_t> packet, uint64_t offset) 
   auto first = std::min(packet.size(), bytes.size() - position);
   std::memcpy(bytes.data() + position, packet.data(), first);
   std::memcpy(bytes.data(), packet.data() + first, packet.size() - first);
+  const auto before = occupied;
   occupied += packet.size();
   accepted_end += packet.size();
   intervals.back().end_offset = accepted_end;
+  if (before == 0 || (before < wake_bytes && occupied >= wake_bytes))
+    ready.notify_all();
 }
 
 RecordingIngress::Batch RecordingIngress::peek() const {

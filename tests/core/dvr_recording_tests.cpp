@@ -4,6 +4,7 @@
 #include <chrono>
 #include <future>
 #include <iostream>
+#include <thread>
 using namespace dvr_test;
 
 void test_history_live_handoff_has_no_duplicate_or_missing_packet() {
@@ -331,8 +332,64 @@ void test_finish_and_cancel_are_independent() {
   kirino_ts_write_result_release(saved);
 }
 
+void test_waiting_writer_flushes_sparse_input_and_wakes_on_shutdown() {
+  enum class Stop { finish, cancel_job, cancel_archive, input_end, input_failure };
+  for (auto stop : {Stop::finish, Stop::cancel_job, Stop::cancel_archive, Stop::input_end,
+                    Stop::input_failure}) {
+    Directory dir;
+    Archive archive;
+    KirinoDVRRecordingStart start{KIRINO_DVR_RECORD_LIVE_EDGE, {}};
+    KirinoTSWriteJob *job = nullptr;
+    CHECK_EQ(kirino_dvr_record_create(archive.handle, &start, dir.file().c_str(), nullptr, &job,
+                                      nullptr),
+             KIRINO_OK);
+    const auto cutoff = archive.input.bytes.size();
+    auto writer =
+        std::async(std::launch::async, [&] { return kirino_ts_write_job_run(job, nullptr); });
+    archive.input.add(0x1fff, {});
+    archive.feed();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    std::error_code error;
+    while (std::filesystem::file_size(dir.file(), error) != 188 &&
+           std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool written_while_open = std::filesystem::file_size(dir.file(), error) == 188;
+    KirinoTSWriteEnd reason = KIRINO_TS_FINISHED;
+    switch (stop) {
+    case Stop::finish:
+      CHECK_EQ(kirino_ts_write_job_finish(job, nullptr), KIRINO_OK);
+      break;
+    case Stop::cancel_job:
+      reason = KIRINO_TS_CANCELLED;
+      kirino_ts_write_job_cancel(job);
+      break;
+    case Stop::cancel_archive:
+      reason = KIRINO_TS_CANCELLED;
+      kirino_dvr_cancel(archive.handle);
+      break;
+    case Stop::input_end:
+      reason = KIRINO_TS_INPUT_ENDED;
+      CHECK_EQ(kirino_dvr_finish(archive.handle, KIRINO_DVR_INPUT_ENDED, nullptr), KIRINO_OK);
+      break;
+    case Stop::input_failure:
+      reason = KIRINO_TS_INPUT_FAILED;
+      CHECK_EQ(kirino_dvr_finish(archive.handle, KIRINO_DVR_INPUT_FAILED, nullptr), KIRINO_OK);
+      break;
+    }
+    CHECK_EQ(writer.get(), KIRINO_END);
+    CHECK(written_while_open);
+    auto result = drain(job);
+    CHECK_EQ(kirino_ts_write_result_view(result)->end, reason);
+    CHECK_EQ(read_file(dir.file()),
+             Bytes(archive.input.bytes.begin() + cutoff, archive.input.bytes.end()));
+    kirino_ts_write_result_release(result);
+    kirino_ts_write_job_release(job);
+  }
+}
+
 int main() {
   try {
+    test_waiting_writer_flushes_sparse_input_and_wakes_on_shutdown();
     test_finishing_after_an_empty_read_keeps_the_last_packet();
     test_history_live_handoff_has_no_duplicate_or_missing_packet();
     test_zero_history_can_record_live_edge();
@@ -345,7 +402,7 @@ int main() {
     test_history_recording_reports_separate_transport_epochs();
     test_disabled_history_recordings_have_distinct_acquisitions();
     test_finish_and_cancel_are_independent();
-    std::cout << "dvr_recording: 11 passed\n";
+    std::cout << "dvr_recording: 13 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

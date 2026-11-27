@@ -328,10 +328,10 @@ final class DVRReceptionRecoveryTests: XCTestCase, @unchecked Sendable {
     defer { try? FileManager.default.removeItem(at: folder) }
     func waitForRawBytes(_ count: Int) async throws {
       let deadline = ContinuousClock.now + .seconds(3)
-      while await input.statistics().subscriberQueueBytes < count, ContinuousClock.now < deadline {
+      while raw.driver.failureState.bytes < count, ContinuousClock.now < deadline {
         await Task.yield()
       }
-      let queued = await input.statistics().subscriberQueueBytes
+      let queued = raw.driver.failureState.bytes
       XCTAssertGreaterThanOrEqual(queued, count)
     }
     func sendPackets(_ marker: UInt8) async throws -> Data {
@@ -352,6 +352,7 @@ final class DVRReceptionRecoveryTests: XCTestCase, @unchecked Sendable {
     var held: DVRSnapshot?
     if sealedHistory {
       server.sendLive(body)
+      try await waitForRawBytes(body.count * 2)
       held = try await historySnapshot(dvr)
       let ticket = try await dvr.prepareEntry(at: XCTUnwrap(held?.ranges.first?.begin))
       await dvr.completeEntry(try ticket.commit().receipt)

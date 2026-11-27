@@ -84,6 +84,27 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
       await session.stop()
     }
   }
+  @OutputActor func testReadyFrameMeetsDeadlineWithAudioAlreadyQueued() async throws {
+    let (session, backend, generation) = try await setup()
+    let start = CMTime(value: 1, timescale: 1)
+    _ = await session.receive(.media(try media(.video, at: 1), generation: generation))
+    for tenth in 10...14 {
+      let pts = CMTime(value: Int64(tenth), timescale: 10)
+      _ = await session.receive(.media(try audio(at: pts), generation: generation))
+    }
+    // Advancing the output clock models time spent submitting each waiting PCM buffer.
+    backend.onAudioSample = { [weak backend] _ in
+      guard let backend, backend.rate > 0 else { return }
+      backend.currentTime = CMTimeAdd(backend.currentTime, CMTime(value: 1, timescale: 100))
+    }
+    try await session.play()
+    await waitUntil { backend.audioPTS.count == 5 }
+    inputAssertEqual(await session.observation().droppedVideoFrames, 0)
+    XCTAssertEqual(backend.videoPTS, [start])
+    XCTAssertEqual(backend.audioPTS, (10...14).map { CMTime(value: Int64($0), timescale: 10) })
+    await session.stop()
+  }
+
   @OutputActor func testAudioDrainsWhileEarlierVideoIsBlockedWithoutDuplicates() async throws {
     let (session, backend, generation) = try await setup()
     backend.videoResult = .backpressure

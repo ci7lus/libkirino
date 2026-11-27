@@ -5403,7 +5403,17 @@ public actor PlaybackSession {
       pipTransition?.enabled == true
       ? nil
       : replay.first { $0.kind == .video } ?? pending.first(.video)
-    supply: for media in [audio, video].compactMap({ $0 }) {
+    var candidates = [audio, video].compactMap { $0 }
+    // Once PCM covers the clock, a frame due now cannot wait for the rest of the audio backlog.
+    if candidates.count == 2, let video, state == .playing, startup == .running,
+      normalActivity == .active,
+      replay.isEmpty, currentPosition.isNumeric, audioSupply.submittedEnd.isNumeric,
+      CMTimeCompare(currentPosition, audioSupply.submittedEnd) < 0,
+      CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(video.sample), currentPosition) <= 0
+    {
+      candidates.swapAt(0, 1)
+    }
+    supply: for media in candidates {
       switch await supplyMedia(media, generation: token, outputEpoch: outputEpoch) {
       case .progress:
         backpressured = false

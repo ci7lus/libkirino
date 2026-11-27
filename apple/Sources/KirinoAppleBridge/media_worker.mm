@@ -1612,7 +1612,12 @@ struct KirinoAppleWorker {
     return queued_bytes(kind) <= limit - projected ? KIRINO_OK : refuse();
   }
 
-  size_t compressed_bytes(KirinoMediaKind kind, size_t *count = nullptr) {
+  void record_packet_bytes(KirinoMediaKind kind, size_t bytes) {
+    auto &peak = kind == KIRINO_MEDIA_AUDIO ? peak_audio_packet_bytes : peak_video_packet_bytes;
+    peak = std::max(peak, bytes);
+  }
+
+  size_t measure_compressed_bytes(KirinoMediaKind kind, size_t *count) {
     auto total = queued_bytes(kind, count);
     const auto runs = kirino_demux_run_count(demux.get());
     for (size_t n = 0; n < runs; ++n) {
@@ -1622,6 +1627,7 @@ struct KirinoAppleWorker {
           kirino_demux_run_buffer_info(demux.get(), run.run_id, &info) == KIRINO_OK)
         total += info.buffered_bytes + info.configuration_bytes;
     }
+    record_packet_bytes(kind, total);
     return total;
   }
 
@@ -1678,14 +1684,14 @@ struct KirinoAppleWorker {
     }
     for (auto kind : {KIRINO_MEDIA_AUDIO, KIRINO_MEDIA_VIDEO}) {
       size_t count = 0;
-      auto used = compressed_bytes(kind, &count);
+      auto used = measure_compressed_bytes(kind, &count);
       const size_t limit = kind == KIRINO_MEDIA_AUDIO ? audio_packet_limit : video_packet_limit;
       const auto runs = kirino_demux_run_count(demux.get());
       if (kind == KIRINO_MEDIA_VIDEO && (used > limit || count > lane_packet_count)) {
         status = recover_video_backlog();
         if (status != KIRINO_OK)
           return status;
-        used = compressed_bytes(kind, &count);
+        used = measure_compressed_bytes(kind, &count);
       }
       if (used > limit || count > lane_packet_count)
         return lane_limit(kind, limit, used, 0, count, false);
@@ -1821,7 +1827,7 @@ struct KirinoAppleWorker {
     const auto limit =
         run->track.kind == KIRINO_MEDIA_VIDEO ? video_packet_limit : audio_packet_limit;
     size_t count = 0;
-    auto used = compressed_bytes(run->track.kind, &count);
+    auto used = measure_compressed_bytes(run->track.kind, &count);
     if (cost > limit || used > limit - cost || count >= lane_packet_count) {
       if (run->track.kind != KIRINO_MEDIA_VIDEO || cost > limit)
         return lane_limit(run->track.kind, limit, used, cost, count, true);
@@ -1832,17 +1838,15 @@ struct KirinoAppleWorker {
       if (target->run_id != run->run_id)
         return KIRINO_OK;
       count = 0;
-      used = compressed_bytes(KIRINO_MEDIA_VIDEO, &count);
+      used = measure_compressed_bytes(KIRINO_MEDIA_VIDEO, &count);
       if (used > limit - cost || count >= lane_packet_count)
         return lane_limit(KIRINO_MEDIA_VIDEO, limit, used, cost, count, true);
     }
     target->packet_bytes += cost;
     target->packets.push_back(std::move(packet));
-    auto &peak =
-        run->track.kind == KIRINO_MEDIA_AUDIO ? peak_audio_packet_bytes : peak_video_packet_bytes;
+    record_packet_bytes(run->track.kind, used + cost);
     auto &peak_count =
         run->track.kind == KIRINO_MEDIA_AUDIO ? peak_audio_packet_count : peak_video_packet_count;
-    peak = std::max(peak, compressed_bytes(run->track.kind));
     peak_count = std::max(peak_count, count + 1);
     return KIRINO_OK;
   }
@@ -2337,17 +2341,12 @@ struct KirinoAppleWorker {
     out.peak_video_packet_count = peak_video_packet_count;
     out.audio_drained = terminal != KIRINO_AGAIN && drained(KIRINO_MEDIA_AUDIO);
     out.video_drained = terminal != KIRINO_AGAIN && drained(KIRINO_MEDIA_VIDEO);
+    out.audio_packet_bytes = measure_compressed_bytes(KIRINO_MEDIA_AUDIO, &out.audio_packet_count);
+    out.video_packet_bytes = measure_compressed_bytes(KIRINO_MEDIA_VIDEO, &out.video_packet_count);
     out.peak_audio_packet_bytes = peak_audio_packet_bytes;
     out.peak_video_packet_bytes = peak_video_packet_bytes;
     for (const auto &slot : decoders) {
       auto &offer = slot.kind == KIRINO_MEDIA_AUDIO ? out.audio : out.video;
-      if (slot.kind == KIRINO_MEDIA_AUDIO) {
-        out.audio_packet_bytes = slot.packet_bytes;
-        out.audio_packet_count = slot.packets.size();
-      } else {
-        out.video_packet_bytes = slot.packet_bytes;
-        out.video_packet_count = slot.packets.size();
-      }
       if (!slot.ready)
         continue;
       offer.available = true;
@@ -2359,8 +2358,6 @@ struct KirinoAppleWorker {
       offer.duration = {duration.value, duration.timescale, out.epoch,
                         CMTIME_IS_NUMERIC(duration) != 0};
     }
-    out.audio_packet_bytes = compressed_bytes(KIRINO_MEDIA_AUDIO, &out.audio_packet_count);
-    out.video_packet_bytes = compressed_bytes(KIRINO_MEDIA_VIDEO, &out.video_packet_count);
   }
 };
 

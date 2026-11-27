@@ -69,10 +69,16 @@ final class NativeSchedulingTests: XCTestCase, @unchecked Sendable {
       var audioPTS: [CMTime] = []
       var samples = 0
       var drained = false
+      var observedAudioBytes = 0
+      var observedVideoBytes = 0
       for _ in 0..<20000 {
         var view = KirinoAppleStepView()
         let status = kirino_apple_worker_step(worker, &demand, &view)
         XCTAssertTrue(status == KIRINO_OK || status == KIRINO_AGAIN)
+        observedAudioBytes = max(observedAudioBytes, view.audio_packet_bytes)
+        observedVideoBytes = max(observedVideoBytes, view.video_packet_bytes)
+        XCTAssertGreaterThanOrEqual(view.peak_audio_packet_bytes, observedAudioBytes)
+        XCTAssertGreaterThanOrEqual(view.peak_video_packet_bytes, observedVideoBytes)
         if view.video.available {
           if let held {
             XCTAssertEqual(view.video.sequence, held.sequence)

@@ -382,32 +382,21 @@ KirinoStatus KirinoTSWriteJob::step() {
   }
   if (control->recording && cursor == end_offset) {
     auto ingress = control->recording;
-    {
-      std::lock_guard queue_lock(ingress->mutex);
-      writer->tlv = ingress->tlv;
-    }
-    std::span<const uint8_t> bytes;
-    bool ended;
-    KirinoTSWriteEnd end;
-    bytes = ingress->peek();
-    {
-      std::lock_guard queue_lock(ingress->mutex);
-      ended = ingress->ended;
-      end = ingress->end;
-    }
-    if (bytes.empty()) {
-      if (ended) {
-        finish(end);
+    const auto batch = ingress->peek();
+    writer->tlv = batch.tlv;
+    if (batch.bytes.empty()) {
+      if (batch.end) {
+        finish(*batch.end);
         return KIRINO_END;
       }
       return KIRINO_AGAIN;
     }
-    auto error = writer->write(bytes, control->cancelled);
+    auto error = writer->write(batch.bytes, control->cancelled);
     if (error) {
       finish(error == ECANCELED ? KIRINO_TS_CANCELLED : KIRINO_TS_WRITE_FAILED, error);
       return KIRINO_END;
     }
-    ingress->acknowledge(bytes.size());
+    ingress->acknowledge(batch.bytes.size());
     if (control->cancelled) {
       finish(KIRINO_TS_CANCELLED);
       return KIRINO_END;

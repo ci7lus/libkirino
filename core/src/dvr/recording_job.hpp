@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "export_job.hpp"
+#include <optional>
 
 namespace kirino::dvr {
 struct RecordingIngress {
@@ -22,7 +23,14 @@ struct RecordingIngress {
   void use_tlv();
   void release_storage();
   void finish(KirinoTSWriteEnd);
-  std::span<const uint8_t> peek() const;
+
+  struct Batch {
+    std::span<const uint8_t> bytes;
+    bool tlv;
+    std::optional<KirinoTSWriteEnd> end;
+  };
+
+  Batch peek() const;
   void acknowledge(size_t);
 };
 

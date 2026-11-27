@@ -192,6 +192,36 @@ void test_recording_queue_wraps_without_duplicate_ack() {
   kirino_ts_write_result_release(result);
 }
 
+void test_finishing_after_an_empty_read_keeps_the_last_packet() {
+  Directory dir;
+  Archive archive;
+  KirinoDVRRecordingStart start{KIRINO_DVR_RECORD_LIVE_EDGE, {}};
+  KirinoTSWriteJob *job = nullptr;
+  CHECK_EQ(
+      kirino_dvr_record_create(archive.handle, &start, dir.file().c_str(), nullptr, &job, nullptr),
+      KIRINO_OK);
+  CHECK_EQ(kirino_ts_write_job_step(job, nullptr), KIRINO_AGAIN);
+  auto ingress = job->control->recording;
+  const auto empty = ingress->peek();
+  const auto cutoff = archive.input.bytes.size();
+  archive.input.add(0x1fff, {});
+  archive.feed();
+  CHECK_EQ(kirino_ts_write_job_finish(job, nullptr), KIRINO_OK);
+
+  CHECK(empty.bytes.empty());
+  CHECK(!empty.end);
+  const auto last = ingress->peek();
+  CHECK_EQ(last.bytes.size(), 188u);
+  CHECK(last.end == KIRINO_TS_FINISHED);
+  auto result = drain(job);
+  CHECK_EQ(kirino_ts_write_result_view(result)->end, KIRINO_TS_FINISHED);
+  CHECK_EQ(kirino_ts_write_result_view(result)->unsaved_accepted_bytes, 0u);
+  CHECK_EQ(read_file(dir.file()),
+           Bytes(archive.input.bytes.begin() + cutoff, archive.input.bytes.end()));
+  kirino_ts_write_job_release(job);
+  kirino_ts_write_result_release(result);
+}
+
 void test_index_limit_stops_only_history_not_recording() {
   Directory dir;
   auto l = write_limits();
@@ -303,6 +333,7 @@ void test_finish_and_cancel_are_independent() {
 
 int main() {
   try {
+    test_finishing_after_an_empty_read_keeps_the_last_packet();
     test_history_live_handoff_has_no_duplicate_or_missing_packet();
     test_zero_history_can_record_live_edge();
     test_future_limit_seals_history_but_keeps_recording();

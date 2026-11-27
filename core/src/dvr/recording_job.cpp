@@ -76,10 +76,11 @@ void RecordingIngress::append(std::span<const uint8_t> packet, uint64_t offset) 
   intervals.back().end_offset = accepted_end;
 }
 
-std::span<const uint8_t> RecordingIngress::peek() const {
+RecordingIngress::Batch RecordingIngress::peek() const {
   std::lock_guard lock(mutex);
-  return std::span<const uint8_t>(bytes).subspan(
-      head, std::min({occupied, bytes.size() - head, size_t(65424)}));
+  const auto size = std::min({occupied, bytes.size() - head, size_t(65424)});
+  return {std::span<const uint8_t>(bytes).subspan(head, size), tlv,
+          ended ? std::optional{end} : std::nullopt};
 }
 
 void RecordingIngress::acknowledge(size_t count) {

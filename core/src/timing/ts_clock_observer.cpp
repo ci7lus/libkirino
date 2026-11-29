@@ -113,6 +113,9 @@ void ClockJournal::configure() {
     }
     pcr = pmt.pcr_pid;
     for (const auto &component : pmt.components) {
+      // Section data has no PES timestamps or A/V continuity to observe.
+      if (component.stream_type == 0x0d)
+        continue;
       if (std::any_of(next.begin(), next.begin() + count,
                       [&](const auto &track) { return track.pid == component.elementary_pid; }))
         continue;

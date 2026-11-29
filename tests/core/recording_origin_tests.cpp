@@ -127,6 +127,61 @@ static void late_tot_resolves_without_duration() {
   CHECK(!degraded.lower_utc.valid && !degraded.upper_utc.valid);
 }
 
+static void section_data_faults_do_not_invalidate_recording_start() {
+  for (int fault = 0; fault < 4; ++fault) {
+    auto a = analysis_clock();
+    Stream s;
+    s.add(0, pat());
+    s.add(0x100, section(2, 100, 0, 0, 0,
+                         {0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, 0, 0x0d,
+                          0xe1, 3, 0xf0, 0}));
+    s.pcr(900000);
+    s.pes(904500);
+    if (fault == 0) {
+      s.pcr(900000, 0, true, 0x103);
+    } else {
+      s.add(0x103, section(0x3b, 1, 0, 0, 0, {}));
+      if (fault == 1)
+        ++s.cc[0x103];
+      const auto offset = s.bytes.size();
+      s.add(0x103, section(0x3b, 1, 1, 0, 0, {}));
+      if (fault == 2)
+        s.bytes[offset + 1] |= 0x80;
+      if (fault == 3)
+        s.bytes[offset + 3] |= 0x80;
+    }
+    s.pes(906000, 0x102);
+    s.pcr(909000);
+    s.utc();
+    s.pcr(918000);
+    feed(a.get(), s);
+    const auto v = query(a.get());
+    CHECK(v.media_origin.valid);
+    CHECK_EQ(v.media_origin.value, 10050000);
+    CHECK(v.estimated_utc.valid);
+    CHECK_EQ(v.reliability, KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED);
+    CHECK_EQ(v.precision, KIRINO_RECORDING_PRECISION_BOUNDED);
+  }
+}
+
+static void section_data_pcr_pid_still_invalidates_recording_start() {
+  auto a = analysis_clock();
+  Stream s;
+  s.add(0, pat());
+  s.add(0x100, section(2, 100, 0, 0, 0,
+                       {0xe1, 3, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0x0d, 0xe1, 3, 0xf0, 0}));
+  s.pcr(900000, 0, false, 0x103);
+  s.pes(904500);
+  s.pcr(909000, 0, true, 0x103);
+  s.utc();
+  s.pcr(918000, 0, false, 0x103);
+  feed(a.get(), s);
+  const auto v = query(a.get());
+  CHECK(v.media_origin.valid);
+  CHECK(!v.estimated_utc.valid);
+  CHECK_EQ(v.reason, KIRINO_RECORDING_REASON_CONTINUITY_LOST);
+}
+
 static void qualified_origin_transport_matches_actual_si_including_tsid_zero() {
   for (uint16_t tsid : {42, 0}) {
     auto a = analysis_clock();
@@ -1055,6 +1110,8 @@ static void assumed_without_timestamp_cycle_estimates_exactly() {
 }
 
 int main() {
+  section_data_faults_do_not_invalidate_recording_start();
+  section_data_pcr_pid_still_invalidates_recording_start();
   utc_anchor_width_sets_bounds();
   assumed_without_timestamp_cycle_rejects_negative();
   assumed_without_timestamp_cycle_estimates_exactly();

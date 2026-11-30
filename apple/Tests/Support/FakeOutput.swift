@@ -29,6 +29,7 @@ import IOSurface
     set { time = newValue }
   }
   var rate: Double = 0
+  var clockIsRunning: Bool { rate > 0 }
   /// Advances the clock in real time at the current rate until cancelled.
   func advancingClock() -> Task<Void, Never> {
     Task { @OutputActor in

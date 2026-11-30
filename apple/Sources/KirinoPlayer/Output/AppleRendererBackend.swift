@@ -136,6 +136,7 @@ struct DisplayedFrameReuse {
   private var pip: AVSampleBufferVideoRenderer?
   var onEvent: (@OutputActor (OutputEvent) -> Void)?
   var currentTime: CMTime { synchronizer.currentTime() }
+  var clockIsRunning: Bool { CMTimebaseGetRate(synchronizer.timebase) > 0 }
   private let notifications = NotificationTokens()
   private var audioObservation: NSKeyValueObservation?
   private var videoObservation: NSKeyValueObservation?

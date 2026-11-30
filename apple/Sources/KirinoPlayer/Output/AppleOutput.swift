@@ -242,6 +242,7 @@ import KirinoAppleBridge
     let pipSerial = pipFlushSerial
     let attachment = pipRendererID
     blocked = true
+    normalSupply = nil
     backend.setRate(0, at: .invalid)
     if let previous = physicalFlush { _ = await previous.task.value }
     guard request == revision else { return false }
@@ -533,22 +534,37 @@ import KirinoAppleBridge
   private func noteNormalVideo(
     _ result: EnqueueResult, _ sample: CMSampleBuffer, epoch: UInt64, revision: UInt64
   ) {
+    let supply = normalSupply.flatMap { $0.epoch == epoch && $0.revision == revision ? $0 : nil }
     switch result {
     case .accepted:
       let pts = CMSampleBufferGetPresentationTimeStamp(sample)
       let duration = CMSampleBufferGetDuration(sample)
+      let end = duration.isNumeric ? CMTimeAdd(pts, duration) : pts
       normalSupply = .init(
         epoch: epoch, revision: revision,
-        end: duration.isNumeric ? CMTimeAdd(pts, duration) : pts)
+        end: supply.map { CMTimeMaximum($0.end, end) } ?? end,
+        recoveryAt: supply?.recoveryAt)
     case .backpressure:
-      guard let supply = normalSupply, supply.epoch == epoch, supply.revision == revision,
-        physicalFlush == nil, backend.normalVideoState == .available,
-        CMTimeCompare(
-          backend.currentTime,
-          CMTimeAdd(supply.recoveryAt ?? supply.end, Self.normalStarvationLimit)) >= 0
-      else { return }
+      guard let supply, physicalFlush == nil, backend.normalVideoState == .available else { return }
+      let clock = backend.currentTime
+      guard clock.isNumeric, supply.end.isNumeric, CMTimeCompare(clock, supply.end) >= 0 else {
+        return
+      }
+      if let recovery = supply.recoveryAt,
+        CMTimeCompare(clock, CMTimeAdd(recovery, Self.normalStarvationLimit)) < 0
+      {
+        return
+      }
+      if CMTimeCompare(clock, CMTimeAdd(supply.end, Self.normalStarvationLimit)) < 0 {
+        // Recover early only when the refused frame could be displayed right now.
+        let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+        let end = CMTimeAdd(pts, CMSampleBufferGetDuration(sample))
+        guard pts.isNumeric, end.isNumeric, CMTimeCompare(pts, clock) <= 0,
+          CMTimeCompare(clock, end) < 0, backend.clockIsRunning
+        else { return }
+      }
       publishRecovery(result, sample: sample, epoch: epoch, revision: revision, force: true)
-      normalSupply?.recoveryAt = backend.currentTime
+      normalSupply?.recoveryAt = clock
       flushStarvedNormalVideo()
     case .failed, .stale: break
     }
@@ -814,6 +830,7 @@ import KirinoAppleBridge
     let attachment = pipRendererID
     videoSelectionRevision = selection
     videoBlocked = true
+    normalSupply = nil
     if !keepingClock { backend.setRate(0, at: .invalid) }
     let earlier = physicalFlush?.task
     let preserve = preservingFrozen && frozen != nil

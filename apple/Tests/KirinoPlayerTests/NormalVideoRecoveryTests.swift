@@ -169,6 +169,70 @@ import XCTest
     XCTAssertEqual(backend.physicalFlushCount, flushes)
   }
 
+  func testDueFrameRecoversAnEmptyPlayingRendererBeforeTheFrameExpires() async throws {
+    let (backend, output, first) = try await stuckOutput()
+    let clock = CMTime(value: 36, timescale: 1000)
+    let due = try SyntheticSamples.video(at: CMSampleBufferGetDuration(first))
+    let flushes = backend.physicalFlushCount
+    let audioFlushes = backend.audioFlushCount
+    output.setRate(1, at: clock)
+    XCTAssertEqual(output.enqueueVideo(due, output: .normal, epoch: 3), .backpressure)
+    backend.videoResult = .accepted
+    try await wait { output.enqueueVideo(due, output: .normal, epoch: 3) == .accepted }
+    XCTAssertEqual(backend.physicalFlushCount, flushes + 1)
+    XCTAssertTrue(backend.displayedSample === first)
+    XCTAssertEqual(backend.audioFlushCount, audioFlushes)
+    XCTAssertEqual(backend.rate, 1)
+    XCTAssertEqual(backend.currentTime, clock)
+
+    let next = try SyntheticSamples.video(at: CMTime(value: 2, timescale: 30))
+    backend.currentTime = .init(value: 70, timescale: 1000)
+    backend.videoResult = .backpressure
+    XCTAssertEqual(output.enqueueVideo(next, output: .normal, epoch: 3), .backpressure)
+    backend.videoResult = .accepted
+    XCTAssertEqual(output.enqueueVideo(next, output: .normal, epoch: 3), .accepted)
+    XCTAssertEqual(backend.physicalFlushCount, flushes + 1)
+  }
+
+  func testDueFrameKeepsFutureQueuedVideoAndThePausedPicture() async throws {
+    let (backend, output, first) = try await stuckOutput()
+    let due = try SyntheticSamples.video(at: CMSampleBufferGetDuration(first))
+    let clock = CMTime(value: 36, timescale: 1000)
+    backend.currentTime = clock
+    let flushes = backend.physicalFlushCount
+    XCTAssertEqual(output.enqueueVideo(due, output: .normal, epoch: 3), .backpressure)
+    backend.videoResult = .accepted
+    let future = try SyntheticSamples.video(at: .init(value: 1, timescale: 1))
+    XCTAssertEqual(output.enqueueVideo(future, output: .normal, epoch: 3), .accepted)
+    XCTAssertEqual(output.enqueueVideo(first, output: .normal, epoch: 3), .accepted)
+    output.setRate(1, at: clock)
+    backend.videoResult = .backpressure
+    XCTAssertEqual(output.enqueueVideo(due, output: .normal, epoch: 3), .backpressure)
+    backend.videoResult = .accepted
+    XCTAssertEqual(output.enqueueVideo(due, output: .normal, epoch: 3), .accepted)
+    XCTAssertEqual(backend.physicalFlushCount, flushes)
+  }
+
+  func testExplicitFlushForgetsThePreviousQueueEvenWithTheSameEpochAndSelection() async throws {
+    let (backend, output, first) = try await stuckOutput()
+    let clock = CMTime(value: 36, timescale: 1000)
+    let due = try SyntheticSamples.video(at: CMSampleBufferGetDuration(first))
+    for videoOnly in [true, false] {
+      if videoOnly {
+        inputAssertTrue(await output.flushVideo(keepingClock: true))
+      } else {
+        inputAssertTrue(await output.flush(at: .zero, epoch: 3))
+      }
+      output.setRate(1, at: clock)
+      let flushes = backend.physicalFlushCount
+      backend.videoResult = .backpressure
+      XCTAssertEqual(output.enqueueVideo(due, output: .normal, epoch: 3), .backpressure)
+      backend.videoResult = .accepted
+      XCTAssertEqual(output.enqueueVideo(first, output: .normal, epoch: 3), .accepted)
+      XCTAssertEqual(backend.physicalFlushCount, flushes)
+    }
+  }
+
   func testRendererThatStaysStuckIsFlushedOncePerClockInterval() async throws {
     let (backend, output, sample) = try await stuckOutput()
     backend.currentTime = .init(value: 10, timescale: 1)

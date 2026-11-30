@@ -44,6 +44,7 @@ struct PictureInPictureSeedResetStamp: Equatable, Sendable {
   var normalVideoReady: Bool { get }
   var pictureInPictureVideoState: VideoRendererState? { get }
   var currentTime: CMTime { get }
+  var clockIsRunning: Bool { get }
   var onEvent: (@OutputActor (OutputEvent) -> Void)? { get set }
   func setRate(_ rate: Double, at: CMTime)
   func enqueueVideo(_ sample: CMSampleBuffer, output: CaptionOutputID) -> EnqueueResult

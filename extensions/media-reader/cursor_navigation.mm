@@ -7,6 +7,7 @@
 #include <cmath>
 #include <compare>
 #include <limits>
+#include <numeric>
 
 namespace kirino::media_reader {
 bool valid_cursor_time(CMTime time) {
@@ -217,8 +218,35 @@ WindowLoad tail_window(ReadOperation &operation, const Window &head) {
       mmt ? 4 * mib
           : uint64_t(std::clamp(estimate_byte(operation, *head, TrackKind::video, 0).rate * seconds,
                                 128.0L * 1024, 4.0L * mib));
-  auto result = operation.load({.byte_offset = identity.length - std::min(bytes, identity.length),
-                                .read_through_end = true});
+  const auto read_tail = [&](uint64_t span) {
+    return operation.load({.byte_offset = identity.length - std::min(span, identity.length),
+                           .read_through_end = true});
+  };
+  if (identity.ts_hevc_pid) {
+    uint64_t too_short = 0;
+    std::optional<uint64_t> too_long;
+    bytes = std::min(bytes, identity.length);
+    for (;;) {
+      auto tail = read_tail(bytes);
+      if (tail.window || !retry_acquisition(operation, tail.error))
+        return tail;
+      NSString *reason = tail.error.userInfo[@"io.github.ci7lus.libkirino.media-reader.reason"];
+      // A short suffix can miss the last access point. A long suffix can
+      // exhaust the AU window before EOF. Keep both bounds for the next read.
+      if ([reason isEqualToString:@"invalid-data"] || [reason isEqualToString:@"unsupported"])
+        too_short = bytes;
+      else if ([reason isEqualToString:@"limit"])
+        too_long = bytes;
+      else
+        return tail;
+      const auto next = too_long ? std::midpoint(too_short, *too_long)
+                                 : bytes + std::min(bytes, identity.length - bytes);
+      if (next <= too_short || next == bytes)
+        return tail;
+      bytes = next;
+    }
+  }
+  auto result = read_tail(bytes);
   if (result.window || !retry_acquisition(operation, result.error))
     return result;
   NSString *reason = result.error.userInfo[@"io.github.ci7lus.libkirino.media-reader.reason"];
@@ -229,8 +257,7 @@ WindowLoad tail_window(ReadOperation &operation, const Window &head) {
     bytes /= 2;
   else
     return result;
-  return operation.load({.byte_offset = identity.length - std::min(bytes, identity.length),
-                         .read_through_end = true});
+  return read_tail(bytes);
 }
 
 WindowRequest request_at(ReadOperation &operation, const RecordingWindow &head, TrackKind kind,

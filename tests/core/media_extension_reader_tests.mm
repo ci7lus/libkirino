@@ -1495,6 +1495,18 @@ void test_hevc_gop_windows(NSData *bytes, int frames, CMTime period) {
   }
 }
 
+void test_hevc_tail(NSData *bytes) {
+  auto source = [[TestByteSource alloc] initWithBytes:bytes mode:ReadMode::inline_read];
+  auto readers = tracks(open(source));
+  auto video = last(readers[0]);
+  auto audio = last(readers[1]);
+  CHECK_EQ(CMTimeCompare(video.decodeTimeStamp, CMTimeMake(1164081, 90000)), 0);
+  CHECK_EQ(CMTimeCompare(audio.decodeTimeStamp, CMTimeMake(611 * 1024 - 1, 48000)), 0);
+  CHECK_EQ(step(video, 1), 0);
+  CHECK_EQ(step(audio, 1), 0);
+  CHECK_LE(source.bytesRead, bytes.length * 4);
+}
+
 void test_long_head(NSData *bytes) {
   auto source = [[TestByteSource alloc] initWithBytes:bytes mode:ReadMode::inline_read];
   auto reader = open(source);
@@ -2022,6 +2034,10 @@ int main(int argc, const char *argv[]) {
       CHECK(bytes.length > 4096);
       if (argc == 3) {
         const std::string_view codec(argv[2]);
+        if (codec == "hevc-tail") {
+          test_hevc_tail(bytes);
+          return 0;
+        }
         if (codec == "hevc-vbr-window") {
           test_hevc_gop_windows(bytes, 779, CMTimeMake(1001, 30000));
           return 0;

@@ -466,9 +466,9 @@ if(BUILD_TESTING)
     set(avc_window_fixture "${CMAKE_CURRENT_BINARY_DIR}/media-reader-avc-window.ts")
     add_test(NAME media_reader_fixture_avc_window
       COMMAND ffmpeg -nostdin -hide_banner -loglevel error
-        -f lavfi -i "testsrc2=size=320x180:rate=25:duration=6"
-        -f lavfi -i "sine=frequency=880:sample_rate=48000:duration=6"
-        -c:v libx264 -threads:v 1 -g 25 -bf 2 -sc_threshold 0 -c:a aac -profile:a aac_low -ac 2
+        -f lavfi -i "testsrc2=size=1280x720:rate=30000/1001"
+        -f lavfi -i "sine=frequency=620:sample_rate=48000"
+        -t 26 -c:v libx264 -threads:v 2 -preset veryfast -g 50 -c:a aac -profile:a aac_low -ac 2
         -map 0:v -map 1:a -f mpegts -y "${avc_window_fixture}")
     set_tests_properties(media_reader_fixture_avc_window PROPERTIES FIXTURES_SETUP media_reader_avc_window_input TIMEOUT 30)
     add_test(NAME media_extension_reader_avc_window

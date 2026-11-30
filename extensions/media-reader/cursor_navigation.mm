@@ -153,6 +153,11 @@ bool prefer_byte_seek(ReadOperation &operation, const RecordingWindow &head,
          estimate.rate >= 4 * mib;
 }
 
+bool prefer_ts_gop_replay(const RecordingIdentity &identity) {
+  const auto &video = identity.tracks[0];
+  return video.ts_pid && (video.codec == KIRINO_CODEC_H264 || video.codec == KIRINO_CODEC_HEVC);
+}
+
 bool supports_pcm_prefetch(const RecordingIdentity &identity) {
   return identity.outer == KIRINO_OUTER_TLV || identity.ts_hevc_pid.has_value();
 }
@@ -274,7 +279,7 @@ CursorMove seek(ReadOperation &operation, TrackKind kind, const Target &target, 
   const bool adts_restart = kind == TrackKind::audio && identity.adts_restart.has_value();
   const auto estimated = estimate_byte(operation, *head.window, kind, time);
   const bool byte_seek = prefer_byte_seek(operation, *head.window, estimated);
-  if (known_position && (byte_seek || identity.ts_hevc_pid)) {
+  if (known_position && (byte_seek || prefer_ts_gop_replay(identity))) {
     auto replay = operation.load(*known_position);
     if (replay.window) {
       if (auto found = local_seek(replay.window, kind, target, presentation); found.position.window)
@@ -387,9 +392,9 @@ std::optional<WindowRequest> replay_video_position(const CursorPosition &positio
     return {};
   WindowRequest request{.byte_offset = uint64_t(access->source_offset),
                         .target = WindowTarget{time, TrackKind::video, true, forward}};
-  // Reopen near the known HEVC access point. A full byte preroll at a low
+  // Reopen near the known access point. A full byte preroll at a low
   // bitrate can exhaust the AU limit before the cursor reaches this GOP.
-  if (position.window->identity->ts_hevc_pid)
+  if (prefer_ts_gop_replay(*position.window->identity))
     request.byte_preroll = 128 * 1024;
   if (position.window->identity->outer == KIRINO_OUTER_TLV) {
     // Keep a preceding GOP for recovery. Its observed byte distance can be
@@ -610,7 +615,7 @@ CursorMove adjacent(ReadOperation &operation, TrackKind kind, const CursorPositi
   const bool byte_seek = prefer_byte_seek(operation, *head.window, estimate);
   const auto &edge_sample = edge.track(kind).sample_block(edge.index);
   if (kind == TrackKind::video && forward &&
-      (head.window->identity->ts_hevc_pid ||
+      (prefer_ts_gop_replay(*head.window->identity) ||
        (presentation && (byte_seek || edge_sample.random_access || edge_sample.partial_sync)))) {
     // Use the preceding GOP to verify the picture before the edge.
     if (const auto request = replay_video_position(edge, forward, /*needs_overlap=*/true)) {

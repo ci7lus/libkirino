@@ -1423,10 +1423,10 @@ void test_avc_presentation_window(NSData *bytes) {
       [&](auto completion) { [reader loadFileInfoWithCompletionHandler:completion]; });
   CHECK(info && CMTIME_IS_NUMERIC(info.duration));
   auto cursor = at(tracks(reader)[0], kCMTimeZero);
-  for (int64_t frame = 0; frame < 150; ++frame) {
-    const auto expected = CMTimeAdd(CMTimeMake(1024, 48000), CMTimeMake(frame, 25));
+  for (int64_t frame = 0; frame < 779; ++frame) {
+    const auto expected = CMTimeAdd(CMTimeMake(1024, 48000), CMTimeMake(frame * 1001, 30000));
     CHECK_EQ(CMTimeCompare(cursor.presentationTimeStamp, expected), 0);
-    CHECK_EQ(step(cursor, 1, true), frame < 149 ? 1 : 0);
+    CHECK_EQ(step(cursor, 1, true), frame < 778 ? 1 : 0);
   }
 }
 

@@ -2202,15 +2202,18 @@ struct KirinoAppleWorker {
         return KIRINO_OK;
       if (drained(KIRINO_MEDIA_AUDIO) && drained(KIRINO_MEDIA_VIDEO) && terminal != KIRINO_AGAIN)
         return terminal;
-      const bool need_audio = demand.audio && (!audio || !audio->ready) &&
-                              (audio || audio_result.state == KIRINO_SELECTION_AVAILABLE);
-      const bool need_video = demand.video &&
-                              (!video || (!video->ready && !video->scale_pending)) &&
-                              (video || video_result.state == KIRINO_SELECTION_AVAILABLE);
-      if (!need_audio && !need_video)
-        return KIRINO_AGAIN;
       if (progress)
         continue;
+      const bool need_audio = demand.audio &&
+                              (!audio || (!audio->ready && audio->packets.empty())) &&
+                              (audio || audio_result.state == KIRINO_SELECTION_AVAILABLE);
+      const bool need_video =
+          demand.video &&
+          (!video || (!video->ready && video->packets.empty() && !video->scale_pending &&
+                      !video->conversion_pending && !pending_pixel)) &&
+          (video || video_result.state == KIRINO_SELECTION_AVAILABLE);
+      if (!need_audio && !need_video)
+        return KIRINO_AGAIN;
       if (terminal == KIRINO_AGAIN) {
         KirinoPacket *raw = nullptr;
         admission_limit = {};

@@ -668,14 +668,17 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     }
   }
 
-  // While decoded 8K output waits for the clock, audio is read about 2.7 s
-  // ahead and compressed video queues behind it. At this recording's
-  // ~73 Mbit/s that backlog must not reset the video decoder.
+  // Model an audio renderer accepting about one second ahead of the clock,
+  // plus about 2.7 s of staged audio. At this recording's ~73 Mbit/s, the
+  // resulting compressed video backlog must not reset the video decoder.
   func testBS8KCompressedVideoBacklogKeepsTheDecoder() async throws {
     let url = fixture.deletingLastPathComponent().appendingPathComponent("bs8k-multichannel.mmts")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "8K fixture missing")
     let backend = await FakeOutput()
-    await OutputActor.run { backend.autoComplete = true }
+    await OutputActor.run {
+      backend.autoComplete = true
+      backend.maximumAudioLead = CMTime(seconds: 1, preferredTimescale: 90000)
+    }
     let session = await PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
     _ = try await session.prepare(PlaybackSourceContext(.file(url)))

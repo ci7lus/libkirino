@@ -184,6 +184,7 @@ import IOSurface
   private(set) var audioPTS: [CMTime] = []
   private(set) var mediaKinds: [PlaybackTrack.Kind] = []
   var audioResult = EnqueueResult.accepted
+  var maximumAudioLead: CMTime?
   var pictureInPictureVideoState: VideoRendererState? {
     if pipRequiresFlush { return .requiresFlush }
     return pipVideoResult == .failed
@@ -241,6 +242,13 @@ import IOSurface
     return videoResult
   }
   func enqueueAudio(_ sample: CMSampleBuffer) -> EnqueueResult {
+    if let maximumAudioLead,
+      CMTimeCompare(
+        CMSampleBufferGetPresentationTimeStamp(sample),
+        CMTimeAdd(currentTime, maximumAudioLead)) > 0
+    {
+      return .backpressure
+    }
     if audioResult == .accepted {
       onAudioSample?(sample)
       audioPTS.append(CMSampleBufferGetPresentationTimeStamp(sample))

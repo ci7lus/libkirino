@@ -114,7 +114,8 @@ void ClockJournal::configure() {
     pcr = pmt.pcr_pid;
     for (const auto &component : pmt.components) {
       // Section data has no PES timestamps or A/V continuity to observe.
-      if (component.stream_type == 0x0d)
+      const auto type = component.stream_type;
+      if (type == 0x05 || type == 0x0d || type == 0x13)
         continue;
       if (std::any_of(next.begin(), next.begin() + count,
                       [&](const auto &track) { return track.pid == component.elementary_pid; }))
@@ -136,7 +137,6 @@ void ClockJournal::configure() {
         retire();
         return;
       }
-      const auto type = component.stream_type;
       const bool media = type == 1 || type == 2 || type == 0x1b || type == 0x24 || type == 3 ||
                          type == 4 || type == 0x0f || type == 0x11;
       next[count++] = {component.elementary_pid, id, media};

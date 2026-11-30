@@ -127,14 +127,14 @@ static void late_tot_resolves_without_duration() {
   CHECK(!degraded.lower_utc.valid && !degraded.upper_utc.valid);
 }
 
-static void section_data_faults_do_not_invalidate_recording_start() {
+static void section_data_faults_do_not_invalidate_recording_start(uint8_t section_type) {
   for (int fault = 0; fault < 4; ++fault) {
     auto a = analysis_clock();
     Stream s;
     s.add(0, pat());
     s.add(0x100, section(2, 100, 0, 0, 0,
-                         {0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, 0, 0x0d,
-                          0xe1, 3, 0xf0, 0}));
+                         {0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, 0,
+                          section_type, 0xe1, 3, 0xf0, 0}));
     s.pcr(900000);
     s.pes(904500);
     if (fault == 0) {
@@ -164,12 +164,12 @@ static void section_data_faults_do_not_invalidate_recording_start() {
   }
 }
 
-static void section_data_pcr_pid_still_invalidates_recording_start() {
+static void section_data_pcr_pid_still_invalidates_recording_start(uint8_t section_type) {
   auto a = analysis_clock();
   Stream s;
   s.add(0, pat());
   s.add(0x100, section(2, 100, 0, 0, 0,
-                       {0xe1, 3, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0x0d, 0xe1, 3, 0xf0, 0}));
+                       {0xe1, 3, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, section_type, 0xe1, 3, 0xf0, 0}));
   s.pcr(900000, 0, false, 0x103);
   s.pes(904500);
   s.pcr(909000, 0, true, 0x103);
@@ -1110,8 +1110,10 @@ static void assumed_without_timestamp_cycle_estimates_exactly() {
 }
 
 int main() {
-  section_data_faults_do_not_invalidate_recording_start();
-  section_data_pcr_pid_still_invalidates_recording_start();
+  for (uint8_t type : {0x05, 0x0d, 0x13}) {
+    section_data_faults_do_not_invalidate_recording_start(type);
+    section_data_pcr_pid_still_invalidates_recording_start(type);
+  }
   utc_anchor_width_sets_bounds();
   assumed_without_timestamp_cycle_rejects_negative();
   assumed_without_timestamp_cycle_estimates_exactly();

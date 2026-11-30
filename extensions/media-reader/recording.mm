@@ -1349,6 +1349,16 @@ struct RecordingBuilder {
         if (continue_video && selected_aus < sample_target &&
             (target->stop_at_video_target || read_bytes >= byte_target)) {
           const auto right = video.samples_.back().decode;
+          // A high-bitrate GOP can fill the byte window before the next
+          // access point. Keep it in one read while the caller has room.
+          if (read_bytes < target->gop_read_limit &&
+              std::ranges::none_of(
+                  video.samples_,
+                  [&](const Sample &sample) {
+                    return (sample.random_access || sample.partial_sync) &&
+                           CMTimeCompare(sample.decode, absolute) > 0;
+                  }))
+            return false;
           if (!target->presentation)
             return CMTimeCompare(absolute, right) < 0;
           // A future decoded sample can still precede any PTS at or after this DTS.

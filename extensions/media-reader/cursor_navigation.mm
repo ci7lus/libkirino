@@ -325,21 +325,29 @@ CursorMove seek(ReadOperation &operation, TrackKind kind, const Target &target, 
         return found;
   }
 
-  long double lead = byte_seek ? 0.42L : 0.85L;
+  // TS timestamp acquisition can start at the next access point. Include
+  // a preceding GOP and read until the requested picture is settled.
+  const bool ts_video = kind == TrackKind::video && prefer_ts_gop_replay(identity);
+  long double lead = byte_seek ? 0.42L : ts_video ? 3.1L : 0.85L;
   NSError *failure = nil;
-  std::optional<uint64_t> retry_offset;
+  std::optional<uint64_t> retry_offset, retry_preroll;
   for (int attempt = 0; attempt < 3; ++attempt) {
     auto request = request_at(operation, *head.window, kind, presentation, target, lead);
     if (retry_offset) {
       request.byte_offset = retry_offset;
       request.presentation_time.reset();
+      request.byte_preroll = retry_preroll;
       retry_offset.reset();
+      retry_preroll.reset();
+    }
+    if (ts_video && request.presentation_time && request.presentation_time->value == 0) {
+      request.presentation_time.reset();
+      request.byte_offset = 0;
     }
     const bool positioned_by_byte = request.byte_offset.has_value();
     request.target->include_next_video_sample = include_next_video_sample;
-    request.target->stop_at_video_target = kind == TrackKind::video &&
-                                           (positioned_by_byte || prefer_ts_gop_replay(identity)) &&
-                                           attempt > 0;
+    request.target->stop_at_video_target =
+        positioned_by_byte ? kind == TrackKind::video && attempt > 0 : ts_video;
     if (kind == TrackKind::audio)
       request.target->pcm_through = request.target->time;
     auto window = operation.load(request);
@@ -365,11 +373,10 @@ CursorMove seek(ReadOperation &operation, TrackKind kind, const Target &target, 
     if (starts_late) {
       // A timestamp seek can repeatedly land on the same access point.
       // Reacquire the preceding GOP within the TS recovery allowance.
-      if (kind == TrackKind::video && !positioned_by_byte && prefer_ts_gop_replay(identity) &&
-          track.samples().front().source_offset >= 0) {
+      if (ts_video && !positioned_by_byte && track.samples().front().source_offset >= 0) {
         const auto offset = uint64_t(track.samples().front().source_offset);
-        if (operation.bytes_read() >= max_ts_recovery_bytes)
-          retry_offset = offset - std::min(offset, max_ts_recovery_bytes);
+        if (attempt > 0 || operation.remaining_read_bytes() < operation.bytes_read())
+          retry_offset = offset;
         else
           lead += 3.0L;
       }
@@ -378,6 +385,18 @@ CursorMove seek(ReadOperation &operation, TrackKind kind, const Target &target, 
         operation.extend_read_budget();
       lead += std::clamp(first.seconds() - time + 0.2L, adts_restart ? 1.0L : 0.4L, 3.0L);
     } else {
+      if (ts_video) {
+        // Advance from a later access point in a window that ended early.
+        const auto samples = track.samples().subspan(1);
+        const auto key = std::find_if(samples.rbegin(), samples.rend(), [&](const Sample &picture) {
+          return (picture.random_access || picture.partial_sync) && picture.source_offset >= 0 &&
+                 target.compare(picture.presentation) >= 0;
+        });
+        if (key != samples.rend()) {
+          retry_offset = uint64_t(key->source_offset);
+          retry_preroll = ts_replay_preroll;
+        }
+      }
       lead = std::max(positioned_by_byte ? -0.45L : 0.0L, lead - 0.4L);
     }
   }
@@ -684,6 +703,12 @@ CursorMove adjacent(ReadOperation &operation, TrackKind kind, const CursorPositi
                                      .byte_preroll = ts_replay_preroll};
   }
   while (replay_request) {
+    if (kind == TrackKind::video && head.window->identity->ts_hevc_pid &&
+        !replay_request->target->stop_at_video_target) {
+      const auto budget =
+          std::min(operation.remaining_read_bytes(), size_t(max_recording_read_bytes));
+      replay_request->target->gop_read_limit = budget - std::min(budget, size_t(mib));
+    }
     auto replay = operation.load(*replay_request);
     if (replay.window) {
       if (auto mapped = adjacent_in_window(replay.window, edge, kind, presentation, forward);

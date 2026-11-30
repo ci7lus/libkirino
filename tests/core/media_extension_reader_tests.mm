@@ -1495,6 +1495,21 @@ void test_hevc_gop_windows(NSData *bytes, int frames, CMTime period) {
   }
 }
 
+void test_hevc_vbr_seeks(NSData *bytes) {
+  for (int frame : {66, 425, 480, 538}) {
+    auto source = [[TestByteSource alloc] initWithBytes:bytes mode:ReadMode::inline_read];
+    auto video = tracks(open(source))[0];
+    const auto expected = CMTimeAdd(CMTimeMake(1024, 48000), CMTimeMake(frame * 1001, 30000));
+    const auto requested = CMTimeAdd(expected, CMTimeMake(1, 1000));
+    auto cursor = at(video, requested);
+    CHECK_EQ(CMTimeCompare(cursor.presentationTimeStamp, expected), 0);
+    CHECK_EQ(step(cursor, 1, true), 1);
+    CHECK_EQ(
+        CMTimeCompare(cursor.presentationTimeStamp, CMTimeAdd(expected, CMTimeMake(1001, 30000))),
+        0);
+  }
+}
+
 void test_hevc_tail(NSData *bytes) {
   auto source = [[TestByteSource alloc] initWithBytes:bytes mode:ReadMode::inline_read];
   auto readers = tracks(open(source));
@@ -2034,12 +2049,17 @@ int main(int argc, const char *argv[]) {
       CHECK(bytes.length > 4096);
       if (argc == 3) {
         const std::string_view codec(argv[2]);
+        if (codec == "hevc-burst") {
+          test_hevc_gop_windows(bytes, 270, CMTimeMake(1001, 30000));
+          return 0;
+        }
         if (codec == "hevc-tail") {
           test_hevc_tail(bytes);
           return 0;
         }
         if (codec == "hevc-vbr-window") {
           test_hevc_gop_windows(bytes, 779, CMTimeMake(1001, 30000));
+          test_hevc_vbr_seeks(bytes);
           return 0;
         }
         if (codec == "hevc-window") {

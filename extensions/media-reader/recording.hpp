@@ -168,6 +168,7 @@ struct WindowTarget {
   bool stop_at_pcm_target = false;
   std::optional<PCMFrameTarget> pcm_frames = std::nullopt;
   bool stop_at_video_target = false;
+  size_t gop_read_limit = 0;
 };
 
 struct WindowRequest {

@@ -486,30 +486,22 @@ if(BUILD_TESTING)
     add_test(NAME media_extension_reader_hevc_window
       COMMAND media_extension_reader_tests "${hevc_window_fixture}" hevc-window)
     set_tests_properties(media_extension_reader_hevc_window PROPERTIES FIXTURES_REQUIRED media_reader_hevc_window_input TIMEOUT 30)
-    set(hevc_vbr_fixture "${CMAKE_CURRENT_BINARY_DIR}/media-reader-hevc-vbr.ts")
-    add_test(NAME media_reader_fixture_hevc_vbr
-      COMMAND ffmpeg -nostdin -hide_banner -loglevel error
-        -f lavfi -i "testsrc2=size=640x360:rate=30000/1001" -f lavfi -i "sine=frequency=700:sample_rate=48000"
-        -t 26 -vf "drawbox=w=iw:h=ih:t=fill:color=black:enable='between(t,3,11)+between(t,20,22)',noise=alls=55:allf=t:enable='between(t,14,17)'"
-        -c:v libx265 -threads:v 1 -preset veryfast -crf 21
-        -x265-params "keyint=90:min-keyint=90:scenecut=0:pools=1:frame-threads=1:log-level=error"
-        -pix_fmt yuv420p -c:a aac -ac 2 -f mpegts -y "${hevc_vbr_fixture}")
-    set_tests_properties(media_reader_fixture_hevc_vbr PROPERTIES FIXTURES_SETUP media_reader_hevc_vbr_input TIMEOUT 60)
-    add_test(NAME media_extension_reader_hevc_vbr
-      COMMAND media_extension_reader_tests "${hevc_vbr_fixture}" hevc-vbr-window)
-    set_tests_properties(media_extension_reader_hevc_vbr PROPERTIES FIXTURES_REQUIRED media_reader_hevc_vbr_input TIMEOUT 30)
-    set(hevc_tail_fixture "${CMAKE_CURRENT_BINARY_DIR}/media-reader-hevc-tail.ts")
-    add_test(NAME media_reader_fixture_hevc_tail
-      COMMAND ffmpeg -nostdin -hide_banner -loglevel error
-        -f lavfi -i "testsrc2=size=320x180:rate=30000/1001" -f lavfi -i "sine=frequency=700:sample_rate=48000"
-        -t 13 -vf "drawbox=w=iw:h=ih:t=fill:color=black:enable='between(t,3,11)'"
-        -c:v libx265 -threads:v 1 -preset veryfast -crf 23
-        -x265-params "keyint=150:min-keyint=150:scenecut=0:pools=1:frame-threads=1:log-level=error"
-        -pix_fmt yuv420p -c:a aac -ac 2 -f mpegts -y "${hevc_tail_fixture}")
-    set_tests_properties(media_reader_fixture_hevc_tail PROPERTIES FIXTURES_SETUP media_reader_hevc_tail_input TIMEOUT 30)
-    add_test(NAME media_extension_reader_hevc_tail
-      COMMAND media_extension_reader_tests "${hevc_tail_fixture}" hevc-tail)
-    set_tests_properties(media_extension_reader_hevc_tail PROPERTIES FIXTURES_REQUIRED media_reader_hevc_tail_input TIMEOUT 30)
+    function(add_hevc_gop_test name mode size seconds gop quality filter)
+      set(fixture "${CMAKE_CURRENT_BINARY_DIR}/media-reader-hevc-${name}.ts")
+      add_test(NAME media_reader_fixture_hevc_${name}
+        COMMAND ffmpeg -nostdin -hide_banner -loglevel error
+          -f lavfi -i "testsrc2=size=${size}:rate=30000/1001" -f lavfi -i "sine=frequency=700:sample_rate=48000"
+          -t "${seconds}" -vf "${filter}" -c:v libx265 -threads:v 1 -preset veryfast -crf "${quality}"
+          -x265-params "keyint=${gop}:min-keyint=${gop}:scenecut=0:pools=1:frame-threads=1:log-level=error"
+          -pix_fmt yuv420p -c:a aac -ac 2 -f mpegts -y "${fixture}")
+      set_tests_properties(media_reader_fixture_hevc_${name} PROPERTIES FIXTURES_SETUP media_reader_hevc_${name}_input TIMEOUT 60)
+      add_test(NAME media_extension_reader_hevc_${name} COMMAND media_extension_reader_tests "${fixture}" "${mode}")
+      set_tests_properties(media_extension_reader_hevc_${name} PROPERTIES FIXTURES_REQUIRED media_reader_hevc_${name}_input TIMEOUT 30)
+    endfunction()
+    add_hevc_gop_test(vbr hevc-vbr-window 640x360 26 90 21
+      "drawbox=w=iw:h=ih:t=fill:color=black:enable='between(t,3,11)+between(t,20,22)',noise=alls=55:allf=t:enable='between(t,14,17)'")
+    add_hevc_gop_test(tail hevc-tail 320x180 13 150 23 "drawbox=w=iw:h=ih:t=fill:color=black:enable='between(t,3,11)'")
+    add_hevc_gop_test(burst hevc-burst 960x540 9 120 17 "noise=alls=55:allf=t:enable='between(t,2,6.5)'")
     set(pcm_preroll_fixture "${CMAKE_CURRENT_BINARY_DIR}/media-reader-pcm-preroll.ts")
     add_test(NAME media_reader_fixture_pcm_preroll
       COMMAND ffmpeg -nostdin -hide_banner -loglevel error

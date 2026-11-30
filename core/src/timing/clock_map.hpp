@@ -96,6 +96,7 @@ struct KirinoClockEvidence : std::enable_shared_from_this<KirinoClockEvidence> {
 
 struct KirinoClockSnapshot {
   kirino::timing::ClockReservation reservation;
+  std::unique_ptr<kirino::analysis::Reservation> handle_reservation;
   std::atomic<size_t> refs{1};
   KirinoClockSnapshotView view{};
   std::vector<kirino::timing::IntervalState> states;

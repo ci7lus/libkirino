@@ -676,6 +676,121 @@ static void snapshot_slot_limit_preserves_clock_history() {
   }
 }
 
+static void continuous_clock_snapshot_survives_history_pressure() {
+  KirinoAnalysisConfig config{};
+  config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  config.observe_clock = true;
+  auto a = analysis(&config);
+  Stream initial;
+  initial.headers();
+  feed(a.get(), initial);
+  auto offset = initial.bytes.size();
+  auto counters = initial.cc;
+  Clock original(nullptr, kirino_clock_snapshot_release);
+  Clock current(nullptr, kirino_clock_snapshot_release);
+  for (unsigned i = 0; i < 8000; ++i) {
+    Stream next;
+    next.cc = counters;
+    next.pcr(900000 + i * 3000);
+    const auto packet_offset = offset + next.pes(900000 + i * 3000);
+    next.pcr(903000 + i * 3000);
+    feed(a.get(), next, offset);
+    offset += next.bytes.size();
+    counters = next.cc;
+    if (i % 10 != 0)
+      continue;
+    auto point = a->ts()->clocks->packet_evidence(packet_offset, 0x101, 900000 + i * 3000);
+    CHECK(point);
+    auto replacement = snapshot_clock(a.get());
+    const auto &view = *kirino_clock_snapshot_view(replacement.get());
+    CHECK_GT(view.point_count, 0u);
+    CHECK_EQ(view.points[view.point_count - 1].stamp.evidence, point.get());
+    if (!original)
+      original = std::move(replacement);
+    else
+      current = std::move(replacement);
+    const auto &old = *kirino_clock_snapshot_view(original.get());
+    CHECK_EQ(old.point_count, 1u);
+    CHECK_EQ(old.points[0].stamp.evidence->ts().raw_pts, 900000u);
+    KirinoAnalysisProgress usage{};
+    CHECK_EQ(kirino_analysis_progress(a.get(), &usage), KIRINO_OK);
+    CHECK_LE(usage.retained_parsed_bytes, 4u * 1024 * 1024);
+  }
+}
+
+static void clock_snapshot_slot_limit_preserves_history() {
+  for (auto mode : {KIRINO_ANALYSIS_FINITE, KIRINO_ANALYSIS_CONTINUOUS}) {
+    KirinoAnalysisConfig config{};
+    config.mode = mode;
+    config.observe_clock = true;
+    config.max_snapshots = 1;
+    auto a = analysis(&config);
+    Stream stream;
+    stream.headers();
+    stream.pcr(900000);
+    const auto first = stream.pes(900000);
+    stream.pcr(903000);
+    feed(a.get(), stream);
+    auto retained = snapshot_clock(a.get());
+    Stream next;
+    next.cc = stream.cc;
+    next.pes(903000);
+    next.pcr(906000);
+    feed(a.get(), next, stream.bytes.size());
+    auto point = a->ts()->clocks->packet_evidence(first, 0x101, 900000);
+    CHECK(point);
+    const auto revision = a->ts()->clocks->current_revision();
+    KirinoClockSnapshot *excess = nullptr;
+    CHECK_EQ(kirino_analysis_clock_snapshot(a.get(), &excess), KIRINO_LIMIT);
+    CHECK(!excess);
+    CHECK_EQ(a->ts()->clocks->current_revision(), revision);
+    CHECK_EQ(a->ts()->clocks->packet_evidence(first, 0x101, 900000), point);
+    retained.reset();
+    auto replacement = snapshot_clock(a.get());
+    CHECK_EQ(kirino_clock_snapshot_view(replacement.get())->point_count, 2u);
+  }
+}
+
+static void finite_clock_snapshot_pressure_does_not_discard_history() {
+  KirinoAnalysisConfig config{};
+  config.mode = KIRINO_ANALYSIS_FINITE;
+  config.observe_clock = true;
+  auto a = analysis(&config);
+  Stream initial;
+  initial.headers();
+  feed(a.get(), initial);
+  auto offset = initial.bytes.size();
+  auto counters = initial.cc;
+  Clock current(nullptr, kirino_clock_snapshot_release);
+  for (unsigned i = 0; i < 8000; ++i) {
+    Stream next;
+    next.cc = counters;
+    next.pcr(900000 + i * 3000);
+    const auto packet_offset = offset + next.pes(900000 + i * 3000);
+    next.pcr(903000 + i * 3000);
+    feed(a.get(), next, offset);
+    offset += next.bytes.size();
+    counters = next.cc;
+    if (i % 10 != 0)
+      continue;
+    const auto revision = a->ts()->clocks->current_revision();
+    auto point = a->ts()->clocks->packet_evidence(packet_offset, 0x101, 900000 + i * 3000);
+    CHECK(point);
+    KirinoClockSnapshot *replacement = nullptr;
+    const auto status = kirino_analysis_clock_snapshot(a.get(), &replacement);
+    if (status == KIRINO_LIMIT) {
+      CHECK(!replacement);
+      CHECK_EQ(a->ts()->clocks->current_revision(), revision);
+      CHECK_EQ(a->ts()->clocks->packet_evidence(packet_offset, 0x101, 900000 + i * 3000), point);
+      CHECK_EQ(kirino_clock_snapshot_view(current.get())->point_count, i - 9);
+      return;
+    }
+    CHECK_EQ(status, KIRINO_OK);
+    current.reset(replacement);
+  }
+  CHECK(false);
+}
+
 static void evicted_utc_evidence_cannot_keep_an_old_point_known() {
   KirinoAnalysisConfig config{};
   config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
@@ -845,11 +960,14 @@ int main() {
     histories_and_shared_snapshot_storage_are_bounded();
     continuous_si_publication_survives_clock_history_pressure();
     snapshot_slot_limit_preserves_clock_history();
+    continuous_clock_snapshot_survives_history_pressure();
+    clock_snapshot_slot_limit_preserves_history();
+    finite_clock_snapshot_pressure_does_not_discard_history();
     evicted_utc_evidence_cannot_keep_an_old_point_known();
     exact_half_wrap_pts_has_no_unique_clock_domain();
     interval_and_pf_caps_preserve_owned_old_values();
     resource_start_utc_needs_an_observed_origin_clock();
-    std::cout << "clock_map: 26/26 passed\n";
+    std::cout << "clock_map: 29/29 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

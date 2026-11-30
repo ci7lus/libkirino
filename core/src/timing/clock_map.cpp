@@ -611,47 +611,60 @@ KirinoClockSnapshot *ClockJournal::snapshot() {
     kirino_clock_snapshot_retain(cache.get());
     return cache.get();
   }
-  count_work(Work::clock_snapshot);
-  auto out = std::make_unique<KirinoClockSnapshot>();
-  out->budget = analysis.budget;
-  out->states.reserve(intervals.size());
-  out->intervals.reserve(intervals.size());
-  out->anchors.reserve(anchors.size());
-  out->points.reserve(points.size());
-  out->evidence.reserve(points.size());
-  for (const auto &i : intervals) {
-    out->states.push_back(i.state);
-    out->intervals.push_back(i.state.view);
+  auto handle =
+      std::make_unique<Reservation>(analysis.budget, Usage{0, 0, sizeof(Reservation) + 64, 1});
+  for (;;) {
+    try {
+      count_work(Work::clock_snapshot);
+      auto out = std::make_unique<KirinoClockSnapshot>();
+      out->budget = analysis.budget;
+      out->states.reserve(intervals.size());
+      out->intervals.reserve(intervals.size());
+      out->anchors.reserve(anchors.size());
+      out->points.reserve(points.size());
+      out->evidence.reserve(points.size());
+      for (const auto &i : intervals) {
+        out->states.push_back(i.state);
+        out->intervals.push_back(i.state.view);
+      }
+      for (const auto &a : anchors)
+        out->anchors.push_back(a->view);
+      for (const auto &p : points) {
+        out->evidence.push_back(p);
+        auto interval = std::find_if(out->states.begin(), out->states.end(), [&](const auto &i) {
+          return i.view.id == p->point.interval_id;
+        });
+        out->points.push_back(
+            project_clock(*p, interval == out->states.end() ? nullptr : &*interval));
+      }
+      auto bytes = sizeof(KirinoClockSnapshot) + 64 +
+                   out->states.capacity() * sizeof(IntervalState) +
+                   out->intervals.capacity() * sizeof(KirinoClockIntervalView) +
+                   out->anchors.capacity() * sizeof(KirinoClockAnchorView) +
+                   out->points.capacity() * sizeof(KirinoClockPointView) +
+                   out->evidence.capacity() * sizeof(out->evidence[0]);
+      out->reservation = std::make_unique<Reservation>(analysis.budget, Usage{0, bytes, bytes, 0});
+      auto &v = out->view;
+      v.observation = analysis.summary.observation;
+      v.recording_origin = analysis.recording_origin.view();
+      v.revision = revision;
+      v.acquisition = acquisition();
+      v.origin_observed = origin;
+      v.intervals = out->intervals.data();
+      v.interval_count = out->intervals.size();
+      v.anchors = out->anchors.data();
+      v.anchor_count = out->anchors.size();
+      v.points = out->points.data();
+      v.point_count = out->points.size();
+      out->handle_reservation = std::move(handle);
+      cache.reset(out.release());
+      kirino_clock_snapshot_retain(cache.get());
+      return cache.get();
+    } catch (const Limit &) {
+      if (!reclaim_points())
+        throw;
+    }
   }
-  for (const auto &a : anchors)
-    out->anchors.push_back(a->view);
-  for (const auto &p : points) {
-    out->evidence.push_back(p);
-    auto interval = std::find_if(out->states.begin(), out->states.end(),
-                                 [&](const auto &i) { return i.view.id == p->point.interval_id; });
-    out->points.push_back(project_clock(*p, interval == out->states.end() ? nullptr : &*interval));
-  }
-  auto bytes = sizeof(KirinoClockSnapshot) + 64 + out->states.capacity() * sizeof(IntervalState) +
-               out->intervals.capacity() * sizeof(KirinoClockIntervalView) +
-               out->anchors.capacity() * sizeof(KirinoClockAnchorView) +
-               out->points.capacity() * sizeof(KirinoClockPointView) +
-               out->evidence.capacity() * sizeof(out->evidence[0]);
-  out->reservation = std::make_unique<Reservation>(analysis.budget, Usage{0, bytes, bytes, 1});
-  auto &v = out->view;
-  v.observation = analysis.summary.observation;
-  v.recording_origin = analysis.recording_origin.view();
-  v.revision = revision;
-  v.acquisition = acquisition();
-  v.origin_observed = origin;
-  v.intervals = out->intervals.data();
-  v.interval_count = out->intervals.size();
-  v.anchors = out->anchors.data();
-  v.anchor_count = out->anchors.size();
-  v.points = out->points.data();
-  v.point_count = out->points.size();
-  cache.reset(out.release());
-  kirino_clock_snapshot_retain(cache.get());
-  return cache.get();
 }
 
 KirinoClockPublication *ClockJournal::publication() {

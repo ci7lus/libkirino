@@ -151,6 +151,25 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(surface, Self.surface(frame.sample))
   }
 
+  func testUnconfirmedReplacementCannotFreezeDisplayedImage() async throws {
+    let frame = try Self.frame(value: 40, pts: 1)
+    let unrelated = try Self.frame(value: 180, pts: 2)
+    let unrelatedSurface = try XCTUnwrap(Self.surface(unrelated.sample))
+    for replacement in [DisplayReplacementResult.retained(surfaceID: unrelatedSurface), .failed] {
+      let (output, backend) = await Self.output(displaying: frame)
+      await OutputActor.run { backend.replacementResult = replacement }
+      let mailbox = await captions()
+      let result = await output.freezeDisplayed(
+        scope: scope, candidates: [frame], captions: mailbox,
+        captionScope: captionScope, maxBytes: 1 << 20)
+      guard case .unavailable(.rendererFailed) = result else {
+        return XCTFail("unconfirmed replacement became a frozen presentation")
+      }
+      let frozen = await output.frozenVideo
+      XCTAssertNil(frozen)
+    }
+  }
+
   func testCopyPreservesYUVFormatsAndColourMetadata() async throws {
     for format in [
       kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
@@ -285,6 +304,62 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
   }
 
   #if os(macOS)
+    @MainActor func testHiddenRendererKeepsFrozenPresentation() async throws {
+      let surface = VideoSurface()
+      let window = NSWindow(
+        contentRect: NSRect(x: 100, y: 100, width: 320, height: 240),
+        styleMask: [.titled], backing: .buffered, defer: false)
+      window.level = .floating
+      window.contentView!.wantsLayer = true
+      window.contentView!.layer!.addSublayer(surface.layer)
+      surface.layer.frame = window.contentView!.bounds
+      defer { window.orderOut(nil) }
+      window.orderFrontRegardless()
+
+      let frame = try Self.frame(value: 53, pts: 1)
+      let original = try XCTUnwrap(Self.surface(frame.sample))
+      let output = await AppleOutput(video: surface.renderer)
+      inputAssertTrue(await output.flush(at: .zero, epoch: 3))
+      inputAssertEqual(
+        await output.enqueueVideo(frame.sample, output: .normal, epoch: 3), .accepted)
+      await output.setRate(1, at: CMTime(value: 1, timescale: 1))
+      var observed = await output.observePresentation(output: .normal)
+      let displayDeadline = ContinuousClock.now + .seconds(2)
+      while observed.surfaceID != original, ContinuousClock.now < displayDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+        observed = await output.observePresentation(output: .normal)
+      }
+      XCTAssertEqual(observed.surfaceID, original)
+      await output.setRate(0, at: .invalid)
+      window.orderOut(nil)
+      let occlusionDeadline = ContinuousClock.now + .seconds(2)
+      while window.occlusionState.contains(.visible), ContinuousClock.now < occlusionDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      XCTAssertFalse(window.occlusionState.contains(.visible))
+      try await Task.sleep(for: .seconds(2))
+
+      let mailbox = await captions()
+      let result = await output.freezeDisplayed(
+        scope: scope, candidates: [frame], captions: mailbox,
+        captionScope: captionScope, maxBytes: 1 << 20)
+      guard case .available(let frozen) = result else {
+        return XCTFail("occlusion discarded the displayed frame: \(result)")
+      }
+      XCTAssertEqual(frozen.identity.pts.value, 1)
+      XCTAssertEqual(Self.luma(frozen.sample), 53)
+      let copied = try XCTUnwrap(Self.surface(frozen.sample))
+      XCTAssertNotEqual(copied, original)
+      window.orderFrontRegardless()
+      let replacementDeadline = ContinuousClock.now + .seconds(2)
+      repeat {
+        observed = await output.observePresentation(output: .normal)
+        if observed.surfaceID == copied { break }
+        try await Task.sleep(for: .milliseconds(10))
+      } while ContinuousClock.now < replacementDeadline
+      XCTAssertEqual(observed.surfaceID, copied)
+    }
+
     @MainActor func testVisibleRendererPreservesAAndReleasesItsOriginalSurface() async throws {
       let surface = VideoSurface()
       let window = NSWindow(

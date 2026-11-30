@@ -427,7 +427,7 @@ struct DisplayedFrameReuse {
     audioFormatTransition = nil
     audio.flush()
   }
-  func replaceDisplayed(with sample: CMSampleBuffer) async -> Bool {
+  func replaceDisplayed(with sample: CMSampleBuffer) async -> DisplayReplacementResult {
     displayed[.normal] = nil
     flushAudio()
     let gate = FlushCompletion()
@@ -436,7 +436,7 @@ struct DisplayedFrameReuse {
         video.flush(removingDisplayedImage: false, completionHandler: { done(true) })
       })
     else {
-      return false
+      return .failed
     }
     displayed[.normal] = nil
     guard
@@ -444,18 +444,20 @@ struct DisplayedFrameReuse {
         CVPixelBufferGetIOSurface($0)?.takeUnretainedValue()
       })
     else {
-      return false
+      return .failed
     }
     video.enqueue(sample)
     let deadline = ContinuousClock.now + .seconds(1)
     while ContinuousClock.now < deadline {
       if observePresentation(output: .normal).surfaceID == IOSurfaceGetID(expected) {
-        return true
+        return .displayed
       }
-      if video.status == .failed { return false }
+      if video.status == .failed { return .failed }
       try? await Task.sleep(for: .milliseconds(1))
     }
-    return false
+    let observed = observePresentation(output: .normal)
+    guard !observed.failed, let surfaceID = observed.surfaceID else { return .failed }
+    return .retained(surfaceID: surfaceID)
   }
   private var observationRevision: UInt64 = 0
   private var displayed: [CaptionOutputID: DisplayedFrameReuse] = [:]

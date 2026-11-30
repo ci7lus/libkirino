@@ -190,7 +190,11 @@ import KirinoAppleBridge
     let shown = await displayForm(DisplaySample(sample: video.sample))
     guard request == revision else { return .unavailable(.rendererFailed) }
     let task = Task { @OutputActor [backend] in
-      await backend.replaceDisplayed(with: shown.sample)
+      switch await backend.replaceDisplayed(with: shown.sample) {
+      case .displayed: return true
+      case .retained(let surfaceID): return surfaceID == surface
+      case .failed: return false
+      }
     }
     let flushID = UUID()
     physicalFlush = (flushID, task)
@@ -461,7 +465,8 @@ import KirinoAppleBridge
         return await backend.flushVideo(output: .normal, preservingDisplayedImage: true)
       }
       let shown = await self.displayForm(DisplaySample(sample: held.sample))
-      return await backend.replaceDisplayed(with: shown.sample)
+      if case .displayed = await backend.replaceDisplayed(with: shown.sample) { return true }
+      return false
     }
     let flushID = UUID()
     physicalFlush = (flushID, task)

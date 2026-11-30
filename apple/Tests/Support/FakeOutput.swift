@@ -101,6 +101,7 @@ import IOSurface
   var displayedSample: CMSampleBuffer?
   var pendingVideoCount = 0
   var holdReplacement = false
+  var replacementResult: DisplayReplacementResult = .displayed
   private(set) var replacing = false
   private var replacement: CheckedContinuation<Void, Never>?
   private(set) var physicalFlushCount = 0
@@ -108,14 +109,14 @@ import IOSurface
     replacement?.resume()
     replacement = nil
   }
-  func replaceDisplayed(with sample: CMSampleBuffer) async -> Bool {
+  func replaceDisplayed(with sample: CMSampleBuffer) async -> DisplayReplacementResult {
     replacing = true
     if holdReplacement { await withCheckedContinuation { replacement = $0 } }
-    displayedSample = sample
+    if case .displayed = replacementResult { displayedSample = sample }
     pendingVideoCount = 0
     flushAudio()
     replacing = false
-    return true
+    return replacementResult
   }
   private(set) var displayedReuse: [Duration] = []
   func observePresentation(

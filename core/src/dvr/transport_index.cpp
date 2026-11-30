@@ -6,6 +6,26 @@
 #include <algorithm>
 
 namespace kirino::dvr {
+namespace {
+bool same_pmt_contents(const ProgramTableReceipt &previous, const analysis::Table &next) {
+  if (previous.parts.size() != next.published.size())
+    return false;
+  for (const auto &[number, section] : next.published) {
+    auto part = previous.parts.find(number);
+    if (part == previous.parts.end())
+      return false;
+    const auto &a = part->second.parsed->raw;
+    const auto &b = section.raw();
+    // The SI parser has validated the CRC. Ignore it and the five version bits.
+    if (a.size() != b.size() || a.size() < 12 || !std::equal(a.begin(), a.begin() + 5, b.begin()) ||
+        ((a[5] ^ b[5]) & std::byte{0xc1}) != std::byte{} ||
+        !std::equal(a.begin() + 6, a.end() - 4, b.begin() + 6))
+      return false;
+  }
+  return true;
+}
+} // namespace
+
 KirinoDVRPosition TransportIndex::position(const AccessPoint &point) const {
   KirinoDVRPosition result{};
   result.dvr_id = dvr_id_;
@@ -127,8 +147,8 @@ void TransportIndex::table(const analysis::TableKey &key, const analysis::Table 
     if (it == programs_.end() || it->second.pmt_pid != key.pid)
       return;
     auto &program = it->second;
-    auto changed = !program.pmt.parts.empty() && program.pmt.version != table.published_version;
-    if (changed)
+    if (!program.pmt.parts.empty() && program.pmt.version != table.published_version &&
+        !same_pmt_contents(program.pmt, table))
       boundary(program);
     update(program.pmt);
     if (!program.pmt.complete(retained_begin_))

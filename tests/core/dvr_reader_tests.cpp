@@ -154,6 +154,46 @@ void test_zero_future_seals_at_presented_pes_end() {
   kirino_dvr_release(d);
 }
 
+void test_reader_continues_across_version_only_pmt_update() {
+  auto d = create(reader_limits());
+  Stream stream;
+  initial(stream);
+  size_t at = 0;
+  append(d, stream, at);
+  auto pos = d->ts_index()->position(d->ts_index()->points().back());
+  KirinoDVRReaderResult result{};
+  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &result, nullptr), KIRINO_OK);
+  CHECK(result.reader);
+  auto source = kirino_dvr_reader_source(result.reader);
+  Bytes bytes(20000);
+  CHECK_EQ(source.read(source.context, bytes.data(), bytes.size()).status, KIRINO_OK);
+
+  auto old_end = at;
+  stream.headers(1);
+  stream.pcr(540000);
+  stream.pes(540000, mpeg2());
+  append(d, stream, at);
+  for (size_t offset = old_end; offset < at;) {
+    auto read = source.read(source.context, bytes.data(), at - offset);
+    CHECK_EQ(read.status, KIRINO_OK);
+    CHECK(read.count > 0 && read.count <= at - offset);
+    CHECK(std::equal(bytes.begin(), bytes.begin() + read.count, stream.bytes.begin() + offset));
+    offset += read.count;
+  }
+
+  stream.headers(2, 0x1b);
+  append(d, stream, at);
+  CHECK_EQ(kirino_dvr_finish(d, KIRINO_DVR_INPUT_ENDED, nullptr), KIRINO_OK);
+  // The PAT preceding the changed PMT may still be available to this reader.
+  auto status = source.read(source.context, bytes.data(), bytes.size()).status;
+  if (status == KIRINO_OK)
+    status = source.read(source.context, bytes.data(), bytes.size()).status;
+  CHECK_EQ(status, KIRINO_SOURCE_CHANGED);
+  CHECK_EQ(kirino_dvr_reader_reason(result.reader), KIRINO_DVR_TIMELINE_BOUNDARY);
+  kirino_dvr_reader_release(result.reader);
+  kirino_dvr_release(d);
+}
+
 void test_reader_never_crosses_timeline_boundary() {
   auto d = create(reader_limits());
   Stream s;
@@ -321,6 +361,7 @@ int main() {
     test_reader_tail_wait_finish_cancel();
     test_reader_admission_rechecks_identity_and_eviction();
     test_zero_future_seals_at_presented_pes_end();
+    test_reader_continues_across_version_only_pmt_update();
     test_reader_never_crosses_timeline_boundary();
     test_owner_cancel_stops_reader_with_pending_bytes();
     test_reader_limit_and_retained_source_lifetime();
@@ -328,7 +369,7 @@ int main() {
     test_zero_capacity_returns_disabled();
     test_slow_reader_fails_without_stopping_other_consumers();
     test_later_recording_source_failure_does_not_change_sealed_dvr_eof();
-    std::cout << "dvr_reader: 11 passed\n";
+    std::cout << "dvr_reader: 12 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

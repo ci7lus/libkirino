@@ -594,6 +594,58 @@ static void owned_native_extent_and_presentation_epochs() {
   kirino_program_projection_release(out);
 }
 
+static void continuous_pts_history_preserves_recent_program_evidence() {
+  KirinoAnalysisConfig config{};
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
+  config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  config.observe_clock = true;
+  config.max_parsed_bytes = 256 * 1024;
+  auto a = analysis(&config);
+  Stream s;
+  s.headers();
+  s.program();
+  s.pcr(900000);
+  s.utc();
+  s.pcr(909000);
+  const auto first_offset = s.bytes.size();
+  s.pes(909000);
+  feed(a.get(), s);
+  auto first = a->ts()->clocks->packet_evidence(first_offset, 0x101, 909000);
+  CHECK(first);
+  const auto next_offset = s.bytes.size();
+  s.bytes.clear();
+  uint64_t last_offset = 0;
+  uint64_t pts = 909000;
+  for (int i = 0; i < 600; ++i) {
+    pts += 1500;
+    s.pcr(pts);
+    last_offset = next_offset + s.bytes.size();
+    s.pes(pts);
+  }
+  s.pcr(pts + 1500);
+  feed(a.get(), s, next_offset);
+  auto evidence = a->ts()->clocks->packet_evidence(last_offset, 0x101, pts);
+  CHECK(evidence);
+  auto si = snapshot(a.get());
+  KirinoClockPublication *compact = nullptr;
+  CHECK_EQ(kirino_analysis_clock_publication(a.get(), &compact), KIRINO_OK);
+  KirinoProgramProjection *raw = nullptr;
+  CHECK_EQ(kirino_program_project_publication(si.get(), compact, evidence->point.service,
+                                              evidence->point.stamp, &raw),
+           KIRINO_OK);
+  Projection result(raw, kirino_program_projection_release);
+  const auto &view = *kirino_program_projection_view(result.get());
+  CHECK_EQ(view.state, KIRINO_PROJECTION_KNOWN);
+  CHECK(view.present);
+  raw = nullptr;
+  CHECK_EQ(kirino_program_project_publication(si.get(), compact, first->point.service,
+                                              first->point.stamp, &raw),
+           KIRINO_OK);
+  result.reset(raw);
+  CHECK_EQ(kirino_program_projection_view(result.get())->reason, KIRINO_PROJECTION_EVICTED);
+  kirino_clock_publication_release(compact);
+}
+
 static void compact_publication_is_exact_and_owned() {
   auto a = analysis_clock();
   Stream s;
@@ -815,6 +867,7 @@ int main() {
     split_eit_uses_already_observed_right_pcr();
     native_field_uses_requested_source_time_for_activation();
     activation_quota_refusal_preserves_owners_and_reacquires();
+    continuous_pts_history_preserves_recent_program_evidence();
     compact_publication_is_exact_and_owned();
     compact_rejects_fifo_interval_eviction_and_foreign_journal();
     observed_program_survives_future_eit_and_producer_destruction();
@@ -824,7 +877,7 @@ int main() {
     seek_requires_new_clock_evidence();
     readded_service_requires_fresh_pf_observation();
     owned_native_extent_and_presentation_epochs();
-    std::cout << "program_projection: 20/20 passed\n";
+    std::cout << "program_projection: 21/21 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

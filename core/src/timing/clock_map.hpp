@@ -227,6 +227,7 @@ class ClockJournal {
   std::deque<Interval> intervals;
   std::deque<std::shared_ptr<const Anchor>> anchors;
   std::deque<std::shared_ptr<const KirinoClockEvidence>> points;
+  ClockReservation reserve_pts_evidence();
   std::deque<PendingUTC> pending_utc;
   std::map<uint16_t, PES> pes;
   std::array<Track, 256> tracks{};

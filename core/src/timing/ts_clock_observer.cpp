@@ -296,6 +296,24 @@ void ClockJournal::observe_pcr(uint64_t base, uint16_t ext, uint64_t offset) {
   changed();
 }
 
+ClockReservation ClockJournal::reserve_pts_evidence() {
+  constexpr auto bytes = sizeof(KirinoClockEvidence) + clock_allocation_overhead;
+  for (;;) {
+    try {
+      return reserve_clock(analysis.budget, {0, bytes, bytes, 0});
+    } catch (const kirino::analysis::Limit &) {
+      if (analysis.config.mode != KIRINO_ANALYSIS_CONTINUOUS || points.empty())
+        throw;
+      // Release a FIFO batch to leave room for upcoming points and their
+      // decoded-frame proofs. External owners keep their budget charges.
+      const auto keep = points.size() / 2;
+      while (points.size() > keep)
+        points.pop_front();
+      has_break = true;
+    }
+  }
+}
+
 void ClockJournal::publish_pts(PES &header, uint16_t pid) {
   header.active = false;
   auto &b = header.data;
@@ -333,8 +351,7 @@ void ClockJournal::publish_pts(PES &header, uint16_t pid) {
   }
   if (point_serial == UINT64_MAX)
     throw Limit{};
-  const auto bytes = sizeof(KirinoClockEvidence) + clock_allocation_overhead;
-  auto allocation = reserve_clock(analysis.budget, {0, bytes, bytes, 0});
+  auto allocation = reserve_pts_evidence();
   auto value = std::make_shared<KirinoClockEvidence>();
   value->budget = analysis.budget;
   value->reservation = std::move(allocation);

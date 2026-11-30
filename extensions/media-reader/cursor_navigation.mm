@@ -374,12 +374,20 @@ bool equal_position(const Track &a, size_t x, const Track &b, size_t y) {
          CMFormatDescriptionEqual(a.sample_format(x), b.sample_format(y)) && same_content;
 }
 
+bool begins_with_ts_sync_sample(const CursorPosition &position) {
+  if (position.index != 0 || !prefer_ts_gop_replay(*position.window->identity))
+    return false;
+  const auto &first = position.track(TrackKind::video).samples().front();
+  return first.random_access && first.source_offset >= 0;
+}
+
 std::optional<WindowRequest> replay_video_position(const CursorPosition &position, bool forward,
                                                    bool needs_overlap = false) {
   const auto &track = position.track(TrackKind::video);
   const auto time = track.timestamp(position.index, true);
   const auto samples = track.samples().first(position.index + 1);
-  const bool can_start_at_position = forward && !needs_overlap;
+  const bool verify_following_au = needs_overlap && begins_with_ts_sync_sample(position);
+  const bool can_start_at_position = forward && (!needs_overlap || verify_following_au);
   const auto has_access_point = [](const Sample &sample) {
     return (sample.random_access || sample.partial_sync) && sample.source_offset >= 0;
   };
@@ -392,7 +400,11 @@ std::optional<WindowRequest> replay_video_position(const CursorPosition &positio
   if (access == samples.rend())
     return {};
   WindowRequest request{.byte_offset = uint64_t(access->source_offset),
-                        .target = WindowTarget{time, TrackKind::video, true, forward}};
+                        .target = WindowTarget{.time = time,
+                                               .track = TrackKind::video,
+                                               .presentation = true,
+                                               .include_next_video_sample = forward,
+                                               .stop_at_video_target = verify_following_au}};
   // Reopen near the known access point. A full byte preroll at a low
   // bitrate can exhaust the AU limit before the cursor reaches this GOP.
   if (prefer_ts_gop_replay(*position.window->identity))
@@ -544,8 +556,14 @@ bool overlapping(const CursorPosition &edge, const CursorPosition &mapped, Track
   if (!forward && shift < std::min(ar.end - x, br.end - y))
     return equal_position(a, a.decode_index(x + shift, presentation), b,
                           b.decode_index(y + shift, presentation));
-  if (forward && kind == TrackKind::video)
-    return false;
+  if (forward && kind == TrackKind::video) {
+    // A short window can expose only its opening sync sample in presentation
+    // order. Verify the following decoded AU in both windows to prove overlap.
+    return presentation && begins_with_ts_sync_sample(edge) &&
+           sample.source_offset == b.sample_block(mapped.index).source_offset &&
+           a.sample_count() > 1 && mapped.index + 1 < b.sample_count() &&
+           equal_position(a, 1, b, mapped.index + 1);
+  }
   return sample.source_offset >= 0 &&
          b.sample_block(mapped.index).source_offset == sample.source_offset;
 }

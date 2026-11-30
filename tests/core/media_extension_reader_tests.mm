@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "annex_b.hpp"
 #include "check.hpp"
+#import "cursor_navigation.h"
 #import "format_reader.h"
 #include "input_probe_fixture.hpp"
 #include "latm_initialization_fixture.hpp"
@@ -1416,7 +1417,51 @@ void test_failures(NSData *bytes) {
   CHECK_GT(truncated.readCount, 0u);
 }
 
+void test_single_presentable_sync_sample(NSData *bytes) {
+  using namespace kirino::media_reader;
+  constexpr auto video = TrackKind::video;
+  auto source = [[TestByteSource alloc] initWithBytes:bytes mode:ReadMode::inline_read];
+  ReaderSession reference((MEByteSource *)source, bytes.length);
+  const auto middle = await<WindowLoad>([&](auto done) {
+    reference.perform(^(ReadOperation &operation) {
+      auto result = operation.load({.byte_offset = bytes.length / 2});
+      done(result, result.error);
+    });
+  });
+  const auto &key = middle.window->recording->track(video).samples().front();
+  CHECK(key.random_access && key.source_offset > 0);
+  const WindowRequest request{.byte_offset = uint64_t(key.source_offset),
+                              .target = WindowTarget{.time = key.presentation,
+                                                     .track = video,
+                                                     .presentation = false,
+                                                     .stop_at_video_target = true},
+                              .byte_preroll = 128 * 1024};
+  ReaderSession session((MEByteSource *)source, bytes.length);
+  const auto short_window = await<WindowLoad>([&](auto done) {
+    session.perform(^(ReadOperation &operation) {
+      auto result = operation.load(request);
+      done(result, result.error);
+    });
+  });
+  const auto &track = short_window.window->recording->track(video);
+  CHECK_EQ(track.samples().front().source_offset, key.source_offset);
+  const auto next_pts = CMTimeAdd(key.presentation, CMTimeMake(1001, 30000));
+  // The next PTS is still at or beyond the last known DTS of this window.
+  CHECK(CMTimeCompare(next_pts, track.samples().back().decode) >= 0);
+  const auto start = bookmark_cursor(video, {short_window.window, 0});
+  const auto next = await<CursorMove>([&](auto done) {
+    session.perform(^(ReadOperation &operation) {
+      auto result = step_cursor(operation, video, start, int64_t(1), true);
+      done(result, result.error);
+    });
+  });
+  CHECK_EQ(next.count, 1);
+  CHECK_EQ(CMTimeCompare(next.position.track(video).timestamp(next.position.index, true), next_pts),
+           0);
+}
+
 void test_avc_presentation_window(NSData *bytes) {
+  test_single_presentable_sync_sample(bytes);
   auto source = [[TestByteSource alloc] initWithBytes:bytes mode:ReadMode::inline_read];
   auto reader = open(source);
   const auto info = await<MEFileInfo *>(

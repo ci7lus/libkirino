@@ -666,12 +666,22 @@ KirinoSISnapshot *TSState::snapshot(uint32_t flags) {
   auto out = std::make_unique<KirinoSISnapshot>();
   out->reservation =
       std::make_unique<Reservation>(budget, Usage{0, 0, sizeof(KirinoSISnapshot) + 64, 1});
-  out->content = published_content();
-  if (clocks)
-    out->pf_history = clocks->history();
   auto &roster = flags & KIRINO_SNAPSHOT_RAW ? raw_roster_cache : typed_roster_cache;
-  if (!roster)
-    roster = build_roster(*this, flags & KIRINO_SNAPSHOT_RAW, *out->content);
+  for (;;) {
+    try {
+      out->content = published_content();
+      if (clocks)
+        out->pf_history = clocks->history();
+      if (!roster)
+        roster = build_roster(*this, flags & KIRINO_SNAPSHOT_RAW, *out->content);
+      break;
+    } catch (const Limit &) {
+      // Historical PTS receipts share the parsed budget with current SI.
+      // Keep the newest receipt and externally owned immutable values.
+      if (!clocks || !clocks->reclaim_points())
+        throw;
+    }
+  }
   out->roster = roster;
   auto &v = out->view;
   v.services = out->content->services.data();

@@ -591,6 +591,91 @@ static void histories_and_shared_snapshot_storage_are_bounded() {
   CHECK_LE(p.snapshot_bytes, config.max_snapshot_bytes);
 }
 
+static void continuous_si_publication_survives_clock_history_pressure() {
+  KirinoAnalysisConfig config{};
+  config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  config.observe_clock = true;
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
+  auto a = analysis(&config);
+  Stream initial;
+  initial.headers();
+  initial.add(0x12, eit());
+  initial.add(0x12, eit(1));
+  feed(a.get(), initial);
+  auto offset = initial.bytes.size();
+  auto counters = initial.cc;
+  auto original = snapshot(a.get());
+  Snapshot current(nullptr, kirino_si_snapshot_release);
+  std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)> clock(
+      nullptr, kirino_clock_publication_release);
+  std::shared_ptr<const KirinoClockEvidence> original_point;
+  for (unsigned i = 0; i < 8000; ++i) {
+    Stream next;
+    next.cc = counters;
+    next.pcr(900000 + i * 3000);
+    const auto packet_offset = offset + next.pes(900000 + i * 3000);
+    next.pcr(903000 + i * 3000);
+    if (i % 30 == 0) {
+      next.utc();
+      next.add(0x12, eit(0, (i / 30) & 31));
+      next.add(0x12, eit(1, (i / 30) & 31));
+    }
+    feed(a.get(), next, offset);
+    offset += next.bytes.size();
+    counters = next.cc;
+    if (i % 10 != 0)
+      continue;
+    auto point = a->ts()->clocks->packet_evidence(packet_offset, 0x101, 900000 + i * 3000);
+    CHECK(point);
+    if (!original_point)
+      original_point = point;
+    KirinoSISnapshot *si = nullptr;
+    CHECK_EQ(kirino_analysis_snapshot(a.get(), 0, &si), KIRINO_OK);
+    current.reset(si);
+    KirinoClockPublication *publication = nullptr;
+    CHECK_EQ(kirino_analysis_clock_publication(a.get(), &publication), KIRINO_OK);
+    clock.reset(publication);
+    CHECK_EQ(a->ts()->clocks->packet_evidence(packet_offset, 0x101, 900000 + i * 3000), point);
+    CHECK_EQ(original_point->ts().raw_pts, 900000u);
+    CHECK_EQ(clock->last_serial, point->retained_serial);
+    CHECK_EQ(view(current).service_count, 1u);
+    CHECK_GT(view(current).event_count, 0u);
+    CHECK_EQ(view(original).events[0].event_id, 1000);
+    KirinoAnalysisProgress usage{};
+    CHECK_EQ(kirino_analysis_progress(a.get(), &usage), KIRINO_OK);
+    CHECK_LE(usage.retained_parsed_bytes, 4u * 1024 * 1024);
+  }
+}
+
+static void snapshot_slot_limit_preserves_clock_history() {
+  for (auto mode : {KIRINO_ANALYSIS_FINITE, KIRINO_ANALYSIS_CONTINUOUS}) {
+    KirinoAnalysisConfig config{};
+    config.mode = mode;
+    config.observe_clock = true;
+    config.max_snapshots = 1;
+    auto a = analysis(&config);
+    Stream stream;
+    stream.headers();
+    stream.pcr(900000);
+    const auto first = stream.pes(900000);
+    stream.pcr(903000);
+    stream.pes(903000);
+    feed(a.get(), stream);
+    auto retained = snapshot(a.get());
+    auto point = a->ts()->clocks->packet_evidence(first, 0x101, 900000);
+    CHECK(point);
+    const auto revision = a->ts()->clocks->current_revision();
+    KirinoSISnapshot *excess = nullptr;
+    CHECK_EQ(kirino_analysis_snapshot(a.get(), 0, &excess), KIRINO_LIMIT);
+    CHECK(!excess);
+    CHECK_EQ(a->ts()->clocks->current_revision(), revision);
+    CHECK_EQ(a->ts()->clocks->packet_evidence(first, 0x101, 900000), point);
+    retained.reset();
+    auto replacement = snapshot(a.get());
+    CHECK_EQ(view(replacement).service_count, 1u);
+  }
+}
+
 static void evicted_utc_evidence_cannot_keep_an_old_point_known() {
   KirinoAnalysisConfig config{};
   config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
@@ -758,11 +843,13 @@ int main() {
     changed_pcr_and_conflicting_utc_are_not_connected();
     unchanged_si_and_queries_do_no_reconstruction();
     histories_and_shared_snapshot_storage_are_bounded();
+    continuous_si_publication_survives_clock_history_pressure();
+    snapshot_slot_limit_preserves_clock_history();
     evicted_utc_evidence_cannot_keep_an_old_point_known();
     exact_half_wrap_pts_has_no_unique_clock_domain();
     interval_and_pf_caps_preserve_owned_old_values();
     resource_start_utc_needs_an_observed_origin_clock();
-    std::cout << "clock_map: 24/24 passed\n";
+    std::cout << "clock_map: 26/26 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

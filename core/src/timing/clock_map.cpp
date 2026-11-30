@@ -183,6 +183,19 @@ void ClockJournal::discontinuity() {
   changed();
 }
 
+bool ClockJournal::reclaim_points() {
+  if (analysis.config.mode != KIRINO_ANALYSIS_CONTINUOUS || points.size() < 2)
+    return false;
+  const auto keep = points.size() / 2;
+  while (points.size() > keep)
+    points.pop_front();
+  has_break = true;
+  changed();
+  analysis.summary.clock_mapping = acquisition();
+  analysis.summary.clock_mapping_revision = revision;
+  return true;
+}
+
 void ClockJournal::pressure() {
   analysis.recording_origin.lose_continuity(KIRINO_RECORDING_REASON_LIMIT);
   head_pts_count = 0;
@@ -527,6 +540,8 @@ void ClockJournal::remember_pf(const TableKey &key, uint64_t offset) {
       changed();
       return;
     } catch (const Limit &) {
+      if (reclaim_points())
+        continue;
       if (!drop_pf())
         throw;
     }

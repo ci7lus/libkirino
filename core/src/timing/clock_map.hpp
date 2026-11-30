@@ -327,6 +327,7 @@ public:
   void discontinuity();
   void reset(uint64_t);
   void pressure();
+  bool reclaim_points();
   void first_offset(uint64_t);
   void remember_pf(const kirino::analysis::TableKey &, uint64_t);
   void reobserve_pf(const kirino::analysis::TableKey &, uint64_t, uint8_t);

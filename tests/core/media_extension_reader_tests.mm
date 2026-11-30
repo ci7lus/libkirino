@@ -284,20 +284,20 @@ CMSampleBufferRef retain_buffer(id<MESampleCursor> start, id<MESampleCursor> end
       error);
 }
 
-std::vector<size_t> fixture_video_pes_offsets(NSData *bytes) {
+std::vector<size_t> fixture_pes_offsets(NSData *bytes, int pid) {
   std::vector<size_t> offsets;
   const auto *data = static_cast<const uint8_t *>(bytes.bytes);
   CHECK_EQ(bytes.length % 188, 0u);
   for (size_t offset = 0; offset < bytes.length; offset += 188) {
     const auto *packet = data + offset;
-    if (((packet[1] & 31) << 8 | packet[2]) == 0x100 && (packet[1] & 0x40))
+    if (((packet[1] & 31) << 8 | packet[2]) == pid && (packet[1] & 0x40))
       offsets.push_back(offset);
   }
   return offsets;
 }
 
 std::vector<uint8_t> fixture_first_video_pes_payload(NSData *bytes) {
-  const auto offsets = fixture_video_pes_offsets(bytes);
+  const auto offsets = fixture_pes_offsets(bytes, 0x100);
   CHECK_EQ(offsets.size(), 12u);
   std::vector<uint8_t> pes;
   const auto *data = static_cast<const uint8_t *>(bytes.bytes);
@@ -619,7 +619,7 @@ void test_video_format_switch(NSData *bytes, bool changes_resolution, bool chang
 }
 
 void test_hevc_bla_suppresses_rasl(NSData *bytes) {
-  const auto offsets = fixture_video_pes_offsets(bytes);
+  const auto offsets = fixture_pes_offsets(bytes, 0x100);
   CHECK_EQ(offsets.size(), 12u);
   NSMutableData *spliced = [bytes mutableCopy];
   auto *data = static_cast<uint8_t *>(spliced.mutableBytes);
@@ -709,7 +709,7 @@ void test_avc_active_parameter_sets(NSData *bytes) {
 }
 
 void test_hevc_cra_start(NSData *bytes) {
-  const auto offsets = fixture_video_pes_offsets(bytes);
+  const auto offsets = fixture_pes_offsets(bytes, 0x100);
   CHECK_EQ(offsets.size(), 12u);
   NSMutableData *trimmed = [bytes mutableCopy];
   auto *data = static_cast<uint8_t *>(trimmed.mutableBytes);
@@ -1430,6 +1430,22 @@ void test_avc_presentation_window(NSData *bytes) {
   }
 }
 
+void test_hevc_gop_windows(NSData *bytes) {
+  for (bool presentation : {false, true}) {
+    auto source = [[TestByteSource alloc] initWithBytes:bytes mode:ReadMode::inline_read];
+    auto video = tracks(open(source))[0];
+    auto cursor = presentation ? at(video, kCMTimeZero) : first(video);
+    const auto start = presentation ? cursor.presentationTimeStamp : cursor.decodeTimeStamp;
+    for (int frame = 1; frame < 600; ++frame) {
+      CHECK_EQ(step(cursor, 1, presentation), 1);
+      const auto time = presentation ? cursor.presentationTimeStamp : cursor.decodeTimeStamp;
+      CHECK_EQ(CMTimeCompare(time, CMTimeAdd(start, CMTimeMake(frame, 30))), 0);
+    }
+    CHECK_EQ(step(cursor, 1, presentation), 0);
+    CHECK_LE(source.bytesRead, bytes.length * 4);
+  }
+}
+
 void test_long_head(NSData *bytes) {
   auto source = [[TestByteSource alloc] initWithBytes:bytes mode:ReadMode::inline_read];
   auto reader = open(source);
@@ -1687,6 +1703,57 @@ void test_long_cursor_cancellation(NSData *bytes) {
   CHECK_EQ(calls->load(), 1u);
 }
 
+void test_ts_partial_audio_head(NSData *bytes) {
+  const auto offsets = fixture_pes_offsets(bytes, 0x101);
+  CHECK(!offsets.empty());
+  const auto *packet = static_cast<const uint8_t *>(bytes.bytes) + offsets.front();
+  const size_t payload = packet[3] & 0x20 ? 5 + packet[4] : 4;
+  CHECK_LE(payload + 9, 188u);
+  const size_t header = 9 + packet[payload + 8];
+  CHECK_LE(payload + header + 7, 188u);
+  CHECK_EQ(packet[payload + header], 0xff);
+
+  // Prepend a partial ADTS frame inside the first audio PES. Its fragment
+  // takes the PES timestamp and shifts the parser's interpolated timestamps
+  // for the following complete frames until the next PES.
+  std::array<uint8_t, 188> prefix;
+  prefix.fill(0xff);
+  std::copy_n(packet, 3, prefix.begin());
+  prefix[3] = 0x30 | ((packet[3] - 1) & 15);
+  const size_t start = prefix.size() - header - 5;
+  prefix[4] = uint8_t(start - 5);
+  prefix[5] = 0;
+  std::copy_n(packet + payload, header, prefix.begin() + start);
+  const size_t length = (packet[payload + 4] << 8 | packet[payload + 5]) + 5;
+  CHECK_LE(length, 65535u);
+  prefix[start + 4] = uint8_t(length >> 8);
+  prefix[start + 5] = uint8_t(length);
+  std::fill(prefix.end() - 5, prefix.end(), 0x42);
+  NSMutableData *changed = [bytes mutableCopy];
+  auto *continuation = static_cast<uint8_t *>(changed.mutableBytes) + offsets.front();
+  continuation[1] &= ~0x40;
+  continuation[3] |= 0x20;
+  continuation[4] = uint8_t(payload + header - 5);
+  continuation[5] = 0;
+  std::fill(continuation + 6, continuation + payload + header, 0xff);
+  [changed replaceBytesInRange:NSMakeRange(offsets.front(), 0)
+                     withBytes:prefix.data()
+                        length:prefix.size()];
+
+  auto source = [[TestByteSource alloc] initWithBytes:changed mode:ReadMode::inline_read];
+  auto readers = tracks(open(source));
+  auto audio = readers[1];
+  auto head = first(audio);
+  CHECK_EQ(CMFormatDescriptionGetMediaSubType(head.currentSampleFormatDescription),
+           kAudioFormatLinearPCM);
+  CHECK(CMTimeGetSeconds(last(audio).presentationTimeStamp) > 7.9);
+  auto middle = at(audio, CMTimeMake(4, 1));
+  CHECK(std::abs(CMTimeGetSeconds(middle.presentationTimeStamp) - 4) < 1.0 / 48000);
+  auto pcm = retain_buffer(middle, nil);
+  CHECK_EQ(CMSampleBufferGetNumSamples(pcm), 1);
+  CFRelease(pcm);
+}
+
 void test_ts_partial_tail(NSData *bytes) {
   auto truncated = [bytes subdataWithRange:NSMakeRange(0, bytes.length - 71)];
   auto source = [[TestByteSource alloc] initWithBytes:truncated mode:ReadMode::inline_read];
@@ -1899,6 +1966,10 @@ int main(int argc, const char *argv[]) {
       CHECK(bytes.length > 4096);
       if (argc == 3) {
         const std::string_view codec(argv[2]);
+        if (codec == "hevc-window") {
+          test_hevc_gop_windows(bytes);
+          return 0;
+        }
         if (codec == "avc-window") {
           test_avc_presentation_window(bytes);
           return 0;
@@ -1908,6 +1979,7 @@ int main(int argc, const char *argv[]) {
           test_long_source_change(bytes);
           test_long_audio_edit(bytes);
           test_long_cursor_cancellation(bytes);
+          test_ts_partial_audio_head(bytes);
           test_ts_partial_tail(bytes);
           return 0;
         }

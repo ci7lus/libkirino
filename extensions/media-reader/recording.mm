@@ -1561,10 +1561,11 @@ static WindowResult acquire_recording(const KirinoSource &source, const WindowRe
       config.mmt_timeline_origin_us = *identity->mmt_timeline_origin_us;
     }
     if (time_seek && !mmt)
-      config.max_recovery_bytes = 8 * 1024 * 1024;
+      config.max_recovery_bytes =
+          identity->ts_hevc_pid ? max_recording_read_bytes / 2 : max_ts_recovery_bytes;
     if (byte_seek && !mmt) {
       config.max_recovery_bytes =
-          std::clamp(info.length / 2, uint64_t(128 * 1024), uint64_t(8 * 1024 * 1024));
+          std::clamp(info.length / 2, uint64_t(128 * 1024), max_ts_recovery_bytes);
       if (window->read_through_end && *window->byte_offset < info.length) {
         const auto tail_bytes = info.length - *window->byte_offset;
         const auto recovery =
@@ -1772,6 +1773,7 @@ static WindowResult acquire_recording(const KirinoSource &source, const WindowRe
       result.ts_pid_changed = ts_pid_changed;
       return result;
     };
+    bool acquiring_adts = window && !mmt && audio->codec == KIRINO_CODEC_AAC;
     bool discarded_terminal_adts = false;
     KirinoVideoMetadata active_video_metadata{};
     if (const auto *details = find_track(initial_view, active_video.id))
@@ -1864,6 +1866,15 @@ static WindowResult acquire_recording(const KirinoSource &source, const WindowRe
         builder.forget_inherited_mix();
         builder.b32_config_verified = false;
       } else if (selected_audio) {
+        // A TS acquisition can begin inside an AAC frame. Even a false sync
+        // in that fragment advances the parser clock. Resume at a PES with
+        // its own position and a complete ADTS frame before publishing PCM.
+        if (acquiring_adts) {
+          const auto header = demux::inspect_adts({sample.payload, sample.payload_size});
+          if (sample.physical_offset < 0 || !header || header->size != sample.payload_size)
+            continue;
+          acquiring_adts = false;
+        }
         if (discarded_terminal_adts)
           return failure(KIRINO_INVALID_DATA);
         // An incomplete AAC frame can end on a TS packet boundary. Wait

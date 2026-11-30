@@ -475,6 +475,17 @@ if(BUILD_TESTING)
       COMMAND media_extension_reader_tests "${avc_window_fixture}" avc-window)
     set_tests_properties(media_extension_reader_avc_window PROPERTIES
       FIXTURES_REQUIRED media_reader_avc_window_input TIMEOUT 30)
+    set(hevc_window_fixture "${CMAKE_CURRENT_BINARY_DIR}/media-reader-hevc-window.ts")
+    add_test(NAME media_reader_fixture_hevc_window
+      COMMAND ffmpeg -nostdin -hide_banner -loglevel error
+        -f lavfi -i "testsrc2=size=320x180:rate=30:duration=20"
+        -f lavfi -i "sine=sample_rate=48000:duration=20"
+        -c:v libx265 -threads:v 1 -x265-params "keyint=90:min-keyint=90:scenecut=0:pools=1:frame-threads=1:log-level=error"
+        -pix_fmt yuv420p -bf 3 -c:a aac -ac 2 -muxrate 4200000 -f mpegts -y "${hevc_window_fixture}")
+    set_tests_properties(media_reader_fixture_hevc_window PROPERTIES FIXTURES_SETUP media_reader_hevc_window_input TIMEOUT 30)
+    add_test(NAME media_extension_reader_hevc_window
+      COMMAND media_extension_reader_tests "${hevc_window_fixture}" hevc-window)
+    set_tests_properties(media_extension_reader_hevc_window PROPERTIES FIXTURES_REQUIRED media_reader_hevc_window_input TIMEOUT 30)
     set(pcm_preroll_fixture "${CMAKE_CURRENT_BINARY_DIR}/media-reader-pcm-preroll.ts")
     add_test(NAME media_reader_fixture_pcm_preroll
       COMMAND ffmpeg -nostdin -hide_banner -loglevel error

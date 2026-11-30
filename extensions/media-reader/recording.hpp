@@ -12,6 +12,7 @@
 #include <vector>
 
 namespace kirino::media_reader {
+inline constexpr uint64_t max_ts_recovery_bytes = 8 * 1024 * 1024;
 inline constexpr size_t max_recording_read_bytes = 32 * 1024 * 1024;
 
 enum class TrackKind { video, audio };

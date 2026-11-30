@@ -274,7 +274,7 @@ CursorMove seek(ReadOperation &operation, TrackKind kind, const Target &target, 
   const bool adts_restart = kind == TrackKind::audio && identity.adts_restart.has_value();
   const auto estimated = estimate_byte(operation, *head.window, kind, time);
   const bool byte_seek = prefer_byte_seek(operation, *head.window, estimated);
-  if (byte_seek && known_position) {
+  if (known_position && (byte_seek || identity.ts_hevc_pid)) {
     auto replay = operation.load(*known_position);
     if (replay.window) {
       if (auto found = local_seek(replay.window, kind, target, presentation); found.position.window)
@@ -294,12 +294,18 @@ CursorMove seek(ReadOperation &operation, TrackKind kind, const Target &target, 
 
   long double lead = byte_seek ? 0.42L : 0.85L;
   NSError *failure = nil;
+  std::optional<uint64_t> retry_offset;
   for (int attempt = 0; attempt < 3; ++attempt) {
     auto request = request_at(operation, *head.window, kind, presentation, target, lead);
+    if (retry_offset) {
+      request.byte_offset = retry_offset;
+      request.presentation_time.reset();
+      retry_offset.reset();
+    }
     const bool positioned_by_byte = request.byte_offset.has_value();
     request.target->include_next_video_sample = include_next_video_sample;
     request.target->stop_at_video_target =
-        kind == TrackKind::video && positioned_by_byte && attempt > 0;
+        kind == TrackKind::video && (positioned_by_byte || identity.ts_hevc_pid) && attempt > 0;
     if (kind == TrackKind::audio)
       request.target->pcm_through = request.target->time;
     auto window = operation.load(request);
@@ -323,6 +329,16 @@ CursorMove seek(ReadOperation &operation, TrackKind kind, const Target &target, 
     const Target first(first_time);
     const bool starts_late = target.compare(first_time) < 0;
     if (starts_late) {
+      // A timestamp seek can repeatedly land on the same HEVC access point.
+      // Reacquire the preceding GOP within the TS recovery allowance.
+      if (kind == TrackKind::video && !positioned_by_byte && identity.ts_hevc_pid &&
+          track.samples().front().source_offset >= 0) {
+        const auto offset = uint64_t(track.samples().front().source_offset);
+        if (operation.bytes_read() >= max_ts_recovery_bytes)
+          retry_offset = offset - std::min(offset, max_ts_recovery_bytes);
+        else
+          lead += 3.0L;
+      }
       if (kind == TrackKind::video && identity.outer == KIRINO_OUTER_TLV &&
           estimated.rate >= high_rate_bytes_per_second)
         operation.extend_read_budget();
@@ -371,6 +387,10 @@ std::optional<WindowRequest> replay_video_position(const CursorPosition &positio
     return {};
   WindowRequest request{.byte_offset = uint64_t(access->source_offset),
                         .target = WindowTarget{time, TrackKind::video, true, forward}};
+  // Reopen near the known HEVC access point. A full byte preroll at a low
+  // bitrate can exhaust the AU limit before the cursor reaches this GOP.
+  if (position.window->identity->ts_hevc_pid)
+    request.byte_preroll = 128 * 1024;
   if (position.window->identity->outer == KIRINO_OUTER_TLV) {
     // Keep a preceding GOP for recovery. Its observed byte distance can be
     // much smaller than the demuxer's default pre-roll in a low-rate scene.
@@ -589,8 +609,9 @@ CursorMove adjacent(ReadOperation &operation, TrackKind kind, const CursorPositi
   const auto estimate = estimate_byte(operation, *head.window, kind, time);
   const bool byte_seek = prefer_byte_seek(operation, *head.window, estimate);
   const auto &edge_sample = edge.track(kind).sample_block(edge.index);
-  if (kind == TrackKind::video && presentation && forward &&
-      (byte_seek || edge_sample.random_access || edge_sample.partial_sync)) {
+  if (kind == TrackKind::video && forward &&
+      (head.window->identity->ts_hevc_pid ||
+       (presentation && (byte_seek || edge_sample.random_access || edge_sample.partial_sync)))) {
     // Use the preceding GOP to verify the picture before the edge.
     if (const auto request = replay_video_position(edge, forward, /*needs_overlap=*/true)) {
       auto replay = operation.load(*request);

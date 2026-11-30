@@ -29,6 +29,20 @@ constexpr uint64_t ts_replay_preroll = 128 * 1024;
 constexpr uint64_t high_rate_bytes_per_second = 8 * mib;
 constexpr long double backward_byte_seek_lead = 0.65L;
 
+struct TSPrerollSearch {
+  uint64_t minimum = 0, maximum = ts_replay_preroll;
+
+  std::optional<uint64_t> next(uint64_t used, bool starts_late) {
+    if (starts_late)
+      minimum = used + 1;
+    else if (used)
+      maximum = used - 1;
+    else
+      minimum = maximum + 1;
+    return minimum <= maximum ? std::optional(std::midpoint(minimum, maximum)) : std::nullopt;
+  }
+};
+
 NSError *limit() { return cursor_error(MEErrorInternalFailure, @"limit"); }
 
 bool retry_acquisition(ReadOperation &operation, NSError *error) {
@@ -331,7 +345,9 @@ CursorMove seek(ReadOperation &operation, TrackKind kind, const Target &target, 
   long double lead = byte_seek ? 0.42L : ts_video ? 3.1L : 0.85L;
   NSError *failure = nil;
   std::optional<uint64_t> retry_offset, retry_preroll;
-  for (int attempt = 0; attempt < 3; ++attempt) {
+  std::optional<uint64_t> forward_replay_offset;
+  TSPrerollSearch replay_preroll;
+  for (int attempt = 0; attempt < 3 || retry_offset; ++attempt) {
     auto request = request_at(operation, *head.window, kind, presentation, target, lead);
     if (retry_offset) {
       request.byte_offset = retry_offset;
@@ -370,10 +386,20 @@ CursorMove seek(ReadOperation &operation, TrackKind kind, const Target &target, 
                                                     : track.timestamp(0, presentation);
     const Target first(first_time);
     const bool starts_late = target.compare(first_time) < 0;
+    // Keep enough preceding TS data to reacquire the program tables, but
+    // not so much low-rate audio that it fills the AU window before the GOP.
+    if (forward_replay_offset && request.byte_offset == forward_replay_offset &&
+        request.byte_preroll) {
+      if (auto next = replay_preroll.next(*request.byte_preroll, starts_late)) {
+        retry_offset = forward_replay_offset;
+        retry_preroll = next;
+      }
+    }
     if (starts_late) {
       // A timestamp seek can repeatedly land on the same access point.
       // Reacquire the preceding GOP within the TS recovery allowance.
-      if (ts_video && !positioned_by_byte && track.samples().front().source_offset >= 0) {
+      if (attempt < 2 && ts_video && !positioned_by_byte &&
+          track.samples().front().source_offset >= 0) {
         const auto offset = uint64_t(track.samples().front().source_offset);
         if (attempt > 0 || operation.remaining_read_bytes() < operation.bytes_read())
           retry_offset = offset;
@@ -386,14 +412,20 @@ CursorMove seek(ReadOperation &operation, TrackKind kind, const Target &target, 
       lead += std::clamp(first.seconds() - time + 0.2L, adts_restart ? 1.0L : 0.4L, 3.0L);
     } else {
       if (ts_video) {
-        // Advance from a later access point in a window that ended early.
-        const auto samples = track.samples().subspan(1);
+        // Replay even the first access point: a time seek may spend much
+        // of the sample allowance on audio preceding that GOP. Continue
+        // at advancing access points; each point's preroll search is bounded
+        // above and all reads share the operation's existing I/O budget.
+        const auto samples = track.samples();
         const auto key = std::find_if(samples.rbegin(), samples.rend(), [&](const Sample &picture) {
           return (picture.random_access || picture.partial_sync) && picture.source_offset >= 0 &&
                  target.compare(picture.presentation) >= 0;
         });
-        if (key != samples.rend()) {
+        if (key != samples.rend() &&
+            (!forward_replay_offset || uint64_t(key->source_offset) > *forward_replay_offset)) {
           retry_offset = uint64_t(key->source_offset);
+          forward_replay_offset = retry_offset;
+          replay_preroll = {};
           retry_preroll = ts_replay_preroll;
         }
       }
@@ -421,11 +453,11 @@ bool equal_position(const Track &a, size_t x, const Track &b, size_t y) {
          CMFormatDescriptionEqual(a.sample_format(x), b.sample_format(y)) && same_content;
 }
 
-bool begins_with_ts_sync_sample(const CursorPosition &position) {
+bool begins_with_ts_access_point(const CursorPosition &position) {
   if (position.index != 0 || !prefer_ts_gop_replay(*position.window->identity))
     return false;
   const auto &first = position.track(TrackKind::video).samples().front();
-  return first.random_access && first.source_offset >= 0;
+  return (first.random_access || first.partial_sync) && first.source_offset >= 0;
 }
 
 std::optional<WindowRequest> replay_video_position(const CursorPosition &position, bool forward,
@@ -433,7 +465,7 @@ std::optional<WindowRequest> replay_video_position(const CursorPosition &positio
   const auto &track = position.track(TrackKind::video);
   const auto time = track.timestamp(position.index, true);
   const auto samples = track.samples().first(position.index + 1);
-  const bool verify_following_au = needs_overlap && begins_with_ts_sync_sample(position);
+  const bool verify_following_au = needs_overlap && begins_with_ts_access_point(position);
   const bool can_start_at_position = forward && (!needs_overlap || verify_following_au);
   const auto has_access_point = [](const Sample &sample) {
     return (sample.random_access || sample.partial_sync) && sample.source_offset >= 0;
@@ -606,7 +638,7 @@ bool overlapping(const CursorPosition &edge, const CursorPosition &mapped, Track
   if (forward && kind == TrackKind::video) {
     // A short window can expose only its opening sync sample in presentation
     // order. Verify the following decoded AU in both windows to prove overlap.
-    return presentation && begins_with_ts_sync_sample(edge) &&
+    return presentation && begins_with_ts_access_point(edge) &&
            sample.source_offset == b.sample_block(mapped.index).source_offset &&
            a.sample_count() > 1 && mapped.index + 1 < b.sample_count() &&
            equal_position(a, 1, b, mapped.index + 1);
@@ -680,6 +712,19 @@ CursorMove adjacent(ReadOperation &operation, TrackKind kind, const CursorPositi
   const auto estimate = estimate_byte(operation, *head.window, kind, time);
   const bool byte_seek = prefer_byte_seek(operation, *head.window, estimate);
   const auto &edge_sample = edge.track(kind).sample_block(edge.index);
+  if (kind == TrackKind::video && !forward && prefer_ts_gop_replay(*head.window->identity)) {
+    const auto time = edge.track(kind).timestamp(edge.index, presentation);
+    const Target before(time, CMTimeMake(-1, time.timescale));
+    auto previous = seek(operation, kind, before, presentation, {}, true);
+    if (previous.position.window) {
+      if (auto mapped =
+              adjacent_in_window(previous.position.window, edge, kind, presentation, false);
+          mapped.window)
+        return {std::move(mapped)};
+    } else if (!retry_acquisition(operation, previous.error)) {
+      return previous;
+    }
+  }
   std::optional<WindowRequest> replay_request;
   if (kind == TrackKind::video && forward &&
       (prefer_ts_gop_replay(*head.window->identity) ||

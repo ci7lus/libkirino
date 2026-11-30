@@ -492,7 +492,7 @@ if(BUILD_TESTING)
         COMMAND ffmpeg -nostdin -hide_banner -loglevel error
           -f lavfi -i "testsrc2=size=${size}:rate=30000/1001" -f lavfi -i "sine=frequency=700:sample_rate=48000"
           -t "${seconds}" -vf "${filter}" -c:v libx265 -threads:v 1 -preset veryfast -crf "${quality}"
-          -x265-params "keyint=${gop}:min-keyint=${gop}:scenecut=0:pools=1:frame-threads=1:log-level=error"
+          -x265-params "keyint=${gop}:min-keyint=${gop}:scenecut=0:pools=1:frame-threads=1:log-level=error${ARGN}"
           -pix_fmt yuv420p -c:a aac -ac 2 -f mpegts -y "${fixture}")
       set_tests_properties(media_reader_fixture_hevc_${name} PROPERTIES FIXTURES_SETUP media_reader_hevc_${name}_input TIMEOUT 60)
       add_test(NAME media_extension_reader_hevc_${name} COMMAND media_extension_reader_tests "${fixture}" "${mode}")
@@ -502,6 +502,12 @@ if(BUILD_TESTING)
       "drawbox=w=iw:h=ih:t=fill:color=black:enable='between(t,3,11)+between(t,20,22)',noise=alls=55:allf=t:enable='between(t,14,17)'")
     add_hevc_gop_test(tail hevc-tail 320x180 13 150 23 "drawbox=w=iw:h=ih:t=fill:color=black:enable='between(t,3,11)'")
     add_hevc_gop_test(burst hevc-burst 960x540 9 120 17 "noise=alls=55:allf=t:enable='between(t,2,6.5)'")
+    add_hevc_gop_test(vbv hevc-vbv-window 640x360 40 160 18
+      "drawbox=w=iw:h=ih:t=fill:color=black:enable='between(t,3,11)+between(t,20,22)',noise=alls=55:allf=t:enable='between(t,14,17)'"
+      ":vbv-maxrate=5500:vbv-bufsize=11000")
+    add_hevc_gop_test(vbv_long hevc-vbv-long 1280x720 28 150 21
+      "drawbox=w=iw:h=ih:t=fill:color=black:enable='between(t,3,11)+between(t,20,22)',noise=alls=55:allf=t:enable='between(t,14,17)'"
+      ":vbv-maxrate=12000:vbv-bufsize=24000")
     set(pcm_preroll_fixture "${CMAKE_CURRENT_BINARY_DIR}/media-reader-pcm-preroll.ts")
     add_test(NAME media_reader_fixture_pcm_preroll
       COMMAND ffmpeg -nostdin -hide_banner -loglevel error

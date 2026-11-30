@@ -1522,6 +1522,52 @@ void test_hevc_tail(NSData *bytes) {
   CHECK_LE(source.bytesRead, bytes.length * 4);
 }
 
+void test_hevc_vbv_seek(NSData *bytes, int frame) {
+  auto source = [[TestByteSource alloc] initWithBytes:bytes mode:ReadMode::inline_read];
+  auto video = tracks(open(source))[0];
+  const auto expected = CMTimeAdd(CMTimeMake(1024, 48000), CMTimeMake(frame * 1001, 30000));
+  auto cursor = at(video, CMTimeAdd(expected, CMTimeMake(1, 1000000)));
+  CHECK_EQ(CMTimeCompare(cursor.presentationTimeStamp, expected), 0);
+  CHECK_EQ(step(cursor, 1, true), 1);
+  CHECK_EQ(
+      CMTimeCompare(cursor.presentationTimeStamp, CMTimeAdd(expected, CMTimeMake(1001, 30000))), 0);
+}
+
+void test_hevc_vbv_window_steps(NSData *bytes, int request, int64_t first_pts) {
+  using namespace kirino::media_reader;
+  for (bool presentation : {false, true}) {
+    for (int64_t count : {-1, 1}) {
+      auto source = [[TestByteSource alloc] initWithBytes:bytes mode:ReadMode::inline_read];
+      ReaderSession session((MEByteSource *)source, bytes.length);
+      const auto window = await<WindowLoad>([&](auto done) {
+        session.perform(^(ReadOperation &operation) {
+          auto result =
+              operation.load({.presentation_time = CMTimeMake(request, 1),
+                              .target = WindowTarget{.time = CMTimeMake(request + 1, 1),
+                                                     .track = TrackKind::audio,
+                                                     .presentation = false,
+                                                     .pcm_through = CMTimeMake(request + 1, 1)}});
+          done(result, result.error);
+        });
+      });
+      const auto start = bookmark_cursor(TrackKind::video, {window.window, 0});
+      CHECK_EQ(CMTimeCompare(start.presentation, CMTimeMake(first_pts, 90000)), 0);
+      const auto moved = await<CursorMove>([&](auto done) {
+        session.perform(^(ReadOperation &operation) {
+          auto result = step_cursor(operation, TrackKind::video, start, count, presentation);
+          done(result, result.error);
+        });
+      });
+      CHECK_EQ(moved.count, count);
+      const auto origin = presentation ? start.presentation : start.decode;
+      const auto wanted = CMTimeAdd(origin, CMTimeMake(count * 1001, 30000));
+      const auto actual =
+          moved.position.track(TrackKind::video).timestamp(moved.position.index, presentation);
+      CHECK_EQ(CMTimeCompare(actual, wanted), 0);
+    }
+  }
+}
+
 void test_long_head(NSData *bytes) {
   auto source = [[TestByteSource alloc] initWithBytes:bytes mode:ReadMode::inline_read];
   auto reader = open(source);
@@ -2049,6 +2095,20 @@ int main(int argc, const char *argv[]) {
       CHECK(bytes.length > 4096);
       if (argc == 3) {
         const std::string_view codec(argv[2]);
+        if (codec == "hevc-vbv-long") {
+          test_hevc_vbv_seek(bytes, 364);
+          test_hevc_vbv_seek(bytes, 411);
+          test_hevc_vbv_window_steps(bytes, 11, 1353270);
+          return 0;
+        }
+        if (codec == "hevc-vbv-window") {
+          test_hevc_vbv_seek(bytes, 275);
+          test_hevc_vbv_seek(bytes, 411);
+          test_hevc_vbv_seek(bytes, 587);
+          test_hevc_vbv_window_steps(bytes, 8, 962880);
+          test_hevc_vbv_window_steps(bytes, 15, 1443360);
+          return 0;
+        }
         if (codec == "hevc-burst") {
           test_hevc_gop_windows(bytes, 270, CMTimeMake(1001, 30000));
           return 0;

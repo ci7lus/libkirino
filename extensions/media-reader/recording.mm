@@ -1530,9 +1530,9 @@ static WindowResult acquire_recording(const KirinoSource &source, const WindowRe
       return failure(KIRINO_UNSUPPORTED);
     if (identity && classified.outer != identity->outer)
       return failure(KIRINO_SOURCE_CHANGED);
-    if (!mmt && (classified.leading_bytes || classified.inner != KIRINO_INNER_TS))
-      return failure(KIRINO_UNSUPPORTED);
     if (!mmt) {
+      if (classified.inner != KIRINO_INNER_TS)
+        return failure(KIRINO_UNSUPPORTED);
       size_t stride;
       switch (classified.outer) {
       case KIRINO_OUTER_TS188:
@@ -1547,7 +1547,10 @@ static WindowResult acquire_recording(const KirinoSource &source, const WindowRe
       default:
         return failure(KIRINO_UNSUPPORTED);
       }
-      if (!window && info.length % stride != 0)
+      // A recording can start in the middle of its first transport packet.
+      if (classified.leading_bytes >= stride)
+        return failure(KIRINO_UNSUPPORTED);
+      if (!window && (info.length - classified.leading_bytes) % stride != 0)
         return failure(KIRINO_INVALID_DATA);
     }
 

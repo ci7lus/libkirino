@@ -251,7 +251,7 @@ void transport_wrappers(const char *path) {
   input.seekable = false;
   const auto plain = open_recording(input.source());
   CHECK_EQ(plain.status, KIRINO_OK);
-  for (size_t stride : {192u, 204u}) {
+  for (size_t stride : {188u, 192u, 204u}) {
     Bytes wrapped{fixture::wrapping(input.data, stride)};
     wrapped.seekable = false;
     const auto result = open_recording(wrapped.source());
@@ -278,6 +278,17 @@ void transport_wrappers(const char *path) {
         CFRelease(want_buffer);
       }
     }
+
+    auto partial_head = wrapped.data;
+    partial_head.insert(partial_head.begin(), 120, 0xff);
+    Bytes fragment{std::move(partial_head)};
+    fragment.seekable = false;
+    const auto resumed = open_recording(fragment.source());
+    CHECK_EQ(resumed.status, KIRINO_OK);
+    CHECK_EQ(CMTimeCompare(resumed.recording->duration(), plain.recording->duration()), 0);
+    const auto &first = result.recording->track(TrackKind::video).samples().front();
+    const auto &after_fragment = resumed.recording->track(TrackKind::video).samples().front();
+    CHECK_EQ(after_fragment.source_offset, first.source_offset + 120);
 
     wrapped.data.pop_back();
     Bytes truncated{std::move(wrapped.data)};

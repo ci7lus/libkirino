@@ -1803,14 +1803,21 @@ void test_ts_partial_audio_head(NSData *bytes) {
   CFRelease(pcm);
 }
 
-void test_ts_partial_tail(NSData *bytes) {
-  auto truncated = [bytes subdataWithRange:NSMakeRange(0, bytes.length - 71)];
-  auto source = [[TestByteSource alloc] initWithBytes:truncated mode:ReadMode::inline_read];
-  auto readers = tracks(open(source));
-  for (id<METrackReader> reader in readers) {
-    auto tail = last(reader);
-    CHECK(CMTimeGetSeconds(tail.presentationTimeStamp) >= 7.5);
-    CHECK_EQ(step(tail, 1), 0);
+void test_ts_packet_fragments(NSData *bytes) {
+  for (const auto range : {NSMakeRange(0, bytes.length - 71), NSMakeRange(68, bytes.length - 68)}) {
+    auto truncated = [bytes subdataWithRange:range];
+    auto source = [[TestByteSource alloc] initWithBytes:truncated mode:ReadMode::inline_read];
+    auto readers = tracks(open(source));
+    for (id<METrackReader> reader in readers) {
+      auto middle = at(reader, CMTimeMake(4, 1));
+      CHECK(std::abs(CMTimeGetSeconds(middle.presentationTimeStamp) - 4) < 0.1);
+      auto buffer = retain_buffer(middle, nil);
+      CHECK(buffer);
+      CFRelease(buffer);
+      auto tail = last(reader);
+      CHECK(CMTimeGetSeconds(tail.presentationTimeStamp) >= 7.5);
+      CHECK_EQ(step(tail, 1), 0);
+    }
   }
 }
 
@@ -2029,7 +2036,7 @@ int main(int argc, const char *argv[]) {
           test_long_audio_edit(bytes);
           test_long_cursor_cancellation(bytes);
           test_ts_partial_audio_head(bytes);
-          test_ts_partial_tail(bytes);
+          test_ts_packet_fragments(bytes);
           return 0;
         }
         if (codec == "retained-cursors") {

@@ -142,6 +142,10 @@ final class AutomaticTransitionTests: XCTestCase, @unchecked Sendable {
     backend.audioResult = .accepted
     backend.videoResult = .accepted
     _ = await session.pump()
+    let deadline = ContinuousClock.now + .seconds(1)
+    while worker.events.admission.bytes != 0, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(1))
+    }
     let expected = (1...5).map { CMTime(value: Int64($0), timescale: 1) }
     XCTAssertEqual(backend.audioPTS, expected)
     XCTAssertEqual(backend.videoPTS, expected)

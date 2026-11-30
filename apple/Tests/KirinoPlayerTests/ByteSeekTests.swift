@@ -150,6 +150,58 @@ final class ByteSeekTests: XCTestCase {
     }
   }
 
+  func testHTTPByteSeekWaitsWithinConnectionTimeout() async throws {
+    try await checkHTTPByteSeekDelay(timeout: 5000, delay: .milliseconds(750), completes: true)
+  }
+
+  func testHTTPByteSeekStillExpiresConnectionTimeout() async throws {
+    try await checkHTTPByteSeekDelay(timeout: 2000, delay: .milliseconds(2500), completes: false)
+  }
+
+  private func checkHTTPByteSeekDelay(timeout: UInt32, delay: Duration, completes: Bool)
+    async throws
+  {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let data = try Data(contentsOf: root.appendingPathComponent(".local/fixtures/group3-images.ts"))
+    let server = try HTTPFixtureServer(.range, body: data, initialBytes: 0)
+    let limits = PlaybackLimits(maxPrepareMilliseconds: timeout, maxRecoveryMilliseconds: 200)
+    let backend = await FakeOutput()
+    await OutputActor.run { backend.autoComplete = true }
+    let output = await AppleOutput(backend: backend)
+    let session = PlaybackSession(
+      output: output, limits: limits,
+      workerFactory: { MediaWorker(limits: limits) })
+    addTeardownBlock {
+      await session.stop()
+      server.stop()
+    }
+    _ = try await session.prepare(
+      PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))),
+      buffering: .init(pastBufferBytes: 0, futureBufferBytes: 65536))
+    let before = server.requests.count
+    server.setResponseMode(fromIndex: before + 1, .rangeDelayed)
+    let requested = expectation(description: "uncached seek opens a range")
+    requested.assertForOverFulfill = false
+    server.onRequest = { requested.fulfill() }
+    let seeking = Task { try await session.seek(toByteFraction: 0.8) }
+    await fulfillment(of: [requested], timeout: 2)
+    try await Task.sleep(for: delay)
+    server.releaseDelayedBodies()
+    do {
+      let result = try await seeking.value
+      XCTAssertTrue(completes)
+      XCTAssertTrue(result.actual.mediaTime.valid)
+      XCTAssertEqual(result.actual.state, .paused)
+    } catch {
+      XCTAssertFalse(completes)
+      inputAssertEqual(error as? PlaybackFailure, .limit)
+      inputAssertEqual(await session.state, .failed)
+    }
+    XCTAssertGreaterThan(server.requests.count, before)
+    await session.stop()
+  }
+
   func testUncachedHTTPTimeSeekReusesInitializationPrefix() async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

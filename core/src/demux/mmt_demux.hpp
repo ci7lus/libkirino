@@ -18,7 +18,7 @@ public:
            timing::TrackBitrates * = nullptr);
   ~MMTDemux();
   KirinoStatus initialize();
-  KirinoStatus next(KirinoPacket **);
+  KirinoStatus next(KirinoPacket **, uint32_t milliseconds = 0);
   void cancel() noexcept;
   void suspend_deadline(bool);
   std::unique_ptr<KirinoCatalog> catalog() const;

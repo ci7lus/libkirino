@@ -333,11 +333,13 @@ struct MMTDemux::Impl {
       config.max_recovery_milliseconds = 5000;
   }
 
-  template <class F> KirinoStatus operation(bool prepare, F &&function) {
+  template <class F> KirinoStatus operation(bool prepare, F &&function, uint32_t milliseconds = 0) {
     if (terminal != KIRINO_OK)
       return terminal;
+    const auto fallback =
+        prepare ? config.max_prepare_milliseconds : config.max_recovery_milliseconds;
     reader.begin(prepare ? config.max_prepare_bytes : config.max_recovery_bytes, UINT64_MAX,
-                 prepare ? config.max_prepare_milliseconds : config.max_recovery_milliseconds);
+                 milliseconds ? milliseconds : fallback);
 
     struct End {
       InputReader &reader;
@@ -480,90 +482,94 @@ KirinoStatus MMTDemux::initialize() {
   });
 }
 
-KirinoStatus MMTDemux::next(KirinoPacket **out) {
+KirinoStatus MMTDemux::next(KirinoPacket **out, uint32_t milliseconds) {
   if (!out)
     return KIRINO_INVALID_DATA;
   *out = nullptr;
   if (!impl_->parser)
     return KIRINO_INVALID_DATA;
-  return impl_->operation(false, [&] {
-    // The packet held after a byte seek is delivered under the same cancel and
-    // terminal checks as one read now.
-    if (impl_->pending) {
-      *out = impl_->pending.release();
-      return KIRINO_OK;
-    }
-    std::shared_ptr<const mmt::Sample> sample;
-    for (;;) {
-      if (impl_->parser->selection_info().acquisition.state == KIRINO_ACQUISITION_STALE)
-        return KIRINO_UNSUPPORTED;
-      const auto status = impl_->parser->next(sample);
-      if (status == KIRINO_END)
-        impl_->finish_runs();
-      if (status != KIRINO_OK && status != KIRINO_AGAIN)
-        return status;
-      if (status == KIRINO_OK)
-        break;
-      const auto read = impl_->read();
-      if (read != KIRINO_OK && read != KIRINO_END)
-        return read;
-    }
-    auto reservation = impl_->budget.reserve(mmt::StorageKind::sample, mmt_packet_storage_bytes);
-    auto packet = std::make_unique<KirinoPacket>();
-    packet->mmt_reservation = std::move(reservation);
-    packet->mmt_sample = std::move(sample);
-    const auto &s = *packet->mmt_sample;
-    const auto &d = s.configuration->data.description;
-    auto &view = packet->view;
-    view.service = d.service;
-    view.track = s.header.track;
-    view.observation = s.header.observation;
-    view.configuration_revision = s.header.configuration_revision;
-    view.codec = d.codec;
-    view.pts = s.header.pts;
-    view.dts = s.header.dts;
-    view.duration = s.header.duration;
-    view.epoch = s.header.epoch;
-    view.corrupt = s.header.corrupt;
-    view.payload = s.payload.data();
-    view.payload_size = s.payload.size();
-    if (s.header.input_range) {
-      view.has_input_range = true;
-      view.input_begin = s.header.input_range->begin;
-      view.input_end = s.header.input_range->end;
-    }
-    view.physical_offset = view.has_input_range ? int64_t(view.input_begin) : -1;
-    view.random_access = s.header.random_access;
-    view.decode_order = s.header.decode_order;
-    view.discontinuity = s.header.discontinuity;
-    auto &analysis = *impl_->observer->mmt();
-    analysis.observe_recording_continuity(s, *impl_->parser);
-    packet->clock = analysis.bind_sample_clock(impl_->identity, {s.header, s.configuration, {}},
-                                               *impl_->parser, impl_->budget);
-    impl_->observe_media(s, packet->clock);
-    if (packet->clock && (d.kind == KIRINO_MEDIA_AUDIO || d.kind == KIRINO_MEDIA_VIDEO))
-      analysis.observe_recording_sample(*packet->clock);
-    impl_->index.observe(s, *impl_->parser);
-    impl_->retire_removed_tracks();
-    if (impl_->config.inspection == KIRINO_INSPECTION_HEADERS_ONLY &&
-        d.kind == KIRINO_MEDIA_VIDEO &&
-        (!impl_->video_formats.contains(d.track.value) || s.header.random_access))
-      if (const auto format = mmt::parse_hevc_format(s.payload, impl_->budget)) {
-        auto found = impl_->video_formats.find(d.track.value);
-        if (found == impl_->video_formats.end()) {
-          auto allocation = impl_->budget.reserve(
-              mmt::StorageKind::catalog, sizeof(Impl::InspectedVideo) + 4 * sizeof(void *));
-          impl_->video_formats.emplace(
-              d.track.value, Impl::InspectedVideo{d.revision, *format, std::move(allocation)});
-        } else
-          found->second.value = *format;
-        impl_->media_cache.reset();
-      }
-    packet->run = impl_->bind_run(s, view.physical_offset);
-    impl_->delivered_epoch = s.header.epoch;
-    *out = packet.release();
-    return KIRINO_OK;
-  });
+  return impl_->operation(
+      false,
+      [&] {
+        // The packet held after a byte seek is delivered under the same cancel and
+        // terminal checks as one read now.
+        if (impl_->pending) {
+          *out = impl_->pending.release();
+          return KIRINO_OK;
+        }
+        std::shared_ptr<const mmt::Sample> sample;
+        for (;;) {
+          if (impl_->parser->selection_info().acquisition.state == KIRINO_ACQUISITION_STALE)
+            return KIRINO_UNSUPPORTED;
+          const auto status = impl_->parser->next(sample);
+          if (status == KIRINO_END)
+            impl_->finish_runs();
+          if (status != KIRINO_OK && status != KIRINO_AGAIN)
+            return status;
+          if (status == KIRINO_OK)
+            break;
+          const auto read = impl_->read();
+          if (read != KIRINO_OK && read != KIRINO_END)
+            return read;
+        }
+        auto reservation =
+            impl_->budget.reserve(mmt::StorageKind::sample, mmt_packet_storage_bytes);
+        auto packet = std::make_unique<KirinoPacket>();
+        packet->mmt_reservation = std::move(reservation);
+        packet->mmt_sample = std::move(sample);
+        const auto &s = *packet->mmt_sample;
+        const auto &d = s.configuration->data.description;
+        auto &view = packet->view;
+        view.service = d.service;
+        view.track = s.header.track;
+        view.observation = s.header.observation;
+        view.configuration_revision = s.header.configuration_revision;
+        view.codec = d.codec;
+        view.pts = s.header.pts;
+        view.dts = s.header.dts;
+        view.duration = s.header.duration;
+        view.epoch = s.header.epoch;
+        view.corrupt = s.header.corrupt;
+        view.payload = s.payload.data();
+        view.payload_size = s.payload.size();
+        if (s.header.input_range) {
+          view.has_input_range = true;
+          view.input_begin = s.header.input_range->begin;
+          view.input_end = s.header.input_range->end;
+        }
+        view.physical_offset = view.has_input_range ? int64_t(view.input_begin) : -1;
+        view.random_access = s.header.random_access;
+        view.decode_order = s.header.decode_order;
+        view.discontinuity = s.header.discontinuity;
+        auto &analysis = *impl_->observer->mmt();
+        analysis.observe_recording_continuity(s, *impl_->parser);
+        packet->clock = analysis.bind_sample_clock(impl_->identity, {s.header, s.configuration, {}},
+                                                   *impl_->parser, impl_->budget);
+        impl_->observe_media(s, packet->clock);
+        if (packet->clock && (d.kind == KIRINO_MEDIA_AUDIO || d.kind == KIRINO_MEDIA_VIDEO))
+          analysis.observe_recording_sample(*packet->clock);
+        impl_->index.observe(s, *impl_->parser);
+        impl_->retire_removed_tracks();
+        if (impl_->config.inspection == KIRINO_INSPECTION_HEADERS_ONLY &&
+            d.kind == KIRINO_MEDIA_VIDEO &&
+            (!impl_->video_formats.contains(d.track.value) || s.header.random_access))
+          if (const auto format = mmt::parse_hevc_format(s.payload, impl_->budget)) {
+            auto found = impl_->video_formats.find(d.track.value);
+            if (found == impl_->video_formats.end()) {
+              auto allocation = impl_->budget.reserve(
+                  mmt::StorageKind::catalog, sizeof(Impl::InspectedVideo) + 4 * sizeof(void *));
+              impl_->video_formats.emplace(
+                  d.track.value, Impl::InspectedVideo{d.revision, *format, std::move(allocation)});
+            } else
+              found->second.value = *format;
+            impl_->media_cache.reset();
+          }
+        packet->run = impl_->bind_run(s, view.physical_offset);
+        impl_->delivered_epoch = s.header.epoch;
+        *out = packet.release();
+        return KIRINO_OK;
+      },
+      milliseconds);
 }
 
 void MMTDemux::cancel() noexcept {

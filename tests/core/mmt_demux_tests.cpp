@@ -578,6 +578,43 @@ static void information_updates_do_not_change_the_media_catalog() {
   CHECK(!backend.catalog_changed(*before));
 }
 
+static void packet_read_uses_its_requested_allowance() {
+  for (const auto milliseconds : {50u, 1500u}) {
+    struct DelayedSource : input_test::Source {
+      using input_test::Source::Source;
+      bool delay = false;
+    };
+
+    auto wire = classified_wire(false);
+    for (size_t i = 0; i < 4096; ++i)
+      input_test::pad_tlv(wire);
+    DelayedSource state(std::move(wire));
+    state.chunk = 64;
+    auto source = state.callbacks();
+    source.read = [](void *context, uint8_t *bytes, size_t size) {
+      auto &state = *static_cast<DelayedSource *>(context);
+      if (state.delay) {
+        state.delay = false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      }
+      return state.callbacks().read(context, bytes, size);
+    };
+    KirinoInput *raw = nullptr;
+    CHECK_EQ(kirino_input_create(&source, nullptr, &raw), KIRINO_OK);
+    std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input(raw, kirino_input_release);
+    CHECK_EQ(kirino_input_probe(raw), KIRINO_OK);
+    KirinoDemuxConfig config{};
+    config.max_recovery_milliseconds = milliseconds == 50 ? 1500 : 50;
+    kirino::demux::MMTDemux backend(*raw, config, kirino::mmt::Budget{});
+    CHECK_EQ(backend.initialize(), KIRINO_OK);
+    state.delay = true;
+    KirinoPacket *packet = nullptr;
+    CHECK_EQ(backend.next(&packet, milliseconds), milliseconds == 50 ? KIRINO_LIMIT : KIRINO_END);
+    CHECK(!state.delay);
+    CHECK(!packet);
+  }
+}
+
 static void cancellation_unblocks_the_owned_source_reader() {
   auto wire = classified_wire(false);
   for (size_t i = 0; i < 4096; ++i)
@@ -733,6 +770,7 @@ int main(int argc, char **argv) {
     public_dispatch_extracts_without_entering_ts_only_operations();
     information_updates_do_not_change_the_media_catalog();
     public_selection_admits_only_the_chosen_package();
+    packet_read_uses_its_requested_allowance();
     cancellation_unblocks_the_owned_source_reader();
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

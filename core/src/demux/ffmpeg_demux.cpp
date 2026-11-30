@@ -463,7 +463,7 @@ KirinoServiceSelectionInfo KirinoDemux::selection_info() const {
 
 KirinoStatus KirinoDemux::next(KirinoPacket **output) {
   if (mmt)
-    return mmt->next(output);
+    return mmt->next(output, read_timeout_milliseconds());
   if (config.inspection == KIRINO_INSPECTION_HEADERS_ONLY)
     return KIRINO_UNSUPPORTED;
   if (io.interrupted())
@@ -474,7 +474,7 @@ KirinoStatus KirinoDemux::next(KirinoPacket **output) {
     *output = pending.release();
     return KIRINO_OK;
   }
-  Operation operation(io, config.max_recovery_bytes, config.max_recovery_milliseconds);
+  Operation operation(io, config.max_recovery_bytes, read_timeout_milliseconds());
   return read_packet(output);
 }
 

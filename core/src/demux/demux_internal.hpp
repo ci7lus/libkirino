@@ -110,6 +110,12 @@ struct KirinoDemux {
   std::unique_ptr<kirino::timing::TrackBitrates> bitrates;
   kirino::SourceIO io;
   KirinoDemuxConfig config;
+  uint32_t preroll_read_milliseconds = 0;
+
+  uint32_t read_timeout_milliseconds() const noexcept {
+    return preroll_read_milliseconds ? preroll_read_milliseconds : config.max_recovery_milliseconds;
+  }
+
   kirino::selection::Intent selection;
   uint16_t requested_sid = 0;
   KirinoServiceSelectionInfo selection_info() const;

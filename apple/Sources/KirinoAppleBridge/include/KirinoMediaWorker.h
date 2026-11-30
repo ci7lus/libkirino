@@ -81,6 +81,8 @@ typedef struct {
   uint32_t seek_preroll_milliseconds;
   /* Zero uses the demux recovery allowance for position lookup. */
   uint32_t seek_lookup_milliseconds;
+  /* Packet reads while waiting for seek output. Zero keeps the recovery allowance. */
+  uint32_t seek_read_milliseconds;
   size_t max_kd_frames, max_kd_bytes;
   /* Fixed for the worker. Unknown values fail open with INVALID_DATA. */
   KirinoAppleDeinterlace deinterlace;

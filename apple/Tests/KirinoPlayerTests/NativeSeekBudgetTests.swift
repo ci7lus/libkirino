@@ -17,7 +17,8 @@ final class NativeSeekBudgetTests: XCTestCase {
   private func run(
     target: Int64, budget: UInt64, lookupMilliseconds: UInt32 = 0,
     recoveryMilliseconds: UInt32 = 0, lookupDelay: TimeInterval = 0,
-    cancelLookup: Bool = false, postOpenDelay: TimeInterval = 0
+    cancelLookup: Bool = false, postOpenDelay: TimeInterval = 0,
+    readMilliseconds: UInt32 = 0, afterReadyDelay: TimeInterval = 0
   ) throws -> Result {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -33,6 +34,7 @@ final class NativeSeekBudgetTests: XCTestCase {
     config.demux.max_recovery_bytes = budget
     config.demux.max_recovery_milliseconds = recoveryMilliseconds
     config.seek_lookup_milliseconds = lookupMilliseconds
+    config.seek_read_milliseconds = readMilliseconds
     if lookupDelay > 0 {
       input.lookupDelay = lookupDelay
       input.cancelLookup = cancelLookup
@@ -54,6 +56,7 @@ final class NativeSeekBudgetTests: XCTestCase {
     let openedBytes = input.totalBytes
     input.armDelay(postOpenDelay)
     var demand = KirinoAppleDemand(audio: true, video: true, position: KirinoTime())
+    var delayedAfterReady = false
     for _ in 0..<4096 {
       var view = KirinoAppleStepView()
       result.finalStatus = kirino_apple_worker_step(worker, &demand, &view)
@@ -73,7 +76,14 @@ final class NativeSeekBudgetTests: XCTestCase {
           if offer.media.kind == KIRINO_MEDIA_VIDEO { result.video = true }
         }
       }
-      if result.audio && result.video && postOpenDelay == 0 { break }
+      if result.audio && result.video {
+        if afterReadyDelay > 0 && !delayedAfterReady {
+          input.armDelay(afterReadyDelay)
+          delayedAfterReady = true
+        } else if postOpenDelay == 0 && afterReadyDelay == 0 {
+          break
+        }
+      }
       if result.finalStatus != KIRINO_OK && result.finalStatus != KIRINO_AGAIN
         && result.finalStatus != KIRINO_INVALID_DATA
       {
@@ -82,6 +92,36 @@ final class NativeSeekBudgetTests: XCTestCase {
     }
     result.prerollBytes = input.totalBytes - openedBytes
     return result
+  }
+
+  func testPrerollReadAllowanceSurvivesDelayBeyondRecoveryAllowance() throws {
+    let result = try run(
+      target: 6250, budget: 8 * 1024 * 1024,
+      lookupMilliseconds: 1500, recoveryMilliseconds: 50, postOpenDelay: 0.2,
+      readMilliseconds: 1500)
+    XCTAssertEqual(result.openStatus, KIRINO_OK)
+    XCTAssertTrue(result.audio)
+    XCTAssertTrue(result.video)
+    XCTAssertNotEqual(result.finalStatus, KIRINO_LIMIT)
+  }
+
+  func testPrerollReadAllowanceEndsWhenSeekOutputIsReady() throws {
+    let result = try run(
+      target: 1000, budget: 8 * 1024 * 1024,
+      lookupMilliseconds: 1500, recoveryMilliseconds: 50,
+      readMilliseconds: 1500, afterReadyDelay: 0.2)
+    XCTAssertEqual(result.openStatus, KIRINO_OK)
+    XCTAssertTrue(result.audio)
+    XCTAssertTrue(result.video)
+    XCTAssertEqual(result.finalStatus, KIRINO_LIMIT)
+  }
+
+  func testPrerollReadAllowanceStillExpires() throws {
+    let result = try run(
+      target: 6250, budget: 8 * 1024 * 1024,
+      recoveryMilliseconds: 1500, postOpenDelay: 0.2, readMilliseconds: 50)
+    XCTAssertEqual(result.openStatus, KIRINO_OK)
+    XCTAssertEqual(result.finalStatus, KIRINO_LIMIT)
   }
 
   func testLookupAllowanceSurvivesDelayBeyondRecoveryAllowance() throws {

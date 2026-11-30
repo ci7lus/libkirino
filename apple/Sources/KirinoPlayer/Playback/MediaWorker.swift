@@ -490,6 +490,9 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     config.demux.max_recovery_bytes = limits.maxRecoveryBytes
     config.demux.max_prepare_milliseconds = limits.maxPrepareMilliseconds
     config.demux.max_recovery_milliseconds = limits.maxRecoveryMilliseconds
+    if seek != nil, case .http(let request) = prepared.source, request.kind == .recording {
+      config.seek_read_milliseconds = limits.maxPrepareMilliseconds
+    }
     config.decode.video_path = KIRINO_DECODE_PREFER_HARDWARE
     config.decode.max_frame_bytes = limits.maxMediaBytes
     config.max_video_packet_bytes = limits.maxVideoPacketBytes

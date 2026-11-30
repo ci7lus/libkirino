@@ -16,7 +16,7 @@ KirinoStatus KirinoDemux::begin_byte_preroll(uint64_t extra_bytes, bool already_
   byte_seek_allowance = extra_bytes;
   if (already_positioned && !mmt) {
     timing.sought = true;
-    io.begin_byte_seek(read_limit, config.max_recovery_milliseconds);
+    io.begin_byte_seek(read_limit, read_timeout_milliseconds());
   }
   return KIRINO_OK;
 }
@@ -37,8 +37,7 @@ KirinoStatus KirinoDemux::seek_byte(uint64_t requested, KirinoByteSeekResult *ou
   const auto maximum = kirino::demux::byte_seek_preroll(config.max_recovery_bytes);
   const auto preroll = std::min(ts_preroll.value_or(maximum), maximum);
   const auto begin = requested - std::min(requested, preroll);
-  io.begin_byte_seek(config.max_recovery_bytes + byte_seek_allowance,
-                     config.max_recovery_milliseconds);
+  io.begin_byte_seek(config.max_recovery_bytes + byte_seek_allowance, read_timeout_milliseconds());
 
   struct BudgetEnd {
     KirinoDemux &demux;

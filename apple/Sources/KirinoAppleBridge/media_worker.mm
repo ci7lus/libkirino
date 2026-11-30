@@ -749,6 +749,7 @@ struct KirinoAppleWorker {
   uint64_t audio_revision = 0, video_revision = 0;
   uint64_t audio_recovery_bytes = 8 * 1024 * 1024;
   uint32_t audio_recovery_milliseconds = 5000;
+  uint32_t seek_read_milliseconds = 0;
 
   struct CaptionStore {
     KirinoTrackID identity;
@@ -2215,6 +2216,7 @@ struct KirinoAppleWorker {
         admission_limit = {};
         input.exceeded = {};
         reading_input = true;
+        demux->preroll_read_milliseconds = seek_pending_tracks.empty() ? 0 : seek_read_milliseconds;
         auto status = kirino_demux_next(demux.get(), &raw);
         reading_input = false;
         if (status == KIRINO_LIMIT)
@@ -2506,6 +2508,10 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
       }
     }
     worker->opening->completion.complete();
+    if (config.start_mode == KIRINO_APPLE_START_RECORDING_SEEK) {
+      worker->seek_read_milliseconds = config.seek_read_milliseconds;
+      demux->preroll_read_milliseconds = config.seek_read_milliseconds;
+    }
     if (config.start_mode == KIRINO_APPLE_START_RECORDING_SEEK &&
         config.seek_target.kind == KIRINO_APPLE_SEEK_MEDIA_TIME) {
       // MMT has no media-time lookup; callers start it at an estimated byte

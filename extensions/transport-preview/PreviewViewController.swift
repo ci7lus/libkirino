@@ -99,10 +99,12 @@ private final class TransportPreviewSource {
     ]
     guard
       layouts.contains(where: { layout in
-        prefix.count > layout.syncOffset + 4 * layout.stride
-          && (0..<5).allSatisfy {
-            prefix[layout.syncOffset + $0 * layout.stride] == 0x47
-          }
+        let lastSyncOffset = layout.syncOffset + 4 * layout.stride
+        guard prefix.count > lastSyncOffset else { return false }
+        let starts = 0..<min(layout.stride, prefix.count - lastSyncOffset)
+        return starts.contains { start in
+          (0..<5).allSatisfy { prefix[start + layout.syncOffset + $0 * layout.stride] == 0x47 }
+        }
       })
     else {
       throw CocoaError(.fileReadCorruptFile)

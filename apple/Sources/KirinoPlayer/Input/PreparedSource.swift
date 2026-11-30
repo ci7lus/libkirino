@@ -355,12 +355,16 @@ final class PreparedSource: @unchecked Sendable {
     guard current else { throw InputFailure.cancelled }
     return try await open(purpose: .durationProbe)
   }
-  func finishInitialization(for opened: OpenedRawInput) {
-    let primary = lock.withLock {
+  func primaryHTTPInput(for opened: OpenedRawInput) -> HTTPInput? {
+    lock.withLock {
       opened.isPrimary && opened.connection == connection
         && opened.id == primaryOpenID ? primaryHTTP : nil
     }
-    if let prefix = primary?.recordingBootstrap?.finishInitialization(), !prefix.isEmpty {
+  }
+  func finishInitialization(for opened: OpenedRawInput) {
+    if let prefix = primaryHTTPInput(for: opened)?.recordingBootstrap?.finishInitialization(),
+      !prefix.isEmpty
+    {
       lock.withLock {
         if opened.connection == connection, initializationPrefix == nil {
           initializationPrefix = prefix

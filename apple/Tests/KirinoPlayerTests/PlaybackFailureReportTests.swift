@@ -163,6 +163,38 @@ final class PlaybackFailureReportTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(report.diagnostic.context?.platformError, .httpStatus(code: 401))
   }
 
+  func testRefusedRecordingSeekRangeReportsHTTPStatusDuringClassification() async throws {
+    for cached in [false, true] {
+      let server = try HTTPFixtureServer(.range, reopenMode: .originTimeout)
+      defer { server.stop() }
+      let source = try PreparedSource(
+        PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))),
+        buffering: cached
+          ? .init(buffers: .init(pastBufferBytes: 1_048_576, futureBufferBytes: 65536)) : nil)
+      let first = try await source.open(purpose: .prepare)
+      first.driver.cancel()
+      await first.driver.join()
+
+      let worker = MediaWorker(limits: .init(maxRecoveryBytes: 65536))
+      defer { worker.cancel() }
+      worker.start(
+        source: source, purpose: .recordingSeek, service: .automatic,
+        generation: 2, seek: .byteOffset(131072))
+      var diagnostic: PlaybackDiagnostic?
+      for await event in worker.events {
+        if case .failed(_, _, let value, _) = event {
+          diagnostic = value
+          break
+        }
+        worker.events.acknowledgeUnstaged(event)
+      }
+      XCTAssertTrue(server.requests.contains { $0.lowercased().contains("range: bytes=98304-") })
+      XCTAssertEqual(diagnostic?.code, Int32(KIRINO_IO_ERROR.rawValue))
+      XCTAssertEqual(diagnostic?.context?.openPhase, .inputClassification)
+      XCTAssertEqual(diagnostic?.context?.platformError, .httpStatus(code: 522), "cached=\(cached)")
+    }
+  }
+
   @OutputActor func testUnreachableLiveOpenReportsTheURLError() async throws {
     let report = try await failedLiveOpen(.disconnectBeforeHeaders)
     XCTAssertEqual(report.diagnostic.origin, .workerOpen)

@@ -332,7 +332,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
                     generation: generation,
                     nativeStatus: ((error as? MediaInputFailure)?.status ?? detail?.nativeStatus)
                       .map { Int32($0.rawValue) },
-                    platformError: (error as? HTTPOpenFailure)?.platformError,
+                    platformError: (error as? HTTPOpenFailure)?.platformError
+                      ?? (error as? MediaInputFailure)?.platformError,
                     inputFailure: error as? InputFailure,
                     openPhase: detail?.phase ?? (error as? MediaInputFailure)?.phase ?? .inputOpen),
                   dvrContext: failure.diagnostic.dvrContext)))

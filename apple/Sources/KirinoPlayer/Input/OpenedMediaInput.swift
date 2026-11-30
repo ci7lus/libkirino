@@ -22,6 +22,7 @@ struct MediaInputFailure: Error, @unchecked Sendable {
   let raw: OpenedRawInput
   var failure: PlaybackFailure? = nil
   var phase: PlaybackOpenPhase = .inputClassification
+  var platformError: PlaybackPlatformError? = nil
 }
 
 final class OpenedMediaInput: @unchecked Sendable {
@@ -50,7 +51,10 @@ final class OpenedMediaInput: @unchecked Sendable {
     var report = KirinoDemuxOpenInfo()
     let status = kirino_apple_open_input(&source, raw.identity.handle, &config, &created, &report)
     guard status == KIRINO_OK, let created else {
-      throw MediaInputFailure(status: status, report: report, raw: raw)
+      let platformError =
+        status == KIRINO_IO_ERROR ? prepared.primaryHTTPInput(for: raw)?.platformError : nil
+      throw MediaInputFailure(
+        status: status, report: report, raw: raw, platformError: platformError)
     }
     var phase = PlaybackOpenPhase.inputClassification
     do {

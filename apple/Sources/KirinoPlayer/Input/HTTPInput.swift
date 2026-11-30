@@ -33,6 +33,7 @@ final class HTTPInput: InputDriver, @unchecked Sendable {
   }
   var capabilities: InputCapabilities { connection.capabilities }
   var identityWitness: InputWitness { connection.identityWitness }
+  var platformError: PlaybackPlatformError? { connection.platformError }
   var bytesFetched: Int { connection.bytesFetched }
   var transportBytesReceived: Int64 { connection.transportBytesReceived }
   var peakBufferBytes: Int { connection.peakBufferBytes }
@@ -234,7 +235,8 @@ private final class HTTPConnection: @unchecked Sendable {
   private enum Phase {
     case idle
     case opening(CheckedContinuation<InputCapabilities, Error>)
-    case ready, failed, cancelled
+    case ready, cancelled
+    case failed(PlaybackPlatformError?)
   }
   private enum BodyPlan {
     case sequential(length: UInt64?)
@@ -352,6 +354,12 @@ private final class HTTPConnection: @unchecked Sendable {
     lock.withLock {
       completedTransportBytes
         + min(max(0, transfer?.bytesReceived ?? 0), Int64.max - completedTransportBytes)
+    }
+  }
+  var platformError: PlaybackPlatformError? {
+    lock.withLock {
+      guard case .failed(let error) = phase else { return nil }
+      return error
     }
   }
   var peakBufferBytes: Int { lock.withLock { max(peak, buffer.peakBytes) } }
@@ -515,7 +523,7 @@ private final class HTTPConnection: @unchecked Sendable {
     var opening: CheckedContinuation<InputCapabilities, Error>?
     if token == revision {
       if case .opening(let continuation) = phase { opening = continuation }
-      phase = .failed
+      phase = .failed((error as? HTTPOpenFailure)?.platformError)
       info = InputCapabilities(finite: info.finite, seekable: false, length: info.length)
     }
     lock.unlock()
@@ -609,6 +617,8 @@ private final class HTTPConnection: @unchecked Sendable {
   ) throws
     -> BodyPlan
   {
+    // Error responses describe the failed request and may have their own validators.
+    if response.statusCode >= 400 && response.statusCode != 416 { throw InputFailure.ioError }
     if let encoding = response.value(forHTTPHeaderField: "Content-Encoding"),
       encoding.lowercased() != "identity"
     {

@@ -4,8 +4,8 @@ import Network
 
 final class HTTPFixtureServer: @unchecked Sendable {
   enum Mode: Sendable {
-    case range, rangeTruncated, disconnectBeforeHeaders, unauthorized, changed, ignored, truncated,
-      delayed, headersOnly, wrongRange,
+    case range, rangeTruncated, disconnectBeforeHeaders, unauthorized, originTimeout, changed,
+      ignored, truncated, delayed, headersOnly, wrongRange,
       unsatisfied, live, redirect, rangeDelayed, rangeOpenDelayed, reopenChanged, reopenLength,
       reopenIgnored, reopenRedirect, noValidator, persistent, persistentDelayed, shortRange,
       overlongRange, nonAuthoritative, rangePastEnd, rangeLengthMismatch, sameOriginRedirect,
@@ -155,6 +155,14 @@ final class HTTPFixtureServer: @unchecked Sendable {
     }
     if mode == .disconnectBeforeHeaders {
       connection.cancel()
+      return
+    }
+    if mode == .originTimeout {
+      send(
+        connection,
+        header:
+          "HTTP/1.1 522 Connection Timed Out\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        data: Data())
       return
     }
     if mode == .unauthorized {

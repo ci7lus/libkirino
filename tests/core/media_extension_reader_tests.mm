@@ -1422,7 +1422,11 @@ void test_avc_presentation_window(NSData *bytes) {
   const auto info = await<MEFileInfo *>(
       [&](auto completion) { [reader loadFileInfoWithCompletionHandler:completion]; });
   CHECK(info && CMTIME_IS_NUMERIC(info.duration));
-  auto cursor = at(tracks(reader)[0], kCMTimeZero);
+  auto video = tracks(reader)[0];
+  const auto before_keyframe = CMTimeAdd(CMTimeMake(1024, 48000), CMTimeMake(490 * 1001, 30000));
+  auto sought = at(video, CMTimeAdd(before_keyframe, CMTimeMake(1, 50)));
+  CHECK_EQ(CMTimeCompare(sought.presentationTimeStamp, before_keyframe), 0);
+  auto cursor = at(video, kCMTimeZero);
   for (int64_t frame = 0; frame < 779; ++frame) {
     const auto expected = CMTimeAdd(CMTimeMake(1024, 48000), CMTimeMake(frame * 1001, 30000));
     CHECK_EQ(CMTimeCompare(cursor.presentationTimeStamp, expected), 0);

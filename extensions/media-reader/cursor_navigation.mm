@@ -309,8 +309,9 @@ CursorMove seek(ReadOperation &operation, TrackKind kind, const Target &target, 
     }
     const bool positioned_by_byte = request.byte_offset.has_value();
     request.target->include_next_video_sample = include_next_video_sample;
-    request.target->stop_at_video_target =
-        kind == TrackKind::video && (positioned_by_byte || identity.ts_hevc_pid) && attempt > 0;
+    request.target->stop_at_video_target = kind == TrackKind::video &&
+                                           (positioned_by_byte || prefer_ts_gop_replay(identity)) &&
+                                           attempt > 0;
     if (kind == TrackKind::audio)
       request.target->pcm_through = request.target->time;
     auto window = operation.load(request);
@@ -334,9 +335,9 @@ CursorMove seek(ReadOperation &operation, TrackKind kind, const Target &target, 
     const Target first(first_time);
     const bool starts_late = target.compare(first_time) < 0;
     if (starts_late) {
-      // A timestamp seek can repeatedly land on the same HEVC access point.
+      // A timestamp seek can repeatedly land on the same access point.
       // Reacquire the preceding GOP within the TS recovery allowance.
-      if (kind == TrackKind::video && !positioned_by_byte && identity.ts_hevc_pid &&
+      if (kind == TrackKind::video && !positioned_by_byte && prefer_ts_gop_replay(identity) &&
           track.samples().front().source_offset >= 0) {
         const auto offset = uint64_t(track.samples().front().source_offset);
         if (operation.bytes_read() >= max_ts_recovery_bytes)

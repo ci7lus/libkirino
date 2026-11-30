@@ -1479,16 +1479,16 @@ void test_avc_presentation_window(NSData *bytes) {
   }
 }
 
-void test_hevc_gop_windows(NSData *bytes) {
+void test_hevc_gop_windows(NSData *bytes, int frames, CMTime period) {
   for (bool presentation : {false, true}) {
     auto source = [[TestByteSource alloc] initWithBytes:bytes mode:ReadMode::inline_read];
     auto video = tracks(open(source))[0];
     auto cursor = presentation ? at(video, kCMTimeZero) : first(video);
     const auto start = presentation ? cursor.presentationTimeStamp : cursor.decodeTimeStamp;
-    for (int frame = 1; frame < 600; ++frame) {
+    for (int frame = 1; frame < frames; ++frame) {
       CHECK_EQ(step(cursor, 1, presentation), 1);
       const auto time = presentation ? cursor.presentationTimeStamp : cursor.decodeTimeStamp;
-      CHECK_EQ(CMTimeCompare(time, CMTimeAdd(start, CMTimeMake(frame, 30))), 0);
+      CHECK_EQ(CMTimeCompare(time, CMTimeAdd(start, CMTimeMultiply(period, frame))), 0);
     }
     CHECK_EQ(step(cursor, 1, presentation), 0);
     CHECK_LE(source.bytesRead, bytes.length * 4);
@@ -2022,8 +2022,12 @@ int main(int argc, const char *argv[]) {
       CHECK(bytes.length > 4096);
       if (argc == 3) {
         const std::string_view codec(argv[2]);
+        if (codec == "hevc-vbr-window") {
+          test_hevc_gop_windows(bytes, 779, CMTimeMake(1001, 30000));
+          return 0;
+        }
         if (codec == "hevc-window") {
-          test_hevc_gop_windows(bytes);
+          test_hevc_gop_windows(bytes, 600, CMTimeMake(1, 30));
           return 0;
         }
         if (codec == "avc-window") {

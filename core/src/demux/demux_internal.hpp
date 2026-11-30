@@ -115,7 +115,7 @@ struct KirinoDemux {
   KirinoServiceSelectionInfo selection_info() const;
   KirinoStatus begin_byte_preroll(uint64_t extra_bytes, bool already_positioned,
                                   uint64_t &read_limit);
-  KirinoStatus seek_byte(uint64_t, KirinoByteSeekResult *);
+  KirinoStatus seek_byte(uint64_t, KirinoByteSeekResult *, std::optional<uint64_t> ts_preroll = {});
   void invalidate_seek();
   std::optional<KirinoDVRClockBinding> dvr_binding;
   std::optional<kirino::time::DVRClock> dvr_time;

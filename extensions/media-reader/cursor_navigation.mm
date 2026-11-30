@@ -24,6 +24,7 @@ namespace {
 using Window = std::shared_ptr<const RecordingWindow>;
 
 constexpr uint64_t mib = 1024 * 1024;
+constexpr uint64_t ts_replay_preroll = 128 * 1024;
 constexpr uint64_t high_rate_bytes_per_second = 8 * mib;
 constexpr long double backward_byte_seek_lead = 0.65L;
 
@@ -408,7 +409,7 @@ std::optional<WindowRequest> replay_video_position(const CursorPosition &positio
   // Reopen near the known access point. A full byte preroll at a low
   // bitrate can exhaust the AU limit before the cursor reaches this GOP.
   if (prefer_ts_gop_replay(*position.window->identity))
-    request.byte_preroll = 128 * 1024;
+    request.byte_preroll = ts_replay_preroll;
   if (position.window->identity->outer == KIRINO_OUTER_TLV) {
     // Keep a preceding GOP for recovery. Its observed byte distance can be
     // much smaller than the demuxer's default pre-roll in a low-rate scene.
@@ -633,20 +634,43 @@ CursorMove adjacent(ReadOperation &operation, TrackKind kind, const CursorPositi
   const auto estimate = estimate_byte(operation, *head.window, kind, time);
   const bool byte_seek = prefer_byte_seek(operation, *head.window, estimate);
   const auto &edge_sample = edge.track(kind).sample_block(edge.index);
+  std::optional<WindowRequest> replay_request;
   if (kind == TrackKind::video && forward &&
       (prefer_ts_gop_replay(*head.window->identity) ||
        (presentation && (byte_seek || edge_sample.random_access || edge_sample.partial_sync)))) {
-    // Use the preceding GOP to verify the picture before the edge.
-    if (const auto request = replay_video_position(edge, forward, /*needs_overlap=*/true)) {
-      auto replay = operation.load(*request);
-      if (replay.window) {
-        if (auto mapped = adjacent_in_window(replay.window, edge, kind, presentation, forward);
-            mapped.window)
-          return {std::move(mapped)};
-      } else if (!retry_acquisition(operation, replay.error)) {
-        return {{}, replay.error};
-      }
+    replay_request = replay_video_position(edge, forward, /*needs_overlap=*/true);
+  } else if (kind == TrackKind::audio && forward && edge_sample.source_offset < 0 &&
+             head.window->identity->ts_hevc_pid && valid_cursor_time(pcm_through)) {
+    // An AAC frame inside a PES can lack a byte position. Use a nearby
+    // picture from the same multiplex, then verify the PCM overlap below.
+    const auto pictures = edge.track(TrackKind::video).samples();
+    const auto prior = std::find_if(pictures.rbegin(), pictures.rend(), [&](const Sample &picture) {
+      return picture.source_offset >= 0 && CMTimeCompare(picture.decode, edge_sample.decode) <= 0;
+    });
+    if (prior != pictures.rend())
+      replay_request = WindowRequest{.byte_offset = uint64_t(prior->source_offset),
+                                     .target = WindowTarget{.time = target.ceil_to_microseconds(),
+                                                            .track = kind,
+                                                            .presentation = presentation,
+                                                            .pcm_through = pcm_through,
+                                                            .stop_at_pcm_target = true},
+                                     .byte_preroll = ts_replay_preroll};
+  }
+  while (replay_request) {
+    auto replay = operation.load(*replay_request);
+    if (replay.window) {
+      if (auto mapped = adjacent_in_window(replay.window, edge, kind, presentation, forward);
+          mapped.window)
+        return {std::move(mapped)};
+    } else if (!retry_acquisition(operation, replay.error)) {
+      return {{}, replay.error};
     }
+    if (kind != TrackKind::video || !prefer_ts_gop_replay(*head.window->identity) ||
+        !replay_request->byte_preroll.value_or(0))
+      break;
+    // The preroll can start at an earlier GOP and fill the window before
+    // reaching the edge. Retry at the observed access point itself.
+    replay_request->byte_preroll = 0;
   }
   const auto offset = edge_sample.source_offset;
   const auto observed = offset >= 0 ? std::optional(uint64_t(offset)) : std::nullopt;

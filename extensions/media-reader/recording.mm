@@ -2,6 +2,7 @@
 #include "recording.hpp"
 #include "annex_b.hpp"
 #include "api/frame_internal.hpp"
+#include "api/status_boundary.hpp"
 #include "audio_downmix.hpp"
 #include "demux/adts_inspection.hpp"
 #include "demux/demux_internal.hpp"
@@ -1606,13 +1607,10 @@ static WindowResult acquire_recording(const KirinoSource &source, const WindowRe
 
     if (byte_seek && !reopen_mmt) {
       KirinoByteSeekResult seek{};
-      auto offset = *window->byte_offset;
-      if (window->byte_preroll && offset < info.length) {
-        const auto preroll = demux::byte_seek_preroll(config.max_recovery_bytes);
-        offset +=
-            std::min(preroll - std::min(preroll, *window->byte_preroll), info.length - 1 - offset);
-      }
-      status = status_of(kirino_demux_seek_byte(demux.get(), offset, &seek));
+      // Choose the physical preroll directly so an access point near EOF
+      // can still be reopened without moving its requested offset past EOF.
+      status = status_of(api::boundary(
+          [&] { return demux->seek_byte(*window->byte_offset, &seek, window->byte_preroll); }));
       if (status != KIRINO_OK)
         return failure(status);
       physical_start = seek.seek_offset;

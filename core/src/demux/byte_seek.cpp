@@ -21,7 +21,8 @@ KirinoStatus KirinoDemux::begin_byte_preroll(uint64_t extra_bytes, bool already_
   return KIRINO_OK;
 }
 
-KirinoStatus KirinoDemux::seek_byte(uint64_t requested, KirinoByteSeekResult *out) {
+KirinoStatus KirinoDemux::seek_byte(uint64_t requested, KirinoByteSeekResult *out,
+                                    std::optional<uint64_t> ts_preroll) {
   if (mmt)
     return out ? mmt->seek_byte(requested, *out) : KIRINO_INVALID_DATA;
   const auto info = io.info();
@@ -33,7 +34,9 @@ KirinoStatus KirinoDemux::seek_byte(uint64_t requested, KirinoByteSeekResult *ou
   if (requested >= info.length || requested > uint64_t(INT64_MAX) ||
       info.length > uint64_t(INT64_MAX))
     return KIRINO_INVALID_DATA;
-  const auto begin = kirino::demux::byte_seek_begin(requested, config.max_recovery_bytes);
+  const auto maximum = kirino::demux::byte_seek_preroll(config.max_recovery_bytes);
+  const auto preroll = std::min(ts_preroll.value_or(maximum), maximum);
+  const auto begin = requested - std::min(requested, preroll);
   io.begin_byte_seek(config.max_recovery_bytes + byte_seek_allowance,
                      config.max_recovery_milliseconds);
 

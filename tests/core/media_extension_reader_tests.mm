@@ -1568,6 +1568,23 @@ void test_hevc_vbv_window_steps(NSData *bytes, int request, int64_t first_pts) {
   }
 }
 
+void test_hevc_vbv_decode_lookahead(NSData *bytes) {
+  auto source = [[TestByteSource alloc] initWithBytes:bytes mode:ReadMode::inline_read];
+  auto video = tracks(open(source))[0];
+  auto cursor = at(video, CMTimeMakeWithSeconds(13.73568, 60000));
+  while (!cursor.syncInfo.sampleIsFullSync)
+    CHECK_EQ(step(cursor, -1), -1);
+  const auto before = source.bytesRead;
+  // A decoder advances in DTS order while querying the next presented picture.
+  // Lookahead at an unsettled window edge must not replay the GOP every few AUs.
+  for (int i = 0; i < 500; ++i) {
+    id<MESampleCursor> next = [cursor copyWithZone:nil];
+    CHECK_EQ(step(next, 1, true), 1);
+    CHECK_EQ(step(cursor, 1), 1);
+  }
+  CHECK_LE(source.bytesRead - before, bytes.length * 4);
+}
+
 void test_long_head(NSData *bytes) {
   auto source = [[TestByteSource alloc] initWithBytes:bytes mode:ReadMode::inline_read];
   auto reader = open(source);
@@ -2099,6 +2116,7 @@ int main(int argc, const char *argv[]) {
           test_hevc_vbv_seek(bytes, 364);
           test_hevc_vbv_seek(bytes, 411);
           test_hevc_vbv_window_steps(bytes, 11, 1353270);
+          test_hevc_vbv_decode_lookahead(bytes);
           return 0;
         }
         if (codec == "hevc-vbv-window") {

@@ -53,6 +53,11 @@ bool retry_acquisition(ReadOperation &operation, NSError *error) {
          [reason isEqualToString:@"end-of-stream"] || [reason isEqualToString:@"limit"];
 }
 
+size_t gop_replay_limit(ReadOperation &operation) {
+  const auto budget = std::min(operation.remaining_read_bytes(), size_t(max_recording_read_bytes));
+  return budget - std::min(budget, size_t(mib));
+}
+
 struct Target {
   __int128 numerator;
   int64_t denominator;
@@ -322,7 +327,12 @@ CursorMove seek(ReadOperation &operation, TrackKind kind, const Target &target, 
   const auto estimated = estimate_byte(operation, *head.window, kind, time);
   const bool byte_seek = prefer_byte_seek(operation, *head.window, estimated);
   if (known_position && (byte_seek || prefer_ts_gop_replay(identity))) {
-    auto replay = operation.load(*known_position);
+    auto request = *known_position;
+    if (include_next_video_sample && identity.ts_hevc_pid && request.target &&
+        !request.target->stop_at_video_target) {
+      request.target->gop_read_limit = gop_replay_limit(operation);
+    }
+    auto replay = operation.load(request);
     if (replay.window) {
       if (auto found = local_seek(replay.window, kind, target, presentation); found.position.window)
         return found;
@@ -362,6 +372,9 @@ CursorMove seek(ReadOperation &operation, TrackKind kind, const Target &target, 
     }
     const bool positioned_by_byte = request.byte_offset.has_value();
     request.target->include_next_video_sample = include_next_video_sample;
+    if (include_next_video_sample && identity.ts_hevc_pid) {
+      request.target->gop_read_limit = gop_replay_limit(operation);
+    }
     request.target->stop_at_video_target =
         positioned_by_byte ? kind == TrackKind::video && attempt > 0 : ts_video;
     if (kind == TrackKind::audio)
@@ -750,9 +763,7 @@ CursorMove adjacent(ReadOperation &operation, TrackKind kind, const CursorPositi
   while (replay_request) {
     if (kind == TrackKind::video && head.window->identity->ts_hevc_pid &&
         !replay_request->target->stop_at_video_target) {
-      const auto budget =
-          std::min(operation.remaining_read_bytes(), size_t(max_recording_read_bytes));
-      replay_request->target->gop_read_limit = budget - std::min(budget, size_t(mib));
+      replay_request->target->gop_read_limit = gop_replay_limit(operation);
     }
     auto replay = operation.load(*replay_request);
     if (replay.window) {

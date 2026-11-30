@@ -48,7 +48,7 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
     } else {
       try await wait { backend.videoPTS.count == 50 }
     }
-    inputAssertEqual(await session.observation().nativeProducedVideoFrames, 50)
+    try await wait { await session.observation().nativeProducedVideoFrames == 50 }
     let failure = await session.pictureInPictureFailure()
     let usage = await session.pictureInPictureUsage()
     XCTAssertNil(failure, "\(usage)")

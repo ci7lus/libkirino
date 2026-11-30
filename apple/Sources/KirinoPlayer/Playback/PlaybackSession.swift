@@ -2174,6 +2174,7 @@ public actor PlaybackSession {
 
   init(
     output: AppleOutput, limits: PlaybackLimits = PlaybackLimits(),
+    coverIsReady: @escaping @MainActor @Sendable () -> Bool = { true },
     imageRenderer:
       @escaping @Sendable (DisplayImageSource, ImageCaptureRequest, ImageCapture.CaptionRaster?)
       throws -> CapturedImage = {
@@ -2188,6 +2189,7 @@ public actor PlaybackSession {
     captionOverlay = overlay
     captionPresentation = CaptionPresentationMailbox(
       apply: { $0.apply(to: overlay) },
+      coverIsReady: coverIsReady,
       didApply: { [invalidations = informationExecutor.invalidations] in invalidations.signal() })
     self.limits = limits
     captionBudget = CaptionBudget(limits: limits)
@@ -5586,20 +5588,15 @@ public actor PlaybackSession {
         return .progress
       }
     }
-    if media.kind == .video, normalActivity == .active, holdingFrozen,
-      !captionPresentation.isCoverReady
-    {
-      if state == .paused { return .backpressure }
-      droppedVideoFrames += 1
-      _ = pending.remove(media)
-      wake.signal()
-      return .progress
-    }
     guard accepts(media) else {
       _ = pending.remove(media)
       replay.removeAll { $0 === media }
       return .progress
     }
+    let waitingForCover =
+      media.kind == .video && normalActivity == .active
+      && holdingFrozen && !captionPresentation.isCoverReady
+    if waitingForCover && state == .paused { return .backpressure }
     if media.kind == .video, anchored {
       let position = await output.currentTime
       guard token == generation, outputEpoch == epoch, acceptsVideo(media) else {
@@ -5619,6 +5616,8 @@ public actor PlaybackSession {
         return .progress
       }
     }
+    // Keep the next playable frame while the renderer prepares the frozen cover.
+    if waitingForCover { return .backpressure }
     let replaying = replay.contains { $0 === media }
     if media.kind == .video, pipEnabled, pending.needsPiP(media), let catalog {
       let position = await output.currentTime

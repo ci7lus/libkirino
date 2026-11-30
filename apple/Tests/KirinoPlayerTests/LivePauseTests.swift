@@ -285,7 +285,9 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
       FakeMediaWorker(kinds: [.video], finite: false, seekable: false),
     ])
     let output = await Self.output()
-    let session = PlaybackSession(output: output, workerFactory: { workers.next() })
+    let cover = await MainActor.run { LateCoverReadiness() }
+    let session = PlaybackSession(
+      output: output, coverIsReady: { cover.ready }, workerFactory: { workers.next() })
     _ = try await session.prepare(
       PlaybackSourceContext(
         .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live))))
@@ -318,8 +320,12 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     let b = try Self.frame(generation: nextGeneration, value: 180)
     let supplied = await OutputActor.run { output.backend as! FakeOutput }
     let beforeSupply = await supplied.videoPTS.count
+    let beforeDrops = await session.observation().droppedVideoFrames
+    _ = await session.receive(.media(b, generation: nextGeneration))
+    inputAssertEqual(await session.observation().droppedVideoFrames, beforeDrops)
+    inputAssertEqual(await supplied.videoPTS.count, beforeSupply)
+    await MainActor.run { cover.ready = true }
     await waitUntil {
-      _ = await session.receive(.media(b, generation: nextGeneration))
       return await supplied.videoPTS.count > beforeSupply
     }
     let queued = await session.observation()

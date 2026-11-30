@@ -564,6 +564,6 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
   }
 }
 
-@MainActor private final class LateCoverReadiness {
+@MainActor final class LateCoverReadiness {
   var ready = false
 }

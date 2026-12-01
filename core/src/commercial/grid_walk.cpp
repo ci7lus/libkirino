@@ -72,7 +72,7 @@ private:
     }
     const ProbeSilence *best = nullptr;
     for (const auto &silence : o.silences) {
-      if (point.check == ProbeCheck::scene && silence.duration_us < kShortSilenceUs &&
+      if (point.check == ProbeCheck::scene && silence.duration_us < kSceneSilenceLimitUs &&
           silence.continuous_scene)
         continue;
       const int64_t center = silence.center_us;

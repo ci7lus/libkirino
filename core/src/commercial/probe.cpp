@@ -446,7 +446,7 @@ private:
         continue;
       silence.continuous_scene = std::any_of(
           extended->silences.begin(), extended->silences.end(), [&](const ProbeSilence &other) {
-            return other.duration_us < kShortSilenceUs &&
+            return other.duration_us < kSceneSilenceLimitUs &&
                    std::llabs(other.center_us - silence.center_us) <=
                        std::min(other.duration_us, silence.duration_us) / 2;
           });
@@ -455,7 +455,7 @@ private:
   }
 
   static bool short_silence_near(const ProbeSilence &silence, int64_t target) {
-    return silence.duration_us < kShortSilenceUs &&
+    return silence.duration_us < kSceneSilenceLimitUs &&
            std::llabs(silence.center_us - target) <= kGridHitUs;
   }
 

@@ -250,6 +250,68 @@ void two_measurements_of_one_silence_share_the_same_end_evidence() {
                                 {SearchEffort::thorough});
   CHECK_EQ(*result.end_us, 30 * S + 505'000);
 }
+
+void scene_checks_reject_continuous_pauses_below_700ms() {
+  for (const auto [duration, continuous_end] :
+       std::vector<std::pair<int64_t, int64_t>>{{399'999, 30 * S},
+                                                {400'000, 30 * S},
+                                                {615'000, 30 * S},
+                                                {699'999, 30 * S},
+                                                {700'000, 90 * S},
+                                                {700'001, 90 * S}}) {
+    for (bool continuous : {false, true}) {
+      const auto result = walk_grid(std::vector<int64_t>{0}, 5 * S,
+                                    [&](ProbePoint point) -> ProbeOutcome {
+                                      if (point.time_us == 30 * S)
+                                        return {Kind::located, {{30 * S, S}}};
+                                      if (point.time_us == 90 * S)
+                                        return {Kind::located, {{90 * S, duration, continuous}}};
+                                      return {Kind::located, {}};
+                                    },
+                                    {SearchEffort::thorough});
+      CHECK(result.end_us);
+      CHECK_EQ(*result.end_us, continuous ? continuous_end : 90 * S);
+    }
+  }
+}
+
+void silence_only_checks_keep_continuous_pauses() {
+  for (int64_t duration : {399'999, 400'000, 615'000, 699'999, 700'000, 700'001}) {
+    const auto result = walk_grid(std::vector<int64_t>{0}, 5 * S,
+                                  [&](ProbePoint point) -> ProbeOutcome {
+                                    if (point.time_us == 30 * S)
+                                      return {Kind::located, {{30 * S, duration, true}}};
+                                    return {Kind::located, {}};
+                                  },
+                                  {SearchEffort::thorough});
+    CHECK(result.end_us);
+    CHECK_EQ(*result.end_us, 30 * S);
+  }
+}
+
+void end_confirmation_keeps_the_400ms_boundary() {
+  for (const auto [duration, expected_end] :
+       std::vector<std::pair<int64_t, int64_t>>{{399'999, 30 * S},
+                                                {400'000, 45 * S},
+                                                {400'001, 45 * S},
+                                                {615'000, 45 * S},
+                                                {699'999, 45 * S},
+                                                {700'000, 45 * S}}) {
+    const auto result = walk_grid(std::vector<int64_t>{0}, 5 * S,
+                                  [&](ProbePoint point) -> ProbeOutcome {
+                                    if (point.check == ProbeCheck::end_marker)
+                                      return {Kind::located, {}, 30 * S};
+                                    if (point.time_us == 30 * S)
+                                      return {Kind::located, {{30 * S, S}}};
+                                    if (point.time_us == 45 * S)
+                                      return {Kind::located, {{45 * S, duration, true}}};
+                                    return {Kind::located, {}};
+                                  },
+                                  {SearchEffort::thorough});
+    CHECK(result.end_us);
+    CHECK_EQ(*result.end_us, expected_end);
+  }
+}
 } // namespace
 
 int main() {
@@ -276,6 +338,9 @@ int main() {
     a_finished_target_is_not_probed_twice();
     another_path_through_the_midpoint_keeps_the_later_end();
     two_measurements_of_one_silence_share_the_same_end_evidence();
+    scene_checks_reject_continuous_pauses_below_700ms();
+    silence_only_checks_keep_continuous_pauses();
+    end_confirmation_keeps_the_400ms_boundary();
   } catch (const std::exception &e) {
     std::cerr << e.what() << "\n";
     return 1;

@@ -117,11 +117,14 @@ final class SourceIdentity: @unchecked Sendable {
 }
 final class NativeAnalysis: @unchecked Sendable {
   let handle: OpaquePointer
+  private let dvrReader: NativeDVRReader?
+  var observesDVRRecordingOrigin: Bool { dvrReader != nil }
   init(
     identity: SourceIdentity, transport: MediaTransport, service: PlaybackServiceSelector,
     observeClock: Bool = true, origin: NativeRecordingOrigin? = nil,
-    policy: AssumedContinuityPolicy = .disabled
+    policy: AssumedContinuityPolicy = .disabled, dvrReader: NativeDVRReader? = nil
   ) throws {
+    self.dvrReader = transport == .ts ? dvrReader : nil
     var config = KirinoAnalysisConfig()
     config.identity = identity.handle
     config.transport = transport.native
@@ -151,6 +154,11 @@ final class NativeAnalysis: @unchecked Sendable {
           error: Self.inputFailure(seeded), nativeStatus: seeded)
       }
     }
+    refreshRecordingOrigin()
+  }
+  func refreshRecordingOrigin() {
+    guard let dvrReader else { return }
+    _ = kirino_dvr_reader_update_recording_origin(dvrReader.handle, handle)
   }
   deinit { kirino_analysis_destroy(handle) }
   private static func inputFailure(_ status: KirinoStatus) -> InputFailure {
@@ -639,8 +647,9 @@ final class PreparedSource: @unchecked Sendable {
     }
     try remoteRecording?.confirm(transport)
     return try NativeAnalysis(
-      identity: opened.identity, transport: transport, service: service, origin: origin,
-      policy: policy)
+      identity: opened.identity, transport: transport, service: service,
+      origin: origin, policy: policy, dvrReader: (opened.driver as? DVRInput)?.recordingOriginReader
+    )
   }
   func shutdown() async { await remoteRecording?.close() }
   func capabilities(

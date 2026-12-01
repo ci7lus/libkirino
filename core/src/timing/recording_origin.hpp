@@ -24,6 +24,10 @@ struct KirinoRecordingOrigin {
 };
 
 namespace kirino::timing {
+std::unique_ptr<KirinoRecordingOrigin> copy_recording_origin(const KirinoRecordingOrigin &,
+                                                             std::shared_ptr<analysis::Budget>,
+                                                             uint64_t revision);
+
 struct HeadMediaObservation {
   KirinoSourceID source;
   KirinoServiceID service;

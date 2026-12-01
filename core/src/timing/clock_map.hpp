@@ -316,9 +316,24 @@ class ClockJournal {
 public:
   explicit ClockJournal(kirino::analysis::TSState &);
   bool seed_dvr(const KirinoDVRClockBinding &);
+  bool matches_dvr(const KirinoDVRClockBinding &) const;
+
+  bool has_dvr_binding() const { return dvr_seed.has_value(); }
+
+  bool accepts_dvr_service(uint16_t value) const {
+    const auto selected = selected_sid.value_or(analysis.selected_sid);
+    return !selected || selected == value;
+  }
+
+  void recording_origin_changed();
   void configure();
 
   void select(uint16_t value) {
+    if (dvr_seed && value != dvr_seed->ts_service_id) {
+      dvr_seed.reset();
+      analysis.dvr_recording_origin.reset();
+      recording_origin_changed();
+    }
     selected_sid = value;
     configure();
   }

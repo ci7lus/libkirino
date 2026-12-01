@@ -573,6 +573,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         opened, worker: &worker, report: &openResult, failure: &openFailure)
       guard openStatus == KIRINO_OK, let worker else {
         if !isCancelled {
+          opened.analysis.refreshRecordingOrigin()
           var q = KirinoAcquisitionSummary()
           kirino_analysis_query(opened.analysis.handle, &q)
           let capabilities = prepared.capabilities(for: opened.raw, format: openResult.input)
@@ -666,7 +667,14 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       var lastInformation = ContinuousClock.now - .seconds(1)
       var lastSIAttempt = lastInformation
       var lastClockAttempt = lastInformation
+      var lastOriginRefresh = lastInformation
       func publishInformation(force: Bool = false) {
+        if opened.analysis.observesDVRRecordingOrigin
+          && lastOriginRefresh.duration(to: .now) >= .milliseconds(100)
+        {
+          opened.analysis.refreshRecordingOrigin()
+          lastOriginRefresh = .now
+        }
         var q = KirinoAcquisitionSummary()
         guard kirino_apple_worker_query_analysis(worker, &q) == KIRINO_OK else { return }
         applyApplicationSelection(q)
@@ -727,7 +735,10 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       var sentSeekStart = false
       if seek == nil { prepared.enablePlaybackReadRecovery(for: opened.raw) }
       publishInformation(force: true)
-      defer { publishInformation(force: true) }
+      defer {
+        opened.analysis.refreshRecordingOrigin()
+        publishInformation(force: true)
+      }
       guard events.send(.catalog(summary, generation: generation)) else { return }
       var captionHandles = (0..<kirino_apple_worker_caption_count(worker)).compactMap {
         kirino_apple_worker_caption_at(worker, $0)

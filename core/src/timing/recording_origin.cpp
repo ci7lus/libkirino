@@ -7,6 +7,27 @@
 using namespace kirino::timing;
 KirinoRecordingOrigin::~KirinoRecordingOrigin() = default;
 
+std::unique_ptr<KirinoRecordingOrigin>
+kirino::timing::copy_recording_origin(const KirinoRecordingOrigin &source,
+                                      std::shared_ptr<analysis::Budget> budget, uint64_t revision) {
+  auto result = std::make_unique<KirinoRecordingOrigin>();
+  result->reservation = std::make_unique<analysis::Reservation>(
+      std::move(budget),
+      analysis::Usage{0, 0, sizeof(KirinoRecordingOrigin) + sizeof(analysis::Reservation), 1});
+  result->view = source.view;
+  result->view.revision = revision;
+  result->transport_owner = source.transport_owner;
+  result->anchor_utc = source.anchor_utc;
+  result->anchor_utc_upper = source.anchor_utc_upper;
+  result->established_lower = source.established_lower;
+  result->established_upper = source.established_upper;
+  result->assumed_anchor_utc = source.assumed_anchor_utc;
+  result->assumed_anchor_utc_upper = source.assumed_anchor_utc_upper;
+  result->assumed_anchor_offset = source.assumed_anchor_offset;
+  result->assumed_anchor_continuity = source.assumed_anchor_continuity;
+  return result;
+}
+
 RecordingOriginState::~RecordingOriginState() { kirino_recording_origin_release(publication_); }
 
 void RecordingOriginState::initialize(KirinoObservationID id, KirinoServiceTransportView transport,

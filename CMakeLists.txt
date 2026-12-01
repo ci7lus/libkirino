@@ -68,7 +68,7 @@ else()
   find_package(ZLIB REQUIRED)
   target_link_libraries(kirino_system_zlib INTERFACE ZLIB::ZLIB)
 endif()
-set(KIRINO_ANALYSIS_SOURCES core/src/api/recording_api.cpp core/src/timing/recording_origin.cpp core/src/dvr/remote_cache.cpp core/src/timing/dvr_clock.cpp core/src/dvr/recording_job.cpp core/src/dvr/ts_writer.cpp core/src/dvr/export_job.cpp core/src/dvr/entry.cpp core/src/dvr/snapshot.cpp core/src/dvr/reader.cpp core/src/dvr/access_unit.cpp core/src/dvr/transport_index.cpp core/src/dvr/tlv_index.cpp core/src/dvr/limits.cpp core/src/transport/ts_framer.cpp core/src/dvr/budget.cpp core/src/dvr/packet_store.cpp core/src/dvr/archive.cpp core/src/api/dvr_api.cpp core/src/broadcast/event_api.cpp core/src/broadcast/event_journal.cpp core/src/broadcast/event_authority.cpp core/src/broadcast/resource_access.cpp core/src/broadcast/module_resources.cpp core/src/broadcast/carousel.cpp core/src/broadcast/dsmcc_parser.cpp core/src/broadcast/raw_journal.cpp core/src/broadcast/catalog.cpp core/src/broadcast/collector.cpp core/src/broadcast/bit_parser.cpp core/src/broadcast/budget.cpp core/src/api/broadcast_api.cpp core/src/analysis/analysis_runner.cpp core/src/timing/mmt_clock_journal.cpp core/src/timing/mmt_program_projection.cpp core/src/timing/media_clock.cpp core/src/timing/ts_clock_observer.cpp core/src/timing/program_projection.cpp core/src/timing/clock_map.cpp core/src/timing/timestamp_domain.cpp core/src/api/analysis_api.cpp
+set(KIRINO_ANALYSIS_SOURCES core/src/api/recording_api.cpp core/src/timing/recording_origin.cpp core/src/dvr/remote_cache.cpp core/src/timing/dvr_clock.cpp core/src/dvr/recording_job.cpp core/src/dvr/ts_writer.cpp core/src/dvr/export_job.cpp core/src/dvr/entry.cpp core/src/dvr/snapshot.cpp core/src/dvr/reader.cpp core/src/dvr/access_unit.cpp core/src/dvr/transport_index.cpp core/src/dvr/history_recording_origin.cpp core/src/dvr/tlv_index.cpp core/src/dvr/limits.cpp core/src/transport/ts_framer.cpp core/src/dvr/budget.cpp core/src/dvr/packet_store.cpp core/src/dvr/archive.cpp core/src/api/dvr_api.cpp core/src/broadcast/event_api.cpp core/src/broadcast/event_journal.cpp core/src/broadcast/event_authority.cpp core/src/broadcast/resource_access.cpp core/src/broadcast/module_resources.cpp core/src/broadcast/carousel.cpp core/src/broadcast/dsmcc_parser.cpp core/src/broadcast/raw_journal.cpp core/src/broadcast/catalog.cpp core/src/broadcast/collector.cpp core/src/broadcast/bit_parser.cpp core/src/broadcast/budget.cpp core/src/api/broadcast_api.cpp core/src/analysis/analysis_runner.cpp core/src/timing/mmt_clock_journal.cpp core/src/timing/mmt_program_projection.cpp core/src/timing/media_clock.cpp core/src/timing/ts_clock_observer.cpp core/src/timing/program_projection.cpp core/src/timing/clock_map.cpp core/src/timing/timestamp_domain.cpp core/src/api/analysis_api.cpp
   core/src/catalog/identities.cpp core/src/catalog/catalog_views.cpp
   core/src/input/input_probe.cpp core/src/input/input_reader.cpp core/src/input/input_identity.cpp
   core/src/si/section_assembler.cpp core/src/si/ts_observer.cpp core/src/si/si_input.cpp core/src/si/si_feed.cpp core/src/si/si_catalog.cpp
@@ -203,9 +203,19 @@ if(BUILD_TESTING)
   target_link_libraries(dvr_reader_tests PRIVATE kirino_analysis)
   add_test(NAME dvr_reader COMMAND dvr_reader_tests)
   set_tests_properties(dvr_reader PROPERTIES TIMEOUT 15)
+  add_executable(dvr_recording_origin_reader_tests tests/core/dvr_recording_origin_reader_tests.cpp)
+  target_include_directories(dvr_recording_origin_reader_tests PRIVATE tests/support core/src)
+  target_link_libraries(dvr_recording_origin_reader_tests PRIVATE kirino_analysis)
+  add_test(NAME dvr_recording_origin_reader COMMAND dvr_recording_origin_reader_tests)
+  set_tests_properties(dvr_recording_origin_reader PROPERTIES TIMEOUT 30)
   add_executable(dvr_ingress_probe tests/probes/dvr_ingress_probe.cpp)
   target_include_directories(dvr_ingress_probe PRIVATE tests/support core/src)
   target_link_libraries(dvr_ingress_probe PRIVATE kirino_analysis)
+  add_executable(dvr_history_origin_tests tests/core/dvr_history_origin_tests.cpp)
+  target_include_directories(dvr_history_origin_tests PRIVATE tests/support core/src)
+  target_link_libraries(dvr_history_origin_tests PRIVATE kirino_analysis)
+  add_test(NAME dvr_history_origin COMMAND dvr_history_origin_tests)
+  set_tests_properties(dvr_history_origin PROPERTIES TIMEOUT 30)
   add_executable(dvr_index_tests tests/core/dvr_index_tests.cpp)
   target_include_directories(dvr_index_tests PRIVATE tests/support core/src)
   target_link_libraries(dvr_index_tests PRIVATE kirino_analysis)

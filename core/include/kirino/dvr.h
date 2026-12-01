@@ -12,6 +12,7 @@ typedef struct KirinoRemoteCache KirinoRemoteCache;
 typedef struct KirinoDVRBytes KirinoDVRBytes;
 typedef struct KirinoDVRSnapshot KirinoDVRSnapshot;
 typedef struct KirinoDVRReader KirinoDVRReader;
+typedef struct KirinoAnalysis KirinoAnalysis;
 typedef struct KirinoTSWriteJob KirinoTSWriteJob;
 typedef struct KirinoTSWriteResult KirinoTSWriteResult;
 
@@ -329,6 +330,11 @@ void kirino_dvr_reader_interrupt(KirinoDVRReader *);
 bool kirino_dvr_reader_would_wait(KirinoDVRReader *);
 void kirino_dvr_reader_retain(KirinoDVRReader *);
 void kirino_dvr_reader_release(KirinoDVRReader *);
+/* 同じリーダーの時計bindingを設定済みのTS解析へ、DVRが観測した先頭情報をコピーする。
+ * 解析のfeed後も呼べる。リーダーの位置、解析の入力・PTSは変更しない。
+ * 未確定はAGAIN、所有範囲の不一致はSOURCE_CHANGED、コピーの資源不足はLIMITを返す。
+ * 解析への他の操作とは直列に呼ぶ。コピーの保持量は解析側の予算で計上する。 */
+KirinoStatus kirino_dvr_reader_update_recording_origin(KirinoDVRReader *, KirinoAnalysis *);
 
 typedef struct {
   uint64_t dvr_id;

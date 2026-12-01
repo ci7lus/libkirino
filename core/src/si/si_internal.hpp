@@ -188,6 +188,16 @@ struct TSState {
 
   bool accepts_ts_subject(uint16_t tsid, uint16_t sid) const;
   kirino::timing::RecordingOriginState recording_origin;
+  std::unique_ptr<KirinoRecordingOrigin, decltype(&kirino_recording_origin_release)>
+      dvr_recording_origin{nullptr, kirino_recording_origin_release};
+  uint64_t dvr_origin_revision = 0;
+
+  const KirinoRecordingOriginView &recording_origin_view() const {
+    return dvr_recording_origin ? dvr_recording_origin->view : recording_origin.view();
+  }
+
+  KirinoRecordingOrigin *recording_origin_publication();
+  bool update_dvr_recording_origin(const KirinoRecordingOrigin &);
   KirinoBroadcast *broadcast = nullptr;
   std::map<uint16_t, std::unique_ptr<kirino::broadcast::BroadcastLease>> broadcast_pids;
   std::shared_ptr<const kirino::broadcast::CatalogContent> broadcast_subscription_content;

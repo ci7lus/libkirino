@@ -13,6 +13,7 @@ final class NativeDVRReader: @unchecked Sendable {
 }
 final class DVRInput: InputDriver, @unchecked Sendable {
   private let reader: NativeDVRReader
+  var recordingOriginReader: NativeDVRReader { reader }
   private let copyReservation: NativeDVRBytes
   private var source: KirinoSource { kirino_dvr_reader_source(reader.handle) }
   init(reader: NativeDVRReader) throws {

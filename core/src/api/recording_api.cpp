@@ -1,6 +1,31 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "si/si_internal.hpp"
+#include "timing/clock_map.hpp"
 #include "timing/recording_origin.hpp"
+#include <algorithm>
+
+KirinoRecordingOrigin *kirino::analysis::TSState::recording_origin_publication() {
+  if (!dvr_recording_origin)
+    return recording_origin.publication();
+  kirino_recording_origin_retain(dvr_recording_origin.get());
+  return dvr_recording_origin.get();
+}
+
+bool kirino::analysis::TSState::update_dvr_recording_origin(const KirinoRecordingOrigin &origin) {
+  if (dvr_recording_origin && dvr_origin_revision == origin.view.revision &&
+      dvr_recording_origin->view.origin_identity == origin.view.origin_identity)
+    return false;
+  const auto revision =
+      std::max(recording_origin.view().revision, recording_origin_view().revision);
+  if (revision == UINT64_MAX)
+    throw Limit{};
+  auto copy = kirino::timing::copy_recording_origin(origin, budget, revision + 1);
+  if (clocks)
+    clocks->recording_origin_changed();
+  dvr_recording_origin.reset(copy.release());
+  dvr_origin_revision = origin.view.revision;
+  return true;
+}
 
 namespace {
 kirino::timing::RecordingOriginState &reducer(KirinoAnalysis &a) {
@@ -20,7 +45,7 @@ KirinoStatus kirino_analysis_recording_origin(KirinoAnalysis *a, KirinoRecording
   if (!a)
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
-    *out = reducer(*a).publication();
+    *out = a->ts() ? a->ts()->recording_origin_publication() : reducer(*a).publication();
     return KIRINO_OK;
   });
 }
@@ -29,7 +54,7 @@ KirinoStatus kirino_analysis_query_recording_origin(const KirinoAnalysis *a,
                                                     KirinoRecordingOriginView *out) {
   if (!a || !out)
     return KIRINO_INVALID_DATA;
-  *out = reducer(*a).view();
+  *out = a->ts() ? a->ts()->recording_origin_view() : reducer(*a).view();
   return KIRINO_OK;
 }
 

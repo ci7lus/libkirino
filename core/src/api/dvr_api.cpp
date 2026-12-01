@@ -3,8 +3,10 @@
 #include "dvr/archive.hpp"
 #include "dvr/failure.hpp"
 #include "dvr/limits.hpp"
+#include "dvr/reader.hpp"
 #include "dvr/recording_job.hpp"
 #include "dvr/transport_index.hpp"
+#include "timing/clock_map.hpp"
 
 namespace {
 KirinoStatus edge_locked(KirinoDVR *d, const KirinoDVRPlaybackSelection &selection,
@@ -58,6 +60,54 @@ KirinoStatus edge_locked(KirinoDVR *d, const KirinoDVRPlaybackSelection &selecti
 } // namespace
 
 extern "C" {
+KirinoStatus kirino_dvr_reader_update_recording_origin(KirinoDVRReader *reader,
+                                                       KirinoAnalysis *analysis) {
+  if (!reader || !analysis)
+    return KIRINO_INVALID_DATA;
+  if (!reader->owner || !analysis->ts())
+    return KIRINO_UNSUPPORTED;
+  return kirino::api::boundary([&]() -> KirinoStatus {
+    auto &owner = *reader->owner;
+    std::lock_guard lock(owner.mutex);
+    if (reader->cancelled || reader->state == KirinoDVRReader::State::aborted)
+      return KIRINO_CANCELLED;
+    if (reader->clock.transport != KIRINO_DVR_TRANSPORT_TS ||
+        reader->clock.coordinate_kind != KIRINO_DVR_NORMALIZED_TS || !owner.ts_index())
+      return KIRINO_UNSUPPORTED;
+    auto &state = *analysis->ts();
+    const auto &requested = reader->requested;
+    if (requested.dvr_id != owner.id || reader->clock.dvr_id != owner.id ||
+        requested.source.value != kirino_source_identity_id(owner.identity).value ||
+        requested.source.value != state.summary.observation.source.value ||
+        requested.service.source.value != requested.source.value ||
+        requested.service.value != reader->clock.service.value ||
+        requested.timeline_epoch != reader->clock.timeline_epoch ||
+        !state.accepts_service(requested.service) ||
+        (state.selected_sid && state.selected_sid != reader->clock.ts_service_id))
+      return KIRINO_SOURCE_CHANGED;
+    if (state.clocks && !state.clocks->accepts_dvr_service(reader->clock.ts_service_id))
+      return KIRINO_SOURCE_CHANGED;
+    if (!state.clocks || !state.clocks->has_dvr_binding())
+      return KIRINO_AGAIN;
+    if (!state.clocks->matches_dvr(reader->clock))
+      return KIRINO_SOURCE_CHANGED;
+    std::unique_ptr<KirinoRecordingOrigin, decltype(&kirino_recording_origin_release)> origin(
+        owner.ts_index()->recording_origin(requested.service, requested.timeline_epoch),
+        kirino_recording_origin_release);
+    if (origin && origin->view.reason == KIRINO_RECORDING_REASON_LIMIT)
+      return KIRINO_LIMIT;
+    if (!origin || !origin->view.media_origin.valid)
+      return KIRINO_AGAIN;
+    if (origin->view.source.value != requested.source.value ||
+        origin->view.service.value != requested.service.value ||
+        origin->view.transport.kind != KIRINO_TRANSPORT_TS ||
+        origin->view.transport.value.ts.service_id != reader->clock.ts_service_id)
+      return KIRINO_SOURCE_CHANGED;
+    state.update_dvr_recording_origin(*origin);
+    return KIRINO_OK;
+  });
+}
+
 KirinoStatus kirino_dvr_validate_limits(const KirinoDVRLimits *limits,
                                         KirinoDVRFailureDetail *detail) {
   return kirino::dvr::call(detail, KIRINO_DVR_STAGE_CREATE, [&]() -> KirinoStatus {

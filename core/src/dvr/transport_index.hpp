@@ -3,7 +3,9 @@
 #include "access_unit.hpp"
 #include "budget.hpp"
 #include "history_index.hpp"
+#include "history_recording_origin.hpp"
 #include "kirino/dvr.h"
+#include "si/detail/section_assembler.hpp"
 #include "si/si_internal.hpp"
 #include "timing/timestamp_domain.hpp"
 #include <deque>
@@ -69,8 +71,7 @@ class TransportIndex final : public HistoryIndex {
     bool has_previous = false;
     std::shared_ptr<Lease> lease;
 
-    Track(uint8_t t, const std::shared_ptr<Budget> &b)
-        : type(t), lease(b->reserve(sizeof(Track))) {}
+    Track(uint8_t t, std::shared_ptr<Lease> allocation) : type(t), lease(std::move(allocation)) {}
   };
 
   struct Program {
@@ -78,6 +79,7 @@ class TransportIndex final : public HistoryIndex {
     uint16_t pmt_pid = 0, pcr_pid = 0x1fff;
     uint64_t epoch = 0, epoch_start = 0;
     ProgramTableReceipt pmt;
+    std::unique_ptr<HistoryRecordingOrigin> origin;
     time::TimestampNormalizer clock{{{1, 90000}, 33}};
     std::optional<uint64_t> pcr, pcr_offset;
     int64_t expanded_pcr = 0;
@@ -92,6 +94,11 @@ class TransportIndex final : public HistoryIndex {
   std::shared_ptr<Budget> parent_, metadata_;
   std::shared_ptr<Lease> allocation_, analysis_allocation_, control_allocation_;
   std::unique_ptr<KirinoAnalysis> analysis_;
+  std::shared_ptr<Lease> origin_allocation_;
+  std::shared_ptr<analysis::Budget> origin_budget_;
+  std::unique_ptr<analysis::Reservation> origin_tot_allocation_;
+  std::unique_ptr<broadcast::TSSectionExtractor> origin_tot_;
+  bool head_continuous_ = true, observed_packet_ = false, initial_pat_seen_ = false;
   ProgramTableReceipt pat_;
   std::map<uint16_t, Program> programs_;
   std::deque<AccessPoint> points_;
@@ -100,6 +107,7 @@ class TransportIndex final : public HistoryIndex {
   struct Boundary {
     KirinoServiceID service;
     uint64_t epoch, next_epoch, offset;
+    std::unique_ptr<HistoryRecordingOrigin> origin;
     std::shared_ptr<Lease> lease;
   };
 
@@ -109,6 +117,8 @@ class TransportIndex final : public HistoryIndex {
   uint64_t minimum_retained_ = UINT64_MAX;
   void table(const analysis::TableKey &, const analysis::Table &, uint8_t, uint64_t, uint64_t);
   void boundary(Program &);
+  void drop_origins() noexcept;
+  std::shared_ptr<Lease> reserve_metadata(size_t);
   uint64_t allocate_epoch();
   void complete(Program &, uint16_t pid, Track &, uint64_t end);
   std::optional<int64_t> timestamp(Program &, uint64_t);
@@ -147,6 +157,7 @@ public:
   uint64_t playable_end(uint64_t begin, uint64_t end) const override;
   std::optional<KirinoDVRPosition> resolve(const KirinoDVRSourcePosition &, bool normalized,
                                            uint64_t begin, uint64_t end) const override;
+  KirinoRecordingOrigin *recording_origin(KirinoServiceID, uint64_t epoch);
   bool history_intervals(const KirinoDVRPosition &, uint64_t begin, uint64_t end,
                          std::vector<KirinoTSSavedRange> &, size_t maximum) const;
   std::optional<std::pair<uint64_t, size_t>> raw_packet(uint64_t normalized) const;

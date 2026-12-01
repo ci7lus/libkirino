@@ -126,10 +126,34 @@ bool ClockJournal::seed_dvr(const KirinoDVRClockBinding &binding) {
       !kirino::time::valid_dvr_clock(binding, kirino_source_identity_id(analysis.identity),
                                      analysis.selected_sid))
     return false;
+  if (analysis.dvr_recording_origin)
+    recording_origin_changed();
   dvr_seed = binding;
+  analysis.dvr_recording_origin.reset();
   selected_sid = binding.ts_service_id;
   seed_pcr_time();
   return true;
+}
+
+bool ClockJournal::matches_dvr(const KirinoDVRClockBinding &binding) const {
+  if (!dvr_seed)
+    return false;
+  const auto &seed = *dvr_seed;
+  return seed.coordinate_kind == binding.coordinate_kind && seed.dvr_id == binding.dvr_id &&
+         seed.source.value == binding.source.value &&
+         seed.service.source.value == binding.service.source.value &&
+         seed.service.value == binding.service.value &&
+         seed.timeline_epoch == binding.timeline_epoch &&
+         seed.bootstrap_begin == binding.bootstrap_begin &&
+         seed.bootstrap_end == binding.bootstrap_end && seed.pcr_offset == binding.pcr_offset &&
+         seed.raw_pcr90k == binding.raw_pcr90k && seed.expanded_pcr90k == binding.expanded_pcr90k &&
+         seed.target_pts90k == binding.target_pts90k &&
+         seed.ts_service_id == binding.ts_service_id && seed.transport == binding.transport;
+}
+
+void ClockJournal::recording_origin_changed() {
+  changed();
+  analysis.summary.clock_mapping_revision = revision;
 }
 
 void ClockJournal::seed_pcr_time() {
@@ -252,8 +276,10 @@ void ClockJournal::reset(uint64_t offset) {
   has_break = origin_continuity_lost = limited = available = false;
   last_pcr_raw.reset();
   pcr_time.reset();
-  if (dvr_seed && offset > dvr_seed->bootstrap_begin)
+  if (dvr_seed && offset > dvr_seed->bootstrap_begin) {
     dvr_seed.reset();
+    analysis.dvr_recording_origin.reset();
+  }
   seed_pcr_time();
   recent_count = recent_head = 0;
   changed();
@@ -646,7 +672,7 @@ KirinoClockSnapshot *ClockJournal::snapshot() {
       out->reservation = std::make_unique<Reservation>(analysis.budget, Usage{0, bytes, bytes, 0});
       auto &v = out->view;
       v.observation = analysis.summary.observation;
-      v.recording_origin = analysis.recording_origin.view();
+      v.recording_origin = analysis.recording_origin_view();
       v.revision = revision;
       v.acquisition = acquisition();
       v.origin_observed = origin;
@@ -701,7 +727,7 @@ KirinoClockPublication *ClockJournal::publication() {
     }
     out->intervals.push_back(i.published);
   }
-  out->recording_origin = analysis.recording_origin.view();
+  out->recording_origin = analysis.recording_origin_view();
   out->source_origin_proven = out->recording_origin.precision == KIRINO_RECORDING_PRECISION_BOUNDED;
   out->reservation = std::make_unique<Reservation>(
       analysis.budget,

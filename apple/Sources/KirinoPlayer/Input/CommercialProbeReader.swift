@@ -69,6 +69,8 @@ final class CommercialProbeReader: NSObject, URLSessionDataDelegate, @unchecked 
     let queue = OperationQueue()
     queue.maxConcurrentOperationCount = 1
     queue.name = "kirino.commercial.probe"
+    // Completion releases the user-initiated walk's synchronous read.
+    queue.qualityOfService = .userInitiated
     return queue
   }
   deinit {
@@ -119,7 +121,8 @@ final class CommercialProbeReader: NSObject, URLSessionDataDelegate, @unchecked 
   private func headers(_ request: HTTPRequest) -> [String: String]? {
     let semaphore = DispatchSemaphore(value: 0)
     let result = LockedBox<[String: String]?>(nil)
-    Task.detached {
+    // A semaphore cannot donate the waiting walk's priority to this task.
+    Task.detached(priority: .userInitiated) {
       result.value = try? validatedHTTPHeaders(await request.headers())
       semaphore.signal()
     }

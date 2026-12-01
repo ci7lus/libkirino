@@ -15,7 +15,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
-from dependencies import APP_EXTENSION_FLAG, DESTINATIONS, FFMPEG_PREFIX, digest  # noqa: E402
+from dependencies import APP_EXTENSION_FLAG, DESTINATIONS, FFMPEG_PREFIX, architecture, digest  # noqa: E402
 
 FORMAT_READER = 'KirinoFormatReader'
 FORMAT_READER_ID = 'io.github.ci7lus.libkirino.test.formatreader'
@@ -58,7 +58,8 @@ def verify_prefix(prefix, destination, media_extension=False):
 
 def linked(file):
     output = subprocess.check_output(['otool', '-L', file], text=True)
-    return [line.strip().split(' (')[0] for line in output.splitlines()[1:]]
+    return list(dict.fromkeys(line.strip().split(' (')[0] for line in output.splitlines()
+                              if line[:1].isspace()))
 
 
 def load_commands(binary):
@@ -71,11 +72,13 @@ def load_commands(binary):
 def verify_build_version(binary, destination):
     minimum = DESTINATIONS[destination][2]
     version = subprocess.check_output(['xcrun', 'vtool', '-show-build', binary], text=True)
-    platform = {'macos-arm64': 'MACOS', 'ios-arm64': 'IOS',
-                'ios-simulator-arm64': 'IOSSIMULATOR'}[destination]
+    platform = {'macosx': 'MACOS', 'iphoneos': 'IOS',
+                'iphonesimulator': 'IOSSIMULATOR'}[DESTINATIONS[destination][0]]
     if not re.search(rf'platform {platform}\s', version) or not re.search(
             rf'minos {re.escape(minimum)}(?:\s|\.0\s)', version):
         raise ValueError(f'wrong target/minimum OS: {binary.name}')
+    if architecture(destination) not in subprocess.check_output(['lipo', '-archs', binary], text=True).split():
+        raise ValueError(f'missing target architecture: {binary.name}')
 
 
 def verify_media_extension_closure(executable, frameworks):
@@ -135,10 +138,11 @@ def build_native(destination, prefix, root, log, jobs, configuration='Debug',
     sdk_path = subprocess.check_output(['xcrun', '--sdk', sdk, '--show-sdk-path'], text=True).strip()
     configure = ['-G', 'Ninja', f'-DCMAKE_BUILD_TYPE={configuration}', '-DBUILD_TESTING=OFF',
                  '-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-headerpad_max_install_names',
-                 '-DCMAKE_OSX_ARCHITECTURES=arm64', f'-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}',
+                 f'-DCMAKE_OSX_ARCHITECTURES={architecture(destination)}',
+                 f'-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}',
                  f'-DCMAKE_OSX_SYSROOT={sdk_path}', f'-DKIRINO_DEPS_PREFIX={prefix}',
                  f'-DKIRINO_PACKAGE_ARCHIVES={"ON" if package_archives else "OFF"}']
-    if destination != 'macos-arm64':
+    if sdk != 'macosx':
         configure += ['-DCMAKE_SYSTEM_NAME=iOS', '-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY']
     target = 'kirino_core'
     if media_extension:
@@ -199,6 +203,10 @@ def embed(app, executable, libraries, macos, identity, extension_executable=None
 
 
 def sign_app(app, frameworks, identity, options=()):
+    executable_directory = app / 'Contents/MacOS' if (app / 'Contents').is_dir() else app
+    for binary in sorted(executable_directory.glob('*.dylib')):
+        subprocess.run(['codesign', '--force', '--sign', identity, binary], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     for framework in sorted(frameworks.glob('*.framework')):
         subprocess.run(['codesign', '--force', '--sign', identity, framework], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -328,7 +336,7 @@ def build(args):
     log = root / 'build.log'
     log.write_text('')
     sdk, _, minimum = DESTINATIONS[destination]
-    macos = destination == 'macos-arm64'
+    macos = sdk == 'macosx'
     env = os.environ.copy()
     if package:
         for key in ('KIRINO_DEPS_PREFIX', 'KIRINO_CORE_BUILD'):
@@ -384,7 +392,7 @@ def build(args):
     project = consumer / 'KirinoExample.xcodeproj'
     run([tool, 'generate', '--spec', project_spec], log, env)
     scheme = 'KirinoMac' if macos else 'KirinoIOS'
-    generic = {'macos-arm64': 'macOS', 'ios-arm64': 'iOS', 'ios-simulator-arm64': 'iOS Simulator'}[destination]
+    generic = {'macosx': 'macOS', 'iphoneos': 'iOS', 'iphonesimulator': 'iOS Simulator'}[sdk]
     xcode_started = time.monotonic()
     signing = ['CODE_SIGNING_ALLOWED=NO']
     if args.development_team:
@@ -399,7 +407,7 @@ def build(args):
         paths.append(f'KIRINO_CORE_INCLUDE={ROOT / "core/include"}')
     run(['xcodebuild', '-project', project, '-scheme', scheme, '-configuration', args.configuration,
          '-destination', f'generic/platform={generic}', '-derivedDataPath', root / 'xcode',
-         '-jobs', str(args.jobs), 'ARCHS=arm64', *paths, *signing, 'build'], log, env)
+         '-jobs', str(args.jobs), f'ARCHS={architecture(destination)}', *paths, *signing, 'build'], log, env)
     xcode_seconds = time.monotonic() - xcode_started
     product_dir = args.configuration if macos else f'{args.configuration}-{sdk}'
     app = root / f'xcode/Build/Products/{product_dir}/KirinoTest.app'

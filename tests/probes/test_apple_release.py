@@ -62,7 +62,7 @@ class AppleReleaseTests(unittest.TestCase):
             'revision': state['revision'],
             'dirty': False,
             'packageVersion': {'version': '0.1.0', 'build': 1},
-            'destinations': {'macos-arm64': {}, 'ios-arm64': {}, 'ios-simulator-arm64': {}},
+            'destinations': {'macos-arm64': {}, 'macos-x86_64': {}, 'ios-arm64': {}, 'ios-simulator-arm64': {}},
             'nativeTargets': {},
             'correspondingSource': archive,
             **package_inventory(self.package),

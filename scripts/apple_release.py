@@ -174,7 +174,7 @@ def finalize(package, candidate):
         (sdk / 'README.md').write_text(f'''# KirinoPlayer {version.tag}
 
 XcodeでこのディレクトリをローカルのSwiftパッケージとして追加し、`KirinoPlayer` 製品を選択してください。
-パッケージにはmacOS 15.4以降、iOS 18.4以降の実機、Apple Silicon上のiOS 18.4以降のSimulator向けのarm64スライスが入っています。
+パッケージにはmacOS 15.4以降のarm64・x86_64、iOS 18.4以降の実機とApple Silicon上のSimulator向けのarm64スライスが入っています。
 
 `Provenance.json` にビルド時とリリース時のコミットを記録しています。
 `CorrespondingSource.tar.xz` にソースと再ビルド手順を収録しています。

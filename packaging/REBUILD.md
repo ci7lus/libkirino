@@ -9,6 +9,7 @@ macOSで、Metalツールを含むXcode、Swift 6、Python 3.12以降、CMake 3.
 ./scripts/build_package.sh
 ```
 
+macOS向けのarm64・x86_64と、iOS実機・iOS Simulator向けのarm64をまとめてビルドします。生成先は`.local/packages/KirinoPlayer/`です。このディレクトリは実行のたびに置き換わります。Xcodeでローカルパッケージとして追加し、`KirinoPlayer`製品を選択してください。  
 パッケージにはKirinoPlayerのSwiftソース、KirinoAppleBridgeと各動的依存ライブラリのXCFrameworkが入ります。利用側はXcodeでパッケージを追加すればビルドできます。依存ライブラリのプレフィックスやビルド用の環境変数をアプリに設定する必要はありません。  
 Gitからビルドする場合、依存ライブラリのソースは[lock.json](../dependencies/lock.json)に記載されたURLから取得します。対応ソースからのビルドでは`upstream/`に同梱されたアーカイブを使います。どちらもSHA-256を照合し、ロックに記載された順番でパッチを適用します。
 

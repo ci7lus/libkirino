@@ -589,19 +589,27 @@ final class CaptionTimeline: @unchecked Sendable {
   }
   /// The gain applies to premultiplied components, so edge alpha and black stay as drawn.
   static func extended(_ source: CGImage, gain: Double) -> CGImage? {
+    #if arch(x86_64)
+      typealias Component = Float
+      let byteOrder = CGBitmapInfo.byteOrder32Little
+    #else
+      typealias Component = Float16
+      let byteOrder = CGBitmapInfo.byteOrder16Little
+    #endif
     guard let space = CGColorSpace(name: CGColorSpace.extendedLinearSRGB),
       let context = CGContext(
-        data: nil, width: source.width, height: source.height, bitsPerComponent: 16,
+        data: nil, width: source.width, height: source.height,
+        bitsPerComponent: MemoryLayout<Component>.size * 8,
         bytesPerRow: 0, space: space,
         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
           | CGBitmapInfo.floatComponents.rawValue
-          | CGBitmapInfo.byteOrder16Little.rawValue)
+          | byteOrder.rawValue)
     else { return nil }
     context.draw(source, in: CGRect(x: 0, y: 0, width: source.width, height: source.height))
     guard let data = context.data else { return nil }
-    let scale = Float16(gain)
+    let scale = Component(gain)
     for row in 0..<context.height {
-      let pixels = (data + row * context.bytesPerRow).assumingMemoryBound(to: Float16.self)
+      let pixels = (data + row * context.bytesPerRow).assumingMemoryBound(to: Component.self)
       for column in 0..<context.width {
         for channel in 0..<3 { pixels[column * 4 + channel] *= scale }
       }

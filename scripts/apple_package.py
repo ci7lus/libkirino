@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 from apple_consumer import ROOT, build_native, linked, run, verify_prefix
-from dependencies import DESTINATIONS, digest, ensure_archive
+from dependencies import DESTINATIONS, architecture, digest, ensure_archive
 import source_archive
 
 BRIDGE = 'KirinoAppleBridge'
@@ -100,14 +100,14 @@ def prepare_binary(binary, relative_rpath, log):
 
 
 def validate_binary(binary, destination):
-    platform = {'macos-arm64': 'MACOS', 'ios-arm64': 'IOS',
-                'ios-simulator-arm64': 'IOSSIMULATOR'}[destination]
+    platform = {'macosx': 'MACOS', 'iphoneos': 'IOS',
+                'iphonesimulator': 'IOSSIMULATOR'}[DESTINATIONS[destination][0]]
     minimum = DESTINATIONS[destination][2]
     version = subprocess.check_output(['xcrun', 'vtool', '-show-build', binary], text=True)
     if not re.search(rf'platform {platform}\s', version) or not re.search(
             rf'minos {re.escape(minimum)}(?:\s|\.0\s)', version):
         raise ValueError(f'wrong platform or minimum OS: {binary.name}')
-    if subprocess.check_output(['lipo', '-archs', binary], text=True).strip() != 'arm64':
+    if subprocess.check_output(['lipo', '-archs', binary], text=True).strip() != architecture(destination):
         raise ValueError(f'wrong architecture: {binary.name}')
     if any(path.startswith('/') for path in rpaths(binary)):
         raise ValueError(f'absolute runtime search path: {binary.name}')
@@ -132,7 +132,7 @@ def framework_name(library):
 
 
 def framework_install_name(name, destination):
-    version = 'Versions/A/' if destination == 'macos-arm64' else ''
+    version = 'Versions/A/' if DESTINATIONS[destination][0] == 'macosx' else ''
     return f'@rpath/{name}.framework/{version}{name}'
 
 
@@ -153,7 +153,8 @@ def finish_framework(framework, destination, install_names, log, sdk_version):
                 'CFBundleName': name, 'CFBundlePackageType': 'FMWK',
                 'CFBundleInfoDictionaryVersion': '6.0', 'CFBundleVersion': str(sdk_version.build),
                 'CFBundleShortVersionString': sdk_version.version}
-    if destination == 'macos-arm64':
+    macos = DESTINATIONS[destination][0] == 'macosx'
+    if macos:
         metadata['LSMinimumSystemVersion'] = DESTINATIONS[destination][2]
         metadata['CFBundleSupportedPlatforms'] = ['MacOSX']
         version = framework / 'Versions/A'
@@ -177,7 +178,7 @@ def finish_framework(framework, destination, install_names, log, sdk_version):
     if symbols & {'_stat', '_fstat', '_lstat', '_fstatat'}:
         shutil.copy2(ROOT / 'apple/Sources/KirinoPlayer/PrivacyInfo.xcprivacy',
                      info.parent / 'PrivacyInfo.xcprivacy')
-    prepare_binary(binary, '@loader_path/../../..' if destination == 'macos-arm64'
+    prepare_binary(binary, '@loader_path/../../..' if macos
                    else '@loader_path/..', log)
     validate_binary(binary, destination)
     run(['codesign', '--force', '--sign', '-', '--timestamp=none', framework], log)
@@ -240,6 +241,31 @@ def build_slice(destination, prefix, root, log, jobs, sdk_version):
     }
     finish_framework(framework, destination, install_names, log, sdk_version)
     return framework, frameworks
+
+
+def merge_macos_frameworks(frameworks, root, log):
+    if len(frameworks) == 1:
+        return frameworks[0]
+    name = frameworks[0].stem
+    binary_path = Path('Versions/A') / name
+
+    def contents(framework):
+        return {str(file.relative_to(framework)): digest(file)
+                for file in (framework / 'Versions/A').rglob('*')
+                if file.is_file() and file.relative_to(framework) != binary_path
+                and '_CodeSignature' not in file.parts}
+
+    expected = contents(frameworks[0])
+    if any(framework.stem != name or contents(framework) != expected for framework in frameworks[1:]):
+        raise ValueError(f'macOS framework resources or headers differ: {name}')
+    merged = root / frameworks[0].name
+    if merged.exists():
+        shutil.rmtree(merged)
+    shutil.copytree(frameworks[0], merged, symlinks=True)
+    run(['lipo', '-create', *(framework / binary_path for framework in frameworks),
+         '-output', merged / binary_path], log)
+    run(['codesign', '--force', '--sign', '-', '--timestamp=none', merged], log)
+    return merged
 
 
 def package_manifest(native_targets, *, remote_artifacts=None):
@@ -356,8 +382,16 @@ def generate(args):
         native_targets = {framework_name(name): name for name in library_names}
         for target, name in {BRIDGE: None, **native_targets}.items():
             command = ['xcodebuild', '-create-xcframework']
-            for framework, libraries in slices.values():
-                command += ['-framework', framework if name is None else libraries[name]]
+            macos_frameworks = []
+            for destination, (framework, libraries) in slices.items():
+                selected = framework if name is None else libraries[name]
+                if DESTINATIONS[destination][0] == 'macosx':
+                    macos_frameworks.append(selected)
+                else:
+                    command += ['-framework', selected]
+            if macos_frameworks:
+                command += ['-framework', merge_macos_frameworks(
+                    macos_frameworks, root / 'macos-universal', log)]
             run([*command, '-output', artifacts / f'{target}.xcframework'], log)
         for framework in artifacts.rglob('*.framework'):
             run(['codesign', '--force', '--sign', '-', '--timestamp=none', framework], log)

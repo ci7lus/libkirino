@@ -11,6 +11,7 @@ Apple SiliconのMacでは次のコマンドでSDKとアプリをビルドし、K
 open .local/build/package-consumer/xcode/Build/Products/Debug/KirinoTest.app
 ```
 
+Intel向けは`./scripts/build_macos_app.sh macos-x86_64`でビルドします。生成先は`.local/build/package-consumer/macos-x86_64/xcode/Build/Products/Debug/KirinoTest.app`です。  
 iPhoneで起動するには、開発用署名と`io.github.ci7lus.libkirino.test`に使用できるプロビジョニングプロファイルを用意します。デベロッパモードを有効にしてペアリングした端末を選んでください。次のスクリプトはその端末にサンプルアプリをインストールして起動します。
 
 ```sh

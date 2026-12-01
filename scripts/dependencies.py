@@ -15,11 +15,16 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 DESTINATIONS = {
     'macos-arm64': ('macosx', 'arm64-apple-macos15.4', '15.4'),
+    'macos-x86_64': ('macosx', 'x86_64-apple-macos15.4', '15.4'),
     'ios-arm64': ('iphoneos', 'arm64-apple-ios18.4', '18.4'),
     'ios-simulator-arm64': ('iphonesimulator', 'arm64-apple-ios18.4-simulator', '18.4'),
 }
 APP_EXTENSION_FLAG = '-fapplication-extension'
 FFMPEG_PREFIX = '/usr/local'
+
+
+def architecture(destination):
+    return DESTINATIONS[destination][1].split('-')[0]
 
 
 def digest(path):
@@ -132,9 +137,9 @@ def build(args):
     metal = str(Path(metallib).with_name('metal'))
     subprocess.run([metal, '-v'], check=True, stdout=subprocess.DEVNULL,
                    stderr=subprocess.PIPE)
-    metal_target = {'macos-arm64': 'air64-apple-macosx15.4',
-                    'ios-arm64': 'air64-apple-ios18.4',
-                    'ios-simulator-arm64': 'air64-apple-ios18.4-simulator'}[args.destination]
+    metal_target = {'macosx': 'air64-apple-macosx15.4',
+                    'iphoneos': 'air64-apple-ios18.4',
+                    'iphonesimulator': 'air64-apple-ios18.4-simulator'}[sdk]
     identity = {'schema': 1, 'destination': args.destination, 'target': target,
                 'minimum_os': minimum, 'lock': lock, 'sdk': sdkpath,
                 'sdk_version': output('xcrun', '--sdk', sdk, '--show-sdk-version'),
@@ -196,8 +201,10 @@ def build(args):
         if args.app_extension:
             ff_flags += ' ' + APP_EXTENSION_FLAG
         # FFmpeg embeds its configure arguments in each library.
+        arch = architecture(args.destination)
+        cpu_flags = ['--arch=aarch64'] if arch == 'arm64' else ['--arch=x86_64', '--disable-x86asm']
         cmd = ['./src/configure', *dep['configure'], f'--prefix={FFMPEG_PREFIX}',
-               '--arch=aarch64', '--target-os=darwin', '--enable-cross-compile',
+               *cpu_flags, '--target-os=darwin', '--enable-cross-compile',
                '--cc=./tools/clang', '--strip=./tools/strip', '--sysroot=./sdk',
                f'--metalcc=./tools/metal -target {metal_target} -fmodules-cache-path=./metal-module-cache',
                '--metallib=./tools/metallib',
@@ -226,7 +233,7 @@ def build(args):
                    *extension_flags,
                    f'-DCMAKE_INSTALL_PREFIX={stage}', f'-DCMAKE_PREFIX_PATH={stage}',
                    f'-DCMAKE_FIND_ROOT_PATH={stage}',
-                   '-DCMAKE_OSX_ARCHITECTURES=arm64',
+                   f'-DCMAKE_OSX_ARCHITECTURES={arch}',
                    f'-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}', f'-DCMAKE_OSX_SYSROOT={sdkpath}',
                    f'-DCMAKE_C_COMPILER={compiler}', f'-DCMAKE_CXX_COMPILER={compiler}++',
                    f'-DZLIB_LIBRARY={sdkpath}/usr/lib/libz.tbd',

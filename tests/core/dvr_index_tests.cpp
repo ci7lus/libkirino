@@ -83,6 +83,61 @@ void test_repeated_pid_cannot_turn_first_unsupported_stream_into_aac() {
   kirino_dvr_release(d);
 }
 
+Stream duplicate_pcr_stream() {
+  Stream s;
+  s.headers();
+  auto first = s.pes(90000, mpeg2());
+  CHECK(s.bytes[first + 4] >= 7);
+  s.bytes[first + 5] |= 0x10;
+  clock_test::Stream clocks;
+  clocks.pcr(90000);
+  clocks.pcr(90001, 1);
+  std::copy_n(clocks.bytes.begin() + 6, 6, s.bytes.begin() + first + 6);
+  Bytes duplicate(s.bytes.begin() + first, s.bytes.end());
+  std::copy_n(clocks.bytes.begin() + 188 + 6, 6, duplicate.begin() + 6);
+  s.bytes.insert(s.bytes.end(), duplicate.begin(), duplicate.end());
+  return s;
+}
+
+void test_duplicate_with_updated_pcr_preserves_timeline() {
+  auto d = make_dvr();
+  auto s = duplicate_pcr_stream();
+  s.pes(180000, mpeg2());
+  size_t used = 0;
+  feed(d, s, used);
+  const auto &points = d->ts_index()->points();
+  CHECK_EQ(points.size(), 2u);
+  CHECK_EQ(points.front().epoch, points.back().epoch);
+  CHECK(points.back().bootstrap);
+  CHECK_EQ(points.back().bootstrap->raw_pcr, 90001u);
+  auto current = snapshot(d);
+  CHECK_EQ(kirino_dvr_snapshot_view(current.get())->range_count, 1u);
+  CHECK_EQ(d->ts_index()->boundary_end(d->ts_index()->position(points.front()).service,
+                                       points.front().epoch, s.bytes.size()),
+           s.bytes.size());
+  kirino_dvr_release(d);
+}
+
+void test_duplicate_with_non_pcr_changes_still_ends_timeline() {
+  for (auto byte : {5u, 12u, 187u}) {
+    auto d = make_dvr();
+    auto s = duplicate_pcr_stream();
+    auto duplicate = s.bytes.size() - 188;
+    s.bytes[duplicate + byte] ^= 0x20;
+    s.pcr(180000);
+    s.pes(180000, mpeg2());
+    size_t used = 0;
+    feed(d, s, used);
+    const auto &points = d->ts_index()->points();
+    CHECK(points.size() >= 2);
+    CHECK(points.front().epoch != points.back().epoch);
+    CHECK_EQ(d->ts_index()->boundary_end(d->ts_index()->position(points.front()).service,
+                                         points.front().epoch, s.bytes.size()),
+             duplicate);
+    kirino_dvr_release(d);
+  }
+}
+
 void test_wrap_reordered_pts_and_discontinuity_ranges() {
   auto d = make_dvr();
   Stream s;
@@ -1015,6 +1070,8 @@ int main() {
     test_snapshot_charges_actual_fragmented_ranges();
     test_repeated_pid_cannot_turn_first_unsupported_stream_into_aac();
     test_repeated_complete_tables_replace_evicted_bootstrap_occurrence();
+    test_duplicate_with_updated_pcr_preserves_timeline();
+    test_duplicate_with_non_pcr_changes_still_ends_timeline();
     test_wrap_reordered_pts_and_discontinuity_ranges();
     test_unproven_final_pes_is_not_a_seek_point();
     test_open_gop_preroll_does_not_present_unresolved_leading_b_frames();
@@ -1047,7 +1104,7 @@ int main() {
     test_periodic_pce_and_video_rap_do_not_drop_completed_pes_receipts();
     test_aac_private_bit_does_not_change_frame_configuration();
     test_aac_large_pes_and_maximum_frames_keep_stream_provenance();
-    std::cout << "dvr_index: 39 passed\n";
+    std::cout << "dvr_index: 41 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

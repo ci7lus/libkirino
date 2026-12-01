@@ -7,6 +7,15 @@
 
 namespace kirino::dvr {
 namespace {
+bool same_packet_except_pcr(std::span<const uint8_t> packet,
+                            const std::array<uint8_t, 188> &previous) {
+  // H.222.0 2.4.3.3 permits a new PCR value in an otherwise identical duplicate.
+  if ((packet[3] & 0x20) && packet[4] >= 7 && (packet[5] & 0x10))
+    return std::equal(packet.begin(), packet.begin() + 6, previous.begin()) &&
+           std::equal(packet.begin() + 12, packet.end(), previous.begin() + 12);
+  return std::equal(packet.begin(), packet.end(), previous.begin());
+}
+
 bool same_pmt_contents(const ProgramTableReceipt &previous, const analysis::Table &next) {
   if (previous.parts.size() != next.published.size())
     return false;
@@ -396,7 +405,7 @@ void TransportIndex::observe(std::span<const uint8_t> packet, uint64_t offset, u
     auto &track = *found->second;
     auto cc = uint8_t(packet[3] & 15);
     if (track.cc && cc == *track.cc && track.has_previous &&
-        std::equal(packet.begin(), packet.end(), track.previous.begin()))
+        same_packet_except_pcr(packet, track.previous))
       continue;
     if ((packet[1] & 0x80) || (packet[3] & 0xc0)) {
       boundary(program);

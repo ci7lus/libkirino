@@ -24,6 +24,44 @@ bool same_pmt_contents(const ProgramTableReceipt &previous, const analysis::Tabl
   }
   return true;
 }
+
+bool continues_pmt_timeline(const ProgramTableReceipt &previous, const analysis::Table &next) {
+  if (!previous.complete(0))
+    return false;
+  std::optional<uint16_t> pcr;
+  std::map<uint16_t, uint8_t> old_streams, new_streams;
+  auto collect = [&](const broadcast::ProgramMapSection &section, auto &streams) {
+    if (pcr && *pcr != section.pcr_pid)
+      return false;
+    pcr = section.pcr_pid;
+    for (const auto &component : section.components) {
+      auto [it, inserted] = streams.emplace(component.elementary_pid, component.stream_type);
+      if (!inserted && it->second != component.stream_type)
+        return false;
+    }
+    return true;
+  };
+  for (const auto &[number, part] : previous.parts) {
+    (void)number;
+    if (!collect(std::get<broadcast::ProgramMapSection>(part.parsed->parsed), old_streams))
+      return false;
+  }
+  for (const auto &[number, section] : next.published) {
+    (void)number;
+    if (!collect(std::get<broadcast::ProgramMapSection>(section.data->parsed), new_streams))
+      return false;
+  }
+  bool continuing_media = false;
+  for (auto [pid, type] : new_streams) {
+    auto old = old_streams.find(pid);
+    if (old == old_streams.end())
+      continue;
+    if (old->second != type)
+      return false;
+    continuing_media |= type == 0x02 || type == 0x1b || type == 0x0f;
+  }
+  return continuing_media;
+}
 } // namespace
 
 KirinoDVRPosition TransportIndex::position(const AccessPoint &point) const {
@@ -148,7 +186,7 @@ void TransportIndex::table(const analysis::TableKey &key, const analysis::Table 
       return;
     auto &program = it->second;
     if (!program.pmt.parts.empty() && program.pmt.version != table.published_version &&
-        !same_pmt_contents(program.pmt, table))
+        !same_pmt_contents(program.pmt, table) && !continues_pmt_timeline(program.pmt, table))
       boundary(program);
     update(program.pmt);
     if (!program.pmt.complete(retained_begin_))

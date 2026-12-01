@@ -167,6 +167,38 @@ void ClockJournal::configure() {
     return;
   }
   const bool existed = service.value != 0;
+  size_t continuing_media = 0;
+  bool compatible_tracks = true;
+  for (size_t n = 0; n < count; ++n) {
+    auto old = std::find_if(tracks.begin(), tracks.begin() + track_count,
+                            [&](const auto &track) { return track.pid == next[n].pid; });
+    if (old == tracks.begin() + track_count)
+      continue;
+    compatible_tracks &= *old == next[n];
+    if (*old == next[n] && old->media)
+      ++continuing_media;
+  }
+  const bool continuous = existed && sid == wanted && tsid == analysis.current_pat->extension &&
+                          pcr_pid == pcr && service.value == next_service.value &&
+                          !(onid && next_onid && onid != next_onid) && compatible_tracks &&
+                          continuing_media != 0;
+  if (continuous && head_pts_count && !analysis.recording_origin.view().media_origin.valid &&
+      (continuing_media != size_t(std::count_if(tracks.begin(), tracks.begin() + track_count,
+                                                [](const auto &track) { return track.media; })) ||
+       continuing_media != size_t(std::count_if(next.begin(), next.begin() + count,
+                                                [](const auto &track) { return track.media; })))) {
+    // A reduced roster cannot certify first timestamps still missing from the head.
+    origin_continuity_lost = true;
+    head_pts_count = 0;
+    analysis.recording_origin.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
+  }
+  if (continuous)
+    std::erase_if(pes, [&](const auto &entry) {
+      return std::none_of(next.begin(), next.begin() + count,
+                          [&](const auto &track) { return track.pid == entry.first; });
+    });
+  else
+    pes.clear();
   sid = wanted;
   tsid = analysis.current_pat->extension;
   pcr_pid = uint16_t(pcr);
@@ -174,9 +206,9 @@ void ClockJournal::configure() {
   track_count = count;
   tracks = next;
   onid = next_onid;
-  if (existed)
+  if (existed && !continuous)
     discontinuity();
-  else {
+  else if (!existed) {
     ensure_interval();
     if (origin_pcr && origin && !has_break && origin_pcr->pid == pcr_pid) {
       auto &state = intervals.back().state;
@@ -197,7 +229,6 @@ void ClockJournal::configure() {
       recent_count = recent_head = 0;
     origin_pcr.reset();
   }
-  pes.clear();
   changed();
 }
 

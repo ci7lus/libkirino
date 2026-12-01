@@ -168,9 +168,7 @@ struct DecodedArtifact {
   bool operator==(const DecodedArtifact &) const = default;
 };
 
-DecodedArtifact decode_artifact(Bytes bytes) {
-  fixture::MemorySource memory(std::move(bytes));
-  auto source = memory.source();
+DecodedArtifact decode_source(KirinoSource source) {
   KirinoDemux *raw = nullptr;
   CHECK_EQ(kirino_demux_open(&source, nullptr, &raw), KIRINO_OK);
   std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
@@ -243,6 +241,76 @@ DecodedArtifact decode_artifact(Bytes bytes) {
   return result;
 }
 
+DecodedArtifact decode_artifact(Bytes bytes) {
+  fixture::MemorySource memory(std::move(bytes));
+  return decode_source(memory.source());
+}
+
+void test_audio_inventory_changes_preserve_decoded_dvr_media() {
+  std::ifstream file(std::string(KIRINO_TEST_ROOT) + "/.local/fixtures/avc-stereo.ts",
+                     std::ios::binary);
+  CHECK(file.good());
+  Bytes original{std::istreambuf_iterator<char>(file), {}};
+  Bytes changed = original;
+  std::array<size_t, 3> versions{};
+  for (size_t at = 0; at + 188 <= changed.size(); at += 188) {
+    auto packet = changed.data() + at;
+    auto pid = ((packet[1] & 31) << 8) | packet[2];
+    if (pid != 0x1000 || !(packet[1] & 0x40) || !(packet[3] & 0x10))
+      continue;
+    size_t payload = (packet[3] & 0x20) ? 5 + packet[4] : 4;
+    CHECK(payload < 188);
+    auto start = payload + 1 + packet[payload];
+    CHECK(start + 3 < 188);
+    auto length = 3 + ((packet[start + 1] & 15) << 8) + packet[start + 2];
+    CHECK_LE(start + length, 188u);
+    CHECK_EQ(packet[start], 2);
+    Bytes section(packet + start, packet + start + length - 4);
+    auto version = std::min(size_t(2), at * 3 / changed.size());
+    ++versions[version];
+    section[5] = uint8_t(0xc1 | (version << 1));
+    if (version == 1)
+      section.insert(section.end(), {0x0f, 0xe1, 2, 0xf0, 0});
+    auto section_length = section.size() + 1;
+    section[1] = uint8_t(0xb0 | (section_length >> 8));
+    section[2] = uint8_t(section_length);
+    si_test::checksum(section);
+    CHECK_LE(start + section.size(), 188u);
+    std::fill(packet + start, packet + 188, 0xff);
+    std::copy(section.begin(), section.end(), packet + start);
+  }
+  for (auto count : versions)
+    CHECK_GT(count, 0u);
+  const auto baseline = decode_artifact(original);
+  CHECK_GT(baseline.video, 0u);
+  CHECK_GT(baseline.samples, 0u);
+  CHECK_EQ(decode_artifact(changed), baseline);
+  auto limits = write_limits();
+  limits.max_total_bytes = 64 * 1024 * 1024;
+  limits.max_past_bytes = changed.size() + 188;
+  limits.max_index_bytes = 8 * 1024 * 1024;
+  limits.max_index_entries = 16384;
+  KirinoDVR *raw = nullptr;
+  CHECK_EQ(kirino_dvr_create(nullptr, &limits, &raw, nullptr), KIRINO_OK);
+  std::unique_ptr<KirinoDVR, decltype(&kirino_dvr_release)> d(raw, kirino_dvr_release);
+  CHECK_EQ(kirino_dvr_feed(raw, changed.data(), changed.size(), 0, nullptr), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_finish(raw, KIRINO_DVR_INPUT_ENDED, nullptr), KIRINO_OK);
+  const auto &points = raw->ts_index()->points();
+  auto first = std::find_if(points.begin(), points.end(), [](const auto &point) {
+    return point.random_access() && point.pid == 0x100;
+  });
+  CHECK(first != points.end());
+  auto pos = raw->ts_index()->position(*first);
+  CHECK_EQ(points.back().epoch, pos.timeline_epoch);
+  KirinoDVRReaderResult reader{};
+  CHECK_EQ(kirino_dvr_reader_create(raw, &pos, &reader, nullptr), KIRINO_OK);
+  CHECK(reader.reader);
+  std::unique_ptr<KirinoDVRReader, decltype(&kirino_dvr_reader_release)> owned(
+      reader.reader, kirino_dvr_reader_release);
+  Bytes expected(original.begin() + reader.clock.bootstrap_begin, original.end());
+  CHECK_EQ(decode_source(kirino_dvr_reader_source(reader.reader)), decode_artifact(expected));
+}
+
 void test_stored_artifact_matches_complete_pcm_video_and_timestamps() {
   std::ifstream file(std::string(KIRINO_TEST_ROOT) + "/.local/fixtures/avc-stereo.ts",
                      std::ios::binary);
@@ -291,7 +359,8 @@ int main() {
   try {
     test_positioned_packets_decode_in_admitted_clock_without_changing_ts();
     test_stored_artifact_matches_complete_pcm_video_and_timestamps();
-    std::cout << "dvr_decode: 2 passed\n";
+    test_audio_inventory_changes_preserve_decoded_dvr_media();
+    std::cout << "dvr_decode: 3 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

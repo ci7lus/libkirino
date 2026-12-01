@@ -222,6 +222,86 @@ void test_reader_never_crosses_timeline_boundary() {
   kirino_dvr_release(d);
 }
 
+void test_reader_continues_when_audio_components_change() {
+  auto d = create(reader_limits());
+  Stream stream;
+  auto headers = [&](unsigned version, bool extra) {
+    stream.add(0, si_test::pat());
+    Bytes body{0xe1, 1, 0xf0, 0, 0x02, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, 0};
+    if (extra)
+      body.insert(body.end(), {0x0f, 0xe1, 3, 0xf0, 0});
+    stream.add(0x100, si_test::section(2, 100, version, 0, 0, body));
+  };
+  for (unsigned n = 0; n < 5; ++n) {
+    headers(0, true);
+    stream.pcr(90000 + n * 90000);
+    stream.pes(90000 + n * 90000, mpeg2());
+  }
+  size_t at = 0;
+  append(d, stream, at);
+  auto pos = d->ts_index()->position(d->ts_index()->points().back());
+  KirinoDVRReaderResult reader{};
+  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &reader, nullptr), KIRINO_OK);
+  CHECK(reader.reader);
+  auto source = kirino_dvr_reader_source(reader.reader);
+  Bytes bytes(20000);
+  CHECK_EQ(source.read(source.context, bytes.data(), bytes.size()).status, KIRINO_OK);
+  for (unsigned version : {1, 2}) {
+    auto old_end = at;
+    headers(version, version == 2);
+    stream.pcr(450000 + version * 90000);
+    stream.pes(450000 + version * 90000, mpeg2());
+    append(d, stream, at);
+    for (size_t offset = old_end; offset < at;) {
+      auto read = source.read(source.context, bytes.data(), at - offset);
+      CHECK_EQ(read.status, KIRINO_OK);
+      CHECK(read.count > 0 && read.count <= at - offset);
+      CHECK(std::equal(bytes.begin(), bytes.begin() + read.count, stream.bytes.begin() + offset));
+      offset += read.count;
+    }
+    auto next = d->ts_index()->position(d->ts_index()->points().back());
+    CHECK_EQ(next.timeline_epoch, pos.timeline_epoch);
+    CHECK_EQ(next.ts.pts90k, 450000 + version * 90000);
+    KirinoDVRReaderResult resumed{};
+    CHECK_EQ(kirino_dvr_reader_create(d, &next, &resumed, nullptr), KIRINO_OK);
+    CHECK(resumed.reader);
+    auto resumed_source = kirino_dvr_reader_source(resumed.reader);
+    CHECK_EQ(resumed_source.read(resumed_source.context, bytes.data(), bytes.size()).status,
+             KIRINO_OK);
+    kirino_dvr_reader_release(resumed.reader);
+  }
+  CHECK_EQ(kirino_dvr_finish(d, KIRINO_DVR_INPUT_ENDED, nullptr), KIRINO_OK);
+  CHECK_EQ(source.read(source.context, bytes.data(), bytes.size()).status, KIRINO_END);
+  kirino_dvr_reader_release(reader.reader);
+  kirino_dvr_release(d);
+}
+
+void test_reader_stops_when_pcr_or_all_media_pids_change() {
+  for (bool replace_media : {false, true}) {
+    auto d = create(reader_limits());
+    Stream stream;
+    initial(stream);
+    size_t at = 0;
+    append(d, stream, at);
+    auto pos = d->ts_index()->position(d->ts_index()->points().back());
+    KirinoDVRReaderResult reader{};
+    CHECK_EQ(kirino_dvr_reader_create(d, &pos, &reader, nullptr), KIRINO_OK);
+    CHECK(reader.reader);
+    auto source = kirino_dvr_reader_source(reader.reader);
+    Bytes bytes(20000);
+    CHECK_EQ(source.read(source.context, bytes.data(), bytes.size()).status, KIRINO_OK);
+    stream.add(0x100, si_test::section(2, 100, 1, 0, 0,
+                                       {0xe1, uint8_t(replace_media ? 1 : 2), 0xf0, 0, 0x02, 0xe1,
+                                        uint8_t(replace_media ? 2 : 1), 0xf0, 0}));
+    append(d, stream, at);
+    CHECK_EQ(kirino_dvr_finish(d, KIRINO_DVR_INPUT_ENDED, nullptr), KIRINO_OK);
+    CHECK_EQ(source.read(source.context, bytes.data(), bytes.size()).status, KIRINO_SOURCE_CHANGED);
+    CHECK_EQ(kirino_dvr_reader_reason(reader.reader), KIRINO_DVR_TIMELINE_BOUNDARY);
+    kirino_dvr_reader_release(reader.reader);
+    kirino_dvr_release(d);
+  }
+}
+
 void test_owner_cancel_stops_reader_with_pending_bytes() {
   auto d = create(reader_limits());
   Stream s;
@@ -362,6 +442,8 @@ int main() {
     test_reader_admission_rechecks_identity_and_eviction();
     test_zero_future_seals_at_presented_pes_end();
     test_reader_continues_across_version_only_pmt_update();
+    test_reader_continues_when_audio_components_change();
+    test_reader_stops_when_pcr_or_all_media_pids_change();
     test_reader_never_crosses_timeline_boundary();
     test_owner_cancel_stops_reader_with_pending_bytes();
     test_reader_limit_and_retained_source_lifetime();
@@ -369,7 +451,7 @@ int main() {
     test_zero_capacity_returns_disabled();
     test_slow_reader_fails_without_stopping_other_consumers();
     test_later_recording_source_failure_does_not_change_sealed_dvr_eof();
-    std::cout << "dvr_reader: 12 passed\n";
+    std::cout << "dvr_reader: 14 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

@@ -499,6 +499,157 @@ static void changed_pcr_and_conflicting_utc_are_not_connected() {
   CHECK(!v.points[v.point_count - 1].utc_lower.valid);
 }
 
+static void audio_component_changes_preserve_clock_and_recording_origin() {
+  auto a = analysis_clock();
+  Stream s;
+  auto pmt = [&](unsigned version, bool extra) {
+    Bytes body{0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, 0};
+    if (extra)
+      body.insert(body.end(), {0x0f, 0xe1, 3, 0xf0, 0});
+    s.add(0x100, section(2, 100, version, 0, 0, body));
+  };
+  s.add(0, pat());
+  pmt(0, true);
+  s.add(0x11, sdt());
+  s.program();
+  s.pcr(900000);
+  s.pes(904500);
+  s.pes(904500, 0x102);
+  s.pes(904500, 0x103);
+  s.utc();
+  s.pcr(909000);
+  feed(a.get(), s);
+  auto before = snapshot_clock(a.get());
+  const auto &original = *kirino_clock_snapshot_view(before.get());
+  CHECK(original.recording_origin.estimated_utc.valid);
+  CHECK_EQ(original.point_count, 3u);
+  for (unsigned version : {1, 2}) {
+    auto offset = s.bytes.size();
+    pmt(version, version == 2);
+    s.pcr(909000 + version * 9000);
+    s.pes(913500 + version * 9000);
+    s.utc();
+    s.pcr(918000 + version * 9000);
+    CHECK_EQ(
+        kirino_analysis_feed(a.get(), s.bytes.data() + offset, s.bytes.size() - offset, offset),
+        KIRINO_OK);
+    auto after = snapshot_clock(a.get());
+    const auto &v = *kirino_clock_snapshot_view(after.get());
+    CHECK_EQ(v.interval_count, 1u);
+    CHECK_EQ(v.point_count, version + 3u);
+    const auto &point = v.points[v.point_count - 1];
+    CHECK_EQ(point.interval_id, original.points[0].interval_id);
+    CHECK_EQ(point.state, KIRINO_PROJECTION_KNOWN);
+    CHECK(point.utc_lower.valid);
+    CHECK(v.recording_origin.estimated_utc.valid);
+    CHECK_EQ(v.recording_origin.estimated_utc.value, original.recording_origin.estimated_utc.value);
+  }
+}
+
+static void established_recording_head_accepts_late_utc_after_component_removal() {
+  auto a = analysis_clock();
+  Stream s;
+  s.add(0, pat());
+  s.add(0x100, section(2, 100, 0, 0, 0,
+                       {0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, 0}));
+  s.pcr(900000);
+  s.pes(904500);
+  s.pes(895500, 0x102);
+  s.pcr(909000);
+  feed(a.get(), s);
+  auto before = snapshot_clock(a.get());
+  const auto &head = kirino_clock_snapshot_view(before.get())->recording_origin;
+  CHECK(head.media_origin.valid);
+  CHECK(!head.estimated_utc.valid);
+  auto offset = s.bytes.size();
+  s.add(0x100, section(2, 100, 1, 0, 0, {0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0}));
+  s.pcr(918000);
+  s.pes(922500);
+  s.utc();
+  s.pcr(927000);
+  CHECK_EQ(kirino_analysis_feed(a.get(), s.bytes.data() + offset, s.bytes.size() - offset, offset),
+           KIRINO_OK);
+  auto after = snapshot_clock(a.get());
+  const auto &v = *kirino_clock_snapshot_view(after.get());
+  CHECK_EQ(v.interval_count, 1u);
+  CHECK(v.recording_origin.estimated_utc.valid);
+  CHECK(v.recording_origin.lower_utc.valid);
+  CHECK_EQ(v.recording_origin.media_origin.value, head.media_origin.value);
+}
+
+static void incomplete_recording_head_cannot_mix_component_rosters() {
+  auto a = analysis_clock();
+  Stream s;
+  s.add(0, pat());
+  s.add(0x100, section(2, 100, 0, 0, 0,
+                       {0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, 0, 0x0f,
+                        0xe1, 3, 0xf0, 0}));
+  s.pcr(900000);
+  s.pes(904500);
+  s.pes(895500, 0x102);
+  s.utc();
+  s.pcr(909000);
+  feed(a.get(), s);
+  auto before = snapshot_clock(a.get());
+  CHECK(!kirino_clock_snapshot_view(before.get())->recording_origin.estimated_utc.valid);
+  auto offset = s.bytes.size();
+  s.add(0x100, section(2, 100, 1, 0, 0,
+                       {0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 3, 0xf0, 0}));
+  s.pcr(918000);
+  CHECK_EQ(kirino_analysis_feed(a.get(), s.bytes.data() + offset, s.bytes.size() - offset, offset),
+           KIRINO_OK);
+  auto after = snapshot_clock(a.get());
+  CHECK(!kirino_clock_snapshot_view(after.get())->recording_origin.estimated_utc.valid);
+  offset = s.bytes.size();
+  s.pes(891000, 0x103);
+  s.pes(922500);
+  s.utc();
+  s.pcr(927000);
+  CHECK_EQ(kirino_analysis_feed(a.get(), s.bytes.data() + offset, s.bytes.size() - offset, offset),
+           KIRINO_OK);
+  after = snapshot_clock(a.get());
+  const auto &v = *kirino_clock_snapshot_view(after.get());
+  CHECK(!v.recording_origin.estimated_utc.valid);
+  CHECK(!v.recording_origin.media_origin.valid);
+  CHECK_EQ(v.interval_count, 1u);
+  CHECK_EQ(v.points[v.point_count - 1].state, KIRINO_PROJECTION_KNOWN);
+}
+
+static void changed_media_identity_does_not_reuse_utc() {
+  for (bool replace_all : {false, true}) {
+    auto a = analysis_clock();
+    Stream s;
+    s.add(0, pat());
+    s.add(0x100, section(2, 100, 0, 0, 0,
+                         {0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, 0}));
+    s.pcr(900000);
+    s.pes(904500);
+    s.pes(904500, 0x102);
+    s.utc();
+    s.pcr(909000);
+    feed(a.get(), s);
+    auto before = snapshot_clock(a.get());
+    CHECK_EQ(kirino_clock_snapshot_view(before.get())->points[0].state, KIRINO_PROJECTION_KNOWN);
+    auto offset = s.bytes.size();
+    s.add(0x100, section(2, 100, 1, 0, 0,
+                         {0xe1, 1, 0xf0, 0, uint8_t(replace_all ? 0x1b : 0x02), 0xe1,
+                          uint8_t(replace_all ? 3 : 1), 0xf0, 0, 0x0f, 0xe1,
+                          uint8_t(replace_all ? 4 : 2), 0xf0, 0}));
+    s.pcr(918000);
+    s.pes(922500, replace_all ? 0x103 : 0x101);
+    s.pcr(927000);
+    CHECK_EQ(
+        kirino_analysis_feed(a.get(), s.bytes.data() + offset, s.bytes.size() - offset, offset),
+        KIRINO_OK);
+    auto after = snapshot_clock(a.get());
+    const auto &v = *kirino_clock_snapshot_view(after.get());
+    CHECK_EQ(v.interval_count, 2u);
+    CHECK_EQ(v.point_count, 3u);
+    CHECK(v.points[2].interval_id != v.points[0].interval_id);
+    CHECK(!v.points[2].utc_lower.valid);
+  }
+}
+
 static void unchanged_si_and_queries_do_no_reconstruction() {
   auto a = analysis_clock();
   Stream s;
@@ -956,6 +1107,10 @@ int main() {
     removed_program_cannot_stamp_new_packets();
     multi_packet_utc_uses_its_true_pcr_neighbors();
     changed_pcr_and_conflicting_utc_are_not_connected();
+    audio_component_changes_preserve_clock_and_recording_origin();
+    established_recording_head_accepts_late_utc_after_component_removal();
+    incomplete_recording_head_cannot_mix_component_rosters();
+    changed_media_identity_does_not_reuse_utc();
     unchanged_si_and_queries_do_no_reconstruction();
     histories_and_shared_snapshot_storage_are_bounded();
     continuous_si_publication_survives_clock_history_pressure();
@@ -967,7 +1122,7 @@ int main() {
     exact_half_wrap_pts_has_no_unique_clock_domain();
     interval_and_pf_caps_preserve_owned_old_values();
     resource_start_utc_needs_an_observed_origin_clock();
-    std::cout << "clock_map: 29/29 passed\n";
+    std::cout << "clock_map: 33/33 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

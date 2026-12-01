@@ -8,6 +8,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -60,6 +61,8 @@ struct NcNotice {
 struct GroupEvidence {
   std::optional<uint8_t> version;
   std::optional<NcNotice> notice;
+  std::optional<NcNotice> recent_notice;
+  std::string recent_payload;
 };
 
 struct PendingMarker {
@@ -75,8 +78,8 @@ bool is_nc_notice(std::string_view payload) {
 
 class MarkerScan final : public transport::PacketSink {
 public:
-  MarkerScan(uint16_t service, uint16_t audio, ClockInterval interval)
-      : service_(service), audio_(audio), interval_(interval) {
+  MarkerScan(uint16_t service, uint16_t audio, ClockInterval interval, bool fresh_only)
+      : service_(service), audio_(audio), interval_(interval), fresh_only_(fresh_only) {
     failed_ = sections_.subscribe(0) != SectionStatus::accepted;
   }
 
@@ -254,9 +257,11 @@ private:
         status == Status::accepted && group.version && *group.version != parsed.section_version;
     if (status == Status::accepted)
       group.version = parsed.section_version;
-    if (status == Status::conflict)
+    if (status == Status::conflict) {
       group.notice.reset();
-    const auto preceding_notice = group.notice;
+      group.recent_notice.reset();
+    }
+    const auto preceding_notice = fresh_only_ ? group.recent_notice : group.notice;
     if (replaces_version)
       group.notice.reset();
     if (pending_ && pending_->group == key && (status == Status::conflict || replaces_version))
@@ -270,11 +275,22 @@ private:
         continue;
       const std::string_view message(reinterpret_cast<const char *>(event.private_data.data()), 6);
       if (is_nc_notice(message)) {
-        if (coherent && (status == Status::accepted || status == Status::duplicate))
-          group.notice =
+        if (coherent && (status == Status::accepted || status == Status::duplicate)) {
+          group.recent_notice = group.notice =
               NcNotice{event.message_id, section.completion_source_offset, clock_->ticks};
+          group.recent_payload = message;
+        } else if (coherent && status == Status::stale && group.recent_notice &&
+                   group.recent_notice->message_id == event.message_id &&
+                   group.recent_payload == message) {
+          // Only an identical, previously admitted notice can refresh the clock.
+          // It can support a fresh end, never the legacy stale-end fallback.
+          group.recent_notice =
+              NcNotice{event.message_id, section.completion_source_offset, clock_->ticks};
+        }
         continue;
       }
+      if (fresh_only_ && status != Status::accepted)
+        continue;
       if (message != "CM_END")
         continue;
       // Count the first observation even when it has no eligible clock bracket.
@@ -300,6 +316,7 @@ private:
 
   uint16_t service_, audio_;
   ClockInterval interval_;
+  bool fresh_only_;
   ts::TSSectionExtractor sections_;
   ts::ProgramAssociationCatalog pat_;
   ts::ProgramMapCatalog pmt_;
@@ -315,10 +332,9 @@ private:
   bool failed_ = false;
   bool confirmed_ = false;
 };
-} // namespace
 
-bool has_break_end_marker(std::span<const uint8_t> bytes, uint16_t ts_service_id,
-                          uint16_t audio_pid, EndMarkerInterval interval) {
+bool check_break_end_marker(std::span<const uint8_t> bytes, uint16_t ts_service_id,
+                            uint16_t audio_pid, EndMarkerInterval interval, bool fresh_only) {
   const auto length = (__int128(interval.last_us) - interval.first_us) * kTicksPerUs;
   if (bytes.empty() || bytes.size() > kMaxEndMarkerBytes || !ts_service_id || !audio_pid ||
       audio_pid >= 0x1fff || length <= 0 || length >= kClockPeriod / 2)
@@ -327,9 +343,20 @@ bool has_break_end_marker(std::span<const uint8_t> bytes, uint16_t ts_service_id
   auto start = (__int128(interval.first_us) * kTicksPerUs) % kClockPeriod;
   if (start < 0)
     start += kClockPeriod;
-  MarkerScan scan(ts_service_id, audio_pid, {uint64_t(start), uint64_t(length)});
+  MarkerScan scan(ts_service_id, audio_pid, {uint64_t(start), uint64_t(length)}, fresh_only);
   transport::TSFramer framer;
   framer.feed(bytes, 0, true, scan);
   return scan.confirmed();
+}
+} // namespace
+
+bool has_break_end_marker(std::span<const uint8_t> bytes, uint16_t service, uint16_t audio,
+                          EndMarkerInterval interval) {
+  return check_break_end_marker(bytes, service, audio, interval, false);
+}
+
+bool has_fresh_break_end_marker(std::span<const uint8_t> bytes, uint16_t service, uint16_t audio,
+                                EndMarkerInterval interval) {
+  return check_break_end_marker(bytes, service, audio, interval, true);
 }
 } // namespace kirino::commercial

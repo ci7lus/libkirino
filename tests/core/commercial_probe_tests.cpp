@@ -382,11 +382,16 @@ enum class Marker {
   marker_only,
   wrong_sequence,
   aged,
-  superseded
+  superseded,
+  refreshed_notice,
+  refreshed_notice_stale_end
 };
 
 Fixture with_end_marker(Marker variant = Marker::valid) {
-  auto f = load("commercial-grid-terminal");
+  const bool refreshed =
+      variant == Marker::refreshed_notice || variant == Marker::refreshed_notice_stale_end;
+  auto f = load(refreshed ? "commercial-grid" : "commercial-grid-terminal");
+  const auto boundary = f.silences[refreshed ? 2 : 1];
   constexpr uint16_t kVideoPid = 0x100;
   auto pmt =
       si_test::section(2, kSid, 0, 0, 0, {0xe1, 0x00, 0xf0, 0, 0x02, 0xe1, 0x00, 0xf0, 0,  0x0f,
@@ -394,15 +399,17 @@ Fixture with_end_marker(Marker variant = Marker::valid) {
                                           1,    0x40, 0xfd, 5, 0,    7,    0x1f, 0xf8, 0});
   const std::array<uint8_t, 19> descriptor{0x40, 17, 0x12, 0x30, 0,   0xff, 0xff, 0xff, 0xff, 0xff,
                                            1,    0,  9,    'C',  'M', '_',  'E',  'N',  'D'};
-  auto event = carousel_test::es_section(2, 0x123, std::as_bytes(std::span(descriptor)), 13);
+  auto event = carousel_test::es_section(2, 0x123, std::as_bytes(std::span(descriptor)),
+                                         variant == Marker::refreshed_notice ? 22 : 13);
   if (variant == Marker::bad_crc)
     event.back() ^= std::byte{1};
   const auto *data = reinterpret_cast<const uint8_t *>(event.data());
   const auto pid = variant == Marker::unrelated_pid ? kEventPid + 1 : kEventPid;
   const bool marker_only = variant == Marker::marker_only;
-  const bool superseded = variant == Marker::superseded;
+  const bool superseded = variant == Marker::superseded || refreshed;
   const auto marker = si_test::packet(pid,
-                                      superseded    ? 2
+                                      refreshed     ? 3
+                                      : superseded  ? 2
                                       : marker_only ? 0
                                                     : 1,
                                       true, {data, event.size()});
@@ -417,15 +424,20 @@ Fixture with_end_marker(Marker variant = Marker::valid) {
       20);
   const auto *previous_data = reinterpret_cast<const uint8_t *>(previous.data());
   const auto previous_packet = si_test::packet(pid, 0, true, {previous_data, previous.size()});
+  const auto repeated_packet = si_test::packet(pid, 2, true, {previous_data, previous.size()});
   const auto newer = carousel_test::es_section(2, 0x123, {}, 21);
   const auto *newer_data = reinterpret_cast<const uint8_t *>(newer.data());
   const auto newer_packet = si_test::packet(pid, 1, true, {newer_data, newer.size()});
   bool inserted = false;
   bool sent_previous = marker_only;
   bool sent_newer = !superseded;
+  bool repeated = !refreshed;
   const auto previous_time =
-      f.silences[1] - (variant == Marker::aged || variant == Marker::early ? 650'000 : 350'000);
-  const auto marker_time = f.silences[1] + (variant == Marker::early ? -400'000 : 400'000);
+      boundary -
+      (variant == Marker::aged || variant == Marker::early || refreshed ? 650'000 : 350'000);
+  const auto marker_time = boundary + (refreshed                  ? 800'000
+                                       : variant == Marker::early ? -400'000
+                                                                  : 400'000);
   int64_t clock_us = 0;
   for (size_t at = 0; at + 188 <= f.bytes.size(); at += 188) {
     auto *packet = f.bytes.data() + at;
@@ -441,9 +453,12 @@ Fixture with_end_marker(Marker variant = Marker::valid) {
       if (!sent_previous && clock_us >= previous_time) {
         std::copy(previous_packet.begin(), previous_packet.end(), packet);
         sent_previous = true;
-      } else if (!sent_newer && clock_us >= f.silences[1]) {
+      } else if (!sent_newer && clock_us >= boundary - (refreshed ? 200'000 : 0)) {
         std::copy(newer_packet.begin(), newer_packet.end(), packet);
         sent_newer = true;
+      } else if (!repeated && clock_us >= boundary + 200'000) {
+        std::copy(repeated_packet.begin(), repeated_packet.end(), packet);
+        repeated = true;
       } else if (!inserted && clock_us >= marker_time) {
         std::copy(marker.begin(), marker.end(), packet);
         inserted = true;
@@ -452,6 +467,27 @@ Fixture with_end_marker(Marker variant = Marker::valid) {
   }
   CHECK(inserted);
   return f;
+}
+
+void a_fresh_end_stops_a_strong_grid_at_an_observed_boundary() {
+  for (auto effort : {KIRINO_COMMERCIAL_SEARCH_ECONOMICAL, KIRINO_COMMERCIAL_SEARCH_THOROUGH}) {
+    for (auto variant : {Marker::refreshed_notice, Marker::refreshed_notice_stale_end}) {
+      const auto f = with_end_marker(variant);
+      std::vector<int64_t> anchors{f.silences[0]};
+      auto r = request(f, anchors, f.at(65), f.byte(65));
+      r.search_effort = effort;
+      Script source;
+      source.f = &f;
+      const auto result = run(r, source);
+      CHECK(result.has_end);
+      const auto expected = variant == Marker::refreshed_notice ? f.silences[2] : f.silences.back();
+      CHECK(std::llabs(result.end_us - expected) < 50'000);
+      CHECK(result.has_end_byte);
+      CHECK_EQ(result.reads, source.calls.size());
+      CHECK_LE(result.reads, 64u);
+      CHECK_LE(result.bytes, uint64_t(256) * 1024 * 1024);
+    }
+  }
 }
 
 void a_verified_middle_boundary_prevents_a_terminal_overskip() {
@@ -479,6 +515,40 @@ void a_verified_middle_boundary_prevents_a_terminal_overskip() {
   const auto at_boundary = run(late_press, just_before_end);
   CHECK(at_boundary.has_end);
   CHECK(std::llabs(at_boundary.end_us - f.silences[1]) < 50'000);
+}
+
+void unavailable_fresh_confirmation_preserves_or_invalidates_the_end() {
+  const auto f = with_end_marker(Marker::refreshed_notice);
+  std::vector<int64_t> anchors{f.silences[0]};
+  const auto r = request(f, anchors, f.at(65), f.byte(65));
+  for (auto status : {KIRINO_IO_ERROR, KIRINO_OK, KIRINO_SOURCE_CHANGED, KIRINO_CANCELLED}) {
+    Script source;
+    source.f = &f;
+    int confirmations = 0;
+    source.override = [&](size_t, uint64_t offset, size_t count, uint8_t *out, size_t *received) {
+      if (count > size_t(2 * f.rate)) {
+        ++confirmations;
+        if (status != KIRINO_OK)
+          return status;
+        --count;
+      }
+      std::memcpy(out, f.bytes.data() + offset, count);
+      *received = count;
+      return KIRINO_OK;
+    };
+    const auto result = run(r, source);
+    CHECK_GT(confirmations, 0);
+    CHECK_LE(confirmations, 4);
+    if (status == KIRINO_SOURCE_CHANGED || status == KIRINO_CANCELLED) {
+      CHECK(!result.has_end);
+      CHECK(result.reason ==
+            (status == KIRINO_SOURCE_CHANGED ? KIRINO_WALK_SOURCE_CHANGED : KIRINO_WALK_CANCELLED));
+      CHECK_EQ(confirmations, 1);
+    } else {
+      CHECK(result.has_end);
+      CHECK(std::llabs(result.end_us - f.silences.back()) < 50'000);
+    }
+  }
 }
 
 void an_unverified_event_does_not_move_a_terminal_landing() {
@@ -638,16 +708,22 @@ void walk_reads_only_the_predicted_windows() {
   auto result = run(r, s);
   CHECK(result.has_end);
   CHECK(std::llabs(result.end_us - f.silences[6]) < 50'000);
-  // Hits at 90, 120, 150; a window at the end of the source for 180; 165 is located.
-  CHECK_EQ(s.calls.size(), 5u);
-  CHECK_EQ(result.reads, 5u);
+  // Five normal windows, then marker confirmation at the observed 90/120 s boundaries.
+  CHECK_EQ(s.calls.size(), 7u);
+  CHECK_EQ(result.reads, 7u);
   uint64_t total = 0;
   for (const auto &c : s.calls)
     total += c.count;
   CHECK_EQ(result.bytes, total);
-  for (size_t n = 0; n + 1 < s.calls.size(); ++n)
+  for (size_t n = 0; n + 1 < 5; ++n)
     CHECK(s.calls[n].offset + s.calls[n].count <= s.calls[n + 1].offset ||
           s.calls[n + 1].offset + s.calls[n + 1].count <= s.calls[n].offset);
+  for (size_t n = 5; n < s.calls.size(); ++n) {
+    const auto target = f.byte(n == 5 ? 90 : 120);
+    CHECK(s.calls[n].offset < target);
+    CHECK(s.calls[n].offset + s.calls[n].count > target);
+    CHECK_LE(s.calls[n].count, size_t(8) * 1024 * 1024);
+  }
 }
 
 void walk_corrects_a_wrong_byte_prediction() {
@@ -1437,6 +1513,8 @@ int main() {
   RUN(source_change_and_cancel_are_not_retried);
   RUN(reader_failure_is_read_failed);
   RUN(a_verified_middle_boundary_prevents_a_terminal_overskip);
+  RUN(a_fresh_end_stops_a_strong_grid_at_an_observed_boundary);
+  RUN(unavailable_fresh_confirmation_preserves_or_invalidates_the_end);
   RUN(an_unverified_event_does_not_move_a_terminal_landing);
   RUN(a_short_step_past_a_verified_boundary_keeps_that_boundary);
   RUN(an_unavailable_end_confirmation_respects_the_source_status);

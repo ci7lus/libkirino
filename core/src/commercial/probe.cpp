@@ -257,8 +257,8 @@ public:
 
   ProbeOutcome probe(ProbePoint point) {
     const int64_t target = point.time_us;
-    if (point.check == ProbeCheck::end_marker)
-      return confirm_end(target);
+    if (point.check == ProbeCheck::end_marker || point.check == ProbeCheck::fresh_end_marker)
+      return confirm_end(target, point.check == ProbeCheck::fresh_end_marker);
     if (target <= request_.position_us)
       return {Kind::located, anchors_};
     if (resolved(target))
@@ -345,7 +345,7 @@ public:
   uint64_t bytes() const { return bytes_; }
 
 private:
-  ProbeOutcome confirm_end(int64_t target) {
+  ProbeOutcome confirm_end(int64_t target, bool fresh_only) {
     const double predicted = predict(target);
     if (predicted >= double(request_.source_length))
       return {};
@@ -377,7 +377,8 @@ private:
     const EndMarkerInterval interval{
         closest->center_us + closest->duration_us / 2,
         std::min(audio->last_us, closest->center_us + kEndMarkerDelayUs)};
-    if (!has_break_end_marker(bytes, request_.ts_service_id, audio->audio_pid, interval))
+    const auto marker = fresh_only ? has_fresh_break_end_marker : has_break_end_marker;
+    if (!marker(bytes, request_.ts_service_id, audio->audio_pid, interval))
       return {};
     known_[audio->first_us + (audio->last_us - audio->first_us) / 2] =
         ByteRange{offset, offset + count}.middle();

@@ -43,6 +43,8 @@ WalkResult walk(Script &script, std::vector<int64_t> anchors, int64_t position,
                 SearchEffort effort = SearchEffort::economical) {
   return walk_grid(anchors, position,
                    [&](ProbePoint point) {
+                     if (point.check == ProbeCheck::fresh_end_marker)
+                       return ProbeOutcome{};
                      if (point.check == ProbeCheck::end_marker)
                        return ProbeOutcome{};
                      return script(point.time_us);
@@ -226,6 +228,8 @@ void another_path_through_the_midpoint_keeps_the_later_end() {
   Script script{secs({15, 30.5})};
   const auto result = walk_grid(std::vector<int64_t>{0, -15 * S}, S,
                                 [&](ProbePoint point) -> ProbeOutcome {
+                                  if (point.check == ProbeCheck::fresh_end_marker)
+                                    return ProbeOutcome{};
                                   if (point.check == ProbeCheck::end_marker)
                                     return {Kind::located, {}, 15 * S};
                                   return script(point.time_us);
@@ -237,6 +241,8 @@ void another_path_through_the_midpoint_keeps_the_later_end() {
 void two_measurements_of_one_silence_share_the_same_end_evidence() {
   const auto result = walk_grid(std::vector<int64_t>{0, -15 * S}, S,
                                 [](ProbePoint point) -> ProbeOutcome {
+                                  if (point.check == ProbeCheck::fresh_end_marker)
+                                    return ProbeOutcome{};
                                   if (point.check == ProbeCheck::end_marker)
                                     return {Kind::located, {}, 15 * S};
                                   if (point.time_us == 30 * S)
@@ -299,6 +305,8 @@ void end_confirmation_keeps_the_400ms_boundary() {
                                                 {700'000, 45 * S}}) {
     const auto result = walk_grid(std::vector<int64_t>{0}, 5 * S,
                                   [&](ProbePoint point) -> ProbeOutcome {
+                                    if (point.check == ProbeCheck::fresh_end_marker)
+                                      return ProbeOutcome{};
                                     if (point.check == ProbeCheck::end_marker)
                                       return {Kind::located, {}, 30 * S};
                                     if (point.time_us == 30 * S)
@@ -311,6 +319,97 @@ void end_confirmation_keeps_the_400ms_boundary() {
     CHECK(result.end_us);
     CHECK_EQ(*result.end_us, expected_end);
   }
+}
+
+void fresh_end_evidence_stops_at_an_observed_boundary() {
+  std::vector<int64_t> checked;
+  bool walk_finished = false;
+  const auto result =
+      walk_grid(std::vector<int64_t>{0}, S,
+                [&](ProbePoint point) -> ProbeOutcome {
+                  if (point.check == ProbeCheck::fresh_end_marker) {
+                    CHECK(walk_finished);
+                    checked.push_back(point.time_us);
+                    return {Kind::located,
+                            {},
+                            point.time_us == 60 * S ? std::optional(60 * S) : std::nullopt};
+                  }
+                  if (point.check == ProbeCheck::end_marker)
+                    return {};
+                  walk_finished |= point.time_us == 105 * S;
+                  return {Kind::located, {{30 * S, S}, {60 * S, S}, {90 * S, S}}};
+                },
+                {});
+  CHECK_EQ(*result.end_us, 60 * S);
+  CHECK(checked == secs({30, 60}));
+}
+
+void missing_fresh_evidence_preserves_the_grid_end() {
+  for (Kind status : {Kind::unlocated, Kind::failed, Kind::budget_exhausted, Kind::cancelled,
+                      Kind::source_changed}) {
+    int confirmations = 0;
+    const auto result = walk_grid(std::vector<int64_t>{0}, S,
+                                  [&](ProbePoint point) -> ProbeOutcome {
+                                    if (point.check == ProbeCheck::fresh_end_marker) {
+                                      ++confirmations;
+                                      return {status, {}};
+                                    }
+                                    if (point.check == ProbeCheck::end_marker)
+                                      return {};
+                                    return {Kind::located, {{30 * S, S}, {60 * S, S}, {90 * S, S}}};
+                                  },
+                                  {});
+    if (status == Kind::cancelled || status == Kind::source_changed) {
+      CHECK(!result.end_us);
+      CHECK(result.reason ==
+            (status == Kind::cancelled ? WalkReason::cancelled : WalkReason::source_changed));
+    } else {
+      CHECK_EQ(*result.end_us, 90 * S);
+      CHECK(result.reason == WalkReason::grid_ended);
+    }
+    CHECK_EQ(confirmations, status == Kind::unlocated ? 2 : 1);
+  }
+}
+
+void fresh_confirmation_is_bounded_and_deduplicates_candidates() {
+  for (int count : {3, 6}) {
+    std::vector<int64_t> checked;
+    const auto result = walk_grid(std::vector<int64_t>{0, 1'000}, S,
+                                  [&](ProbePoint point) -> ProbeOutcome {
+                                    if (point.check == ProbeCheck::fresh_end_marker) {
+                                      checked.push_back(point.time_us);
+                                      return {};
+                                    }
+                                    if (point.check == ProbeCheck::end_marker)
+                                      return {};
+                                    // The second anchor observes the same silences 1 ms later.
+                                    const auto shift = point.time_us % S;
+                                    std::vector<ProbeSilence> silences;
+                                    for (int n = 1; n <= count; ++n)
+                                      silences.push_back({n * 30 * S + shift, S});
+                                    return {Kind::located, std::move(silences)};
+                                  },
+                                  {SearchEffort::thorough});
+    CHECK_EQ(*result.end_us, count * 30 * S + 1'000);
+    CHECK(checked == (count == 3 ? secs({30, 60}) : secs({30, 60, 90, 120})));
+  }
+}
+
+void legacy_end_confirmation_precedes_fresh_candidate_checks() {
+  int fresh_checks = 0;
+  const auto result = walk_grid(std::vector<int64_t>{0}, S,
+                                [&](ProbePoint point) -> ProbeOutcome {
+                                  if (point.check == ProbeCheck::fresh_end_marker) {
+                                    ++fresh_checks;
+                                    return {Kind::located, {}, 30 * S};
+                                  }
+                                  if (point.check == ProbeCheck::end_marker)
+                                    return {Kind::located, {}, 45 * S};
+                                  return {Kind::located, {{30 * S, S}, {60 * S + 500'000, S}}};
+                                },
+                                {});
+  CHECK_EQ(*result.end_us, 45 * S);
+  CHECK_EQ(fresh_checks, 0);
 }
 } // namespace
 
@@ -341,6 +440,10 @@ int main() {
     scene_checks_reject_continuous_pauses_below_700ms();
     silence_only_checks_keep_continuous_pauses();
     end_confirmation_keeps_the_400ms_boundary();
+    fresh_end_evidence_stops_at_an_observed_boundary();
+    missing_fresh_evidence_preserves_the_grid_end();
+    fresh_confirmation_is_bounded_and_deduplicates_candidates();
+    legacy_end_confirmation_precedes_fresh_candidate_checks();
   } catch (const std::exception &e) {
     std::cerr << e.what() << "\n";
     return 1;

@@ -9,6 +9,7 @@ namespace kirino::commercial {
 namespace {
 using Kind = ProbeOutcome::Kind;
 constexpr int64_t kStepUs = 15'000'000;
+constexpr size_t kMaxEndMarkerCandidates = 4;
 
 class Walker {
 public:
@@ -24,7 +25,9 @@ public:
       if (options_.effort == SearchEffort::economical && end_)
         break;
     }
-    const auto earlier_end = confirm_earlier_end();
+    auto earlier_end = confirm_earlier_end();
+    if (!earlier_end)
+      earlier_end = confirm_observed_end();
     WalkResult result;
     result.reason = stop_         ? *stop_
                     : ended_seen_ ? WalkReason::source_ended
@@ -125,6 +128,11 @@ private:
   }
 
   void remember_end(int64_t anchor, int64_t step_us, ProbeSilence hit, bool found_forward_silence) {
+    if (confirmation_candidates_.size() < kMaxEndMarkerCandidates &&
+        std::none_of(
+            confirmation_candidates_.begin(), confirmation_candidates_.end(),
+            [&](int64_t time) { return std::llabs(time - hit.center_us) <= kDuplicateUs; }))
+      confirmation_candidates_.push_back(hit.center_us);
     std::optional<int64_t> confirmation;
     if (step_us == kStepUs && found_forward_silence && hit.duration_us < kShortSilenceUs)
       confirmation = anchor;
@@ -142,6 +150,31 @@ private:
       end_->confirmation_us.reset();
   }
 
+  std::optional<int64_t> confirm_observed_end() {
+    if (stop_ || !end_)
+      return std::nullopt;
+    // Extra confirmation must not consume the normal walk's decode/read budget.
+    std::sort(confirmation_candidates_.begin(), confirmation_candidates_.end());
+    for (int64_t time : confirmation_candidates_) {
+      if (time >= end_->time_us - kDuplicateUs)
+        continue;
+      const auto result = probe_({time, ProbeCheck::fresh_end_marker});
+      if (result.kind == Kind::source_changed) {
+        stop_ = WalkReason::source_changed;
+        break;
+      }
+      if (result.kind == Kind::cancelled) {
+        stop_ = WalkReason::cancelled;
+        break;
+      }
+      if (result.confirmed_end_us)
+        return result.confirmed_end_us;
+      if (result.kind == Kind::budget_exhausted || result.kind == Kind::failed)
+        break;
+    }
+    return std::nullopt;
+  }
+
   std::optional<int64_t> confirm_earlier_end() {
     if (stop_ || ended_seen_ || !end_ || !end_->confirmation_us ||
         __int128(*end_->confirmation_us) + kTightGridHitUs <= position_us_)
@@ -156,6 +189,7 @@ private:
     return std::nullopt;
   }
 
+  std::vector<int64_t> confirmation_candidates_;
   int64_t position_us_;
   const Probe &probe_;
   WalkOptions options_;

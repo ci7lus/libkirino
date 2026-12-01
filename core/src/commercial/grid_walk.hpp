@@ -11,7 +11,7 @@ inline constexpr int64_t kGridHitUs = 600'000;
 inline constexpr int64_t kTightGridHitUs = 300'000;
 inline constexpr int64_t kShortSilenceUs = 400'000;
 inline constexpr int64_t kSceneSilenceLimitUs = 700'000;
-enum class ProbeCheck { silence, scene, end_marker };
+enum class ProbeCheck { silence, scene, end_marker, fresh_end_marker };
 
 struct ProbePoint {
   int64_t time_us;

@@ -36,6 +36,14 @@ final class InputBuffer: @unchecked Sendable {
   }
   private var readers = 0
   private var controlPending = false
+  // Mirror read's admission threshold without retaining the buffer lock.
+  func isReadUnsatisfied(maximum: Int, minimum: Int) -> Bool {
+    condition.withLock {
+      guard case .running = state else { return false }
+      let required = min(maximum, minimum, storage.count)
+      return required > 0 && count < required && !controlPending
+    }
+  }
   var waitingReaders: Int { condition.withLock { readers } }
   var peakBytes: Int { condition.withLock { peak } }
   var position: UInt64 { condition.withLock { offset } }
@@ -91,6 +99,11 @@ final class InputBuffer: @unchecked Sendable {
     return true
   }
 
+  #if DEBUG
+    // Set before production begins; invoked without the buffer lock.
+    var afterPartialAppendForTesting: (@Sendable (Int, Int) -> Void)?
+  #endif
+
   // URLSession's dedicated serial delegate queue may block under backpressure.
   func appendBlocking(_ data: Data) -> Bool {
     condition.lock()
@@ -108,6 +121,14 @@ final class InputBuffer: @unchecked Sendable {
       count += size
       peak = max(peak, count)
       condition.broadcast()
+      #if DEBUG
+        if consumed < data.count, let hook = afterPartialAppendForTesting {
+          condition.unlock()
+          hook(consumed, data.count)
+          condition.lock()
+          guard case .running = state else { return false }
+        }
+      #endif
     }
     return true
   }

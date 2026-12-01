@@ -179,6 +179,7 @@ final class PreparedSource: @unchecked Sendable {
   let source: PlaybackSource
   private let context: PlaybackSourceContext?
   private let connectionTimeout: TimeInterval
+  private let readStallRecoveryDelay: Duration?
   private let capacity: Int
   private let sharedLive: LiveInputSession?
   private var liveReader: SharedLiveInput?
@@ -233,11 +234,13 @@ final class PreparedSource: @unchecked Sendable {
   init(
     _ context: PlaybackSourceContext, service: PlaybackServiceSelector = .automatic,
     capacity: Int = 65536,
-    buffering: DVRConfiguration? = nil, connectionTimeout: TimeInterval = 60
+    buffering: DVRConfiguration? = nil, connectionTimeout: TimeInterval = 60,
+    readStallRecoveryDelay: Duration? = nil
   ) throws {
     let source = context.source
     self.context = context
     self.connectionTimeout = connectionTimeout
+    self.readStallRecoveryDelay = readStallRecoveryDelay
     sharedLive = nil
     bufferingRequired = false
     dvr = nil
@@ -267,6 +270,7 @@ final class PreparedSource: @unchecked Sendable {
     self.bufferingRequired = bufferingRequired
     context = nil
     connectionTimeout = 60
+    readStallRecoveryDelay = nil
     source = .http(sharedLive.request)
     remoteRecording = nil
     dvr = nil
@@ -279,6 +283,7 @@ final class PreparedSource: @unchecked Sendable {
     bufferingRequired = true
     context = nil
     connectionTimeout = 60
+    readStallRecoveryDelay = nil
     self.dvr = .history(dvr)
     remoteRecording = nil
     sharedLive = dvr.input
@@ -397,6 +402,14 @@ final class PreparedSource: @unchecked Sendable {
       }
     }
   }
+  func enablePlaybackReadRecovery(for opened: OpenedRawInput) {
+    lock.withLock {
+      guard opened.isPrimary, opened.connection == connection,
+        opened.id == primaryOpenID
+      else { return }
+      primaryHTTP?.setReadStallRecoveryDelay(readStallRecoveryDelay)
+    }
+  }
   private func installBootstrap(_ primary: HTTPInput, deferred: Bool, byteLimit: Int, prefix: Data?)
     throws
   {
@@ -482,6 +495,12 @@ final class PreparedSource: @unchecked Sendable {
       return opened
     }
     if let remoteRecording, purpose != .durationProbe {
+      // A cache hit may reuse the HTTP transfer, but its new seek still
+      // needs the full preparation budget until preroll is complete.
+      lock.withLock {
+        primaryOpenID = nil
+        primaryHTTP?.setReadStallRecoveryDelay(nil)
+      }
       let admission: RecordingCacheAdmission
       switch (purpose, seek) {
       case (.recordingSeek, .mediaTime(let time)):

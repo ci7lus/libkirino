@@ -725,6 +725,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
             }()))
       }
       var sentSeekStart = false
+      if seek == nil { prepared.enablePlaybackReadRecovery(for: opened.raw) }
       publishInformation(force: true)
       defer { publishInformation(force: true) }
       guard events.send(.catalog(summary, generation: generation)) else { return }
@@ -988,6 +989,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         if !sentSeekStart && view.seek_start.kind == KIRINO_APPLE_SEEK_SAMPLE {
           let start = view.seek_start
           sentSeekStart = true
+          prepared.enablePlaybackReadRecovery(for: opened.raw)
           _ = events.send(
             .seekPrepared(
               .sample(
@@ -999,6 +1001,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         }
         if !sentSeekStart && view.seek_start.kind == KIRINO_APPLE_SEEK_END {
           sentSeekStart = true
+          prepared.enablePlaybackReadRecovery(for: opened.raw)
           _ = events.send(.seekPrepared(.end, generation: generation))
         }
         time = recordingTime(worker)

@@ -2898,7 +2898,8 @@ public actor PlaybackSession {
     guard service.isValid else { throw PlaybackFailure.invalidValue }
     let prepared = try PreparedSource(
       source, service: service, capacity: limits.inputBufferBytes,
-      connectionTimeout: Double(limits.maxPrepareMilliseconds) / 1000)
+      connectionTimeout: Double(limits.maxPrepareMilliseconds) / 1000,
+      readStallRecoveryDelay: .milliseconds(Int64(limits.maxRecoveryMilliseconds)) / 2)
     return try await prepare(prepared, service: service)
   }
 
@@ -2950,7 +2951,9 @@ public actor PlaybackSession {
       PreparedSource(
         source, service: service,
         capacity: limits.inputBufferBytes, buffering: configuration,
-        connectionTimeout: Double(limits.maxPrepareMilliseconds) / 1000), service: service)
+        connectionTimeout: Double(limits.maxPrepareMilliseconds) / 1000,
+        readStallRecoveryDelay: .milliseconds(Int64(limits.maxRecoveryMilliseconds)) / 2),
+      service: service)
   }
 
   public func prepare(_ input: LiveInputSession, service: PlaybackServiceSelector = .automatic)

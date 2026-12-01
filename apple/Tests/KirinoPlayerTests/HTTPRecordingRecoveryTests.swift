@@ -372,6 +372,156 @@ final class HTTPRecordingRecoveryTests: XCTestCase, @unchecked Sendable {
     }
   }
 
+  func testReadStallContinuesFromAcceptedBytesWithoutLoss() async throws {
+    let server = try HTTPFixtureServer(.rangeDelayed, size: 65536, initialBytes: 4096)
+    defer { server.stop() }
+    let headers = RecoveryHeaders(holdRecovery: true)
+    let input = HTTPInput(
+      request: .init(
+        url: server.url, kind: .recording,
+        headers: { await headers.next() }), capacity: 8192,
+      readStallRecoveryDelay: .milliseconds(100))
+    defer { input.cancel() }
+    _ = try await input.open()
+    let reading = Task { await self.drain(input) }
+    try await waitUntil { await headers.calls == 2 }
+    server.releaseDelayedBodies()
+    await headers.release()
+    let (bytes, failure) = await reading.value
+    XCTAssertNil(failure)
+    XCTAssertEqual(bytes, server.body)
+    XCTAssertEqual(server.requests.count, 2)
+    XCTAssertTrue(server.requests.last?.lowercased().contains("range: bytes=4096-\r\n") == true)
+  }
+
+  func testReadStallPreservesPartialCoalescingBytes() async throws {
+    let server = try HTTPFixtureServer(.rangeDelayed, size: 65536, initialBytes: 4096)
+    defer { server.stop() }
+    let headers = RecoveryHeaders(holdRecovery: true)
+    let input = HTTPInput(
+      request: .init(
+        url: server.url, kind: .recording,
+        headers: { await headers.next() }), capacity: 8192, coalescingReads: true,
+      readStallRecoveryDelay: .milliseconds(100))
+    defer { input.cancel() }
+    _ = try await input.open()
+    let reading = Task { await self.drain(input, maximum: 8192) }
+    try await waitUntil { await headers.calls == 2 }
+    server.releaseDelayedBodies()
+    await headers.release()
+    let (bytes, failure) = await reading.value
+    XCTAssertNil(failure)
+    XCTAssertEqual(bytes, server.body)
+    XCTAssertEqual(server.requests.count, 2)
+    XCTAssertTrue(server.requests.last?.lowercased().contains("range: bytes=4096-\r\n") == true)
+  }
+
+  func testReadStallDoesNotInterruptFullBufferWithoutReader() async throws {
+    let server = try HTTPFixtureServer(.rangeDelayed, size: 65536, initialBytes: 32768)
+    defer { server.stop() }
+    let input = HTTPInput(
+      request: .init(url: server.url, kind: .recording), capacity: 4096,
+      readStallRecoveryDelay: .milliseconds(50))
+    defer { input.cancel() }
+    _ = try await input.open()
+    try await waitUntil { input.peakBufferBytes == 4096 }
+    try await Task.sleep(for: .milliseconds(150))
+    XCTAssertEqual(server.requests.count, 1)
+    server.releaseDelayedBodies()
+    let (bytes, failure) = await drain(input)
+    XCTAssertNil(failure)
+    XCTAssertEqual(bytes, server.body)
+    XCTAssertEqual(server.requests.count, 1)
+  }
+
+  func testCancelWinsDuringStallRecoveryHeaderRefresh() async throws {
+    let server = try HTTPFixtureServer(.rangeDelayed, size: 65536, initialBytes: 4096)
+    defer { server.stop() }
+    let headers = RecoveryHeaders(holdRecovery: true)
+    let input = HTTPInput(
+      request: .init(
+        url: server.url, kind: .recording,
+        headers: { await headers.next() }), readStallRecoveryDelay: .milliseconds(50))
+    _ = try await input.open()
+    let reading = Task { await self.drain(input) }
+    try await waitUntil { await headers.calls == 2 }
+    input.cancel()
+    await headers.release()
+    await input.join()
+    let (_, failure) = await reading.value
+    XCTAssertEqual(failure, .cancelled)
+    XCTAssertEqual(server.requests.count, 1)
+  }
+
+  func testSeekWinsDuringStallRecoveryHeaderRefresh() async throws {
+    let server = try HTTPFixtureServer(.rangeDelayed, size: 131072, initialBytes: 4096)
+    defer { server.stop() }
+    let headers = RecoveryHeaders(holdRecovery: true)
+    let input = HTTPInput(
+      request: .init(
+        url: server.url, kind: .recording,
+        headers: { await headers.next() }), readStallRecoveryDelay: .milliseconds(50))
+    defer { input.cancel() }
+    _ = try await input.open()
+    guard case .bytes = await InputTestDriver.read(input) else {
+      XCTFail("expected initial bytes")
+      return
+    }
+    let oldReading = Task { await InputTestDriver.read(input) }
+    try await waitUntil { await headers.calls == 2 }
+    XCTAssertEqual(input.seek(65536, whence: KIRINO_SEEK_SET).actual_offset, 65536)
+    server.releaseDelayedBodies()
+    await headers.release()
+    _ = await oldReading.value
+    let (bytes, failure) = await drain(input, startingAt: 65536)
+    XCTAssertNil(failure)
+    XCTAssertEqual(bytes, server.body.suffix(from: 65536))
+    XCTAssertEqual(server.requests.count, 2)
+    XCTAssertTrue(server.requests.last?.lowercased().contains("range: bytes=65536-\r\n") == true)
+  }
+
+  func testOldTransferActivityDoesNotImmediatelyInterruptNewRead() async throws {
+    let server = try HTTPFixtureServer(.rangeDelayed, size: 65536, initialBytes: 4096)
+    defer { server.stop() }
+    let headers = RecoveryHeaders(holdRecovery: true)
+    let input = HTTPInput(
+      request: .init(
+        url: server.url, kind: .recording,
+        headers: { await headers.next() }), readStallRecoveryDelay: .milliseconds(200))
+    defer { input.cancel() }
+    _ = try await input.open()
+    try await waitUntil { input.peakBufferBytes >= 4096 }
+    try await Task.sleep(for: .milliseconds(250))
+    guard case .bytes = await InputTestDriver.read(input) else {
+      XCTFail("expected initial bytes")
+      return
+    }
+    let reading = Task { await InputTestDriver.read(input) }
+    try await waitUntil { input.waitingReaders > 0 }
+    try await Task.sleep(for: .milliseconds(30))
+    let calls = await headers.calls
+    XCTAssertEqual(calls, 1)
+    input.cancel()
+    await headers.release()
+    _ = await reading.value
+  }
+
+  func testRepeatedReadStallsWithoutConsumerProgressRemainBounded() async throws {
+    // Each response contributes a partial queue, but neither satisfies this
+    // coalescing read. Producer bytes alone must not renew the retry budget.
+    let server = try HTTPFixtureServer(.rangeDelayed, size: 65536, initialBytes: 4096)
+    defer { server.stop() }
+    let input = HTTPInput(
+      request: .init(url: server.url, kind: .recording),
+      capacity: 16384, coalescingReads: true, readStallRecoveryDelay: .milliseconds(50))
+    defer { input.cancel() }
+    _ = try await input.open()
+    let (bytes, failure) = await drain(input, maximum: 16384)
+    XCTAssertEqual(bytes, server.body.prefix(8192))
+    XCTAssertEqual(failure, .ioError)
+    XCTAssertEqual(server.requests.count, 2)
+  }
+
   private func waitUntil(_ condition: () async -> Bool) async throws {
     let deadline = ContinuousClock.now + .seconds(3)
     while !(await condition()) {
@@ -383,12 +533,12 @@ final class HTTPRecordingRecoveryTests: XCTestCase, @unchecked Sendable {
     }
   }
 
-  private func drain(_ input: HTTPInput, startingAt start: UInt64 = 0) async -> (
-    Data, InputFailure?
-  ) {
+  private func drain(_ input: HTTPInput, startingAt start: UInt64 = 0, maximum: Int = 4096) async
+    -> (Data, InputFailure?)
+  {
     var bytes = Data()
     while true {
-      switch await InputTestDriver.read(input) {
+      switch await InputTestDriver.read(input, maximum: maximum) {
       case .bytes(let chunk, let offset):
         XCTAssertEqual(offset, start + UInt64(bytes.count))
         bytes.append(chunk)

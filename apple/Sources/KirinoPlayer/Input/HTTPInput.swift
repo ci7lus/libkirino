@@ -24,12 +24,14 @@ final class HTTPInput: InputDriver, @unchecked Sendable {
   init(
     request: HTTPRequest, capacity: Int = 65536, expected: HTTPIdentityWitness? = nil,
     connectionTimeout: TimeInterval = 60, coalescingReads: Bool = false,
-    startOffset: UInt64 = 0, rangeEnd: UInt64? = nil, deferredUntilSeek: Bool = false
+    startOffset: UInt64 = 0, rangeEnd: UInt64? = nil, deferredUntilSeek: Bool = false,
+    readStallRecoveryDelay: Duration? = nil
   ) {
     connection = HTTPConnection(
       request: request, capacity: capacity, expected: expected,
       connectionTimeout: connectionTimeout, coalescingReads: coalescingReads,
-      startOffset: startOffset, rangeEnd: rangeEnd, deferredUntilSeek: deferredUntilSeek)
+      startOffset: startOffset, rangeEnd: rangeEnd, deferredUntilSeek: deferredUntilSeek,
+      readStallRecoveryDelay: readStallRecoveryDelay)
   }
   var capabilities: InputCapabilities { connection.capabilities }
   var identityWitness: InputWitness { connection.identityWitness }
@@ -40,6 +42,7 @@ final class HTTPInput: InputDriver, @unchecked Sendable {
   var waitingReaders: Int { connection.waitingReaders }
   var hasValidatedResponse: Bool { connection.hasValidatedResponse }
   var validatedResponseRange: Range<UInt64>? { connection.validatedResponseRange }
+  func setReadStallRecoveryDelay(_ delay: Duration?) { connection.setReadStallRecoveryDelay(delay) }
   #if DEBUG
     func diagnosticSnapshot() -> InputDiagnosticSnapshot { connection.diagnosticSnapshot() }
   #endif
@@ -100,6 +103,35 @@ private final class HTTPTransfer: NSObject, URLSessionDataDelegate, @unchecked S
   private var task: URLSessionDataTask!
   private var expectedBytes: UInt64?
   private var responseValidated = false
+  private var appending = false
+  private var completed = false
+  private var recoveryRequested = false
+  private var lastAcceptedActivity: ContinuousClock.Instant?
+
+  // Never cancels the shared buffer. Completion serializes the final offset.
+  func interruptStalledTransfer(after delay: Duration, now: ContinuousClock.Instant = .now) {
+    let shouldCancel = lock.withLock {
+      guard !cancelled, !completed, !recoveryRequested, responseValidated,
+        !appending, let activity = lastAcceptedActivity,
+        activity.duration(to: now) >= delay
+      else { return false }
+      recoveryRequested = true
+      return true
+    }
+    if shouldCancel { cancelTask() }
+  }
+  #if DEBUG
+    fileprivate var cancelTaskForTesting: (@Sendable () -> Void)?
+  #endif
+  private func cancelTask() {
+    #if DEBUG
+      if let hook = cancelTaskForTesting {
+        hook()
+        return
+      }
+    #endif
+    task.cancel()
+  }
   private var received: UInt64 = 0
   private var failure: InputFailure?
   private var refusedStatus: Int?
@@ -141,7 +173,7 @@ private final class HTTPTransfer: NSObject, URLSessionDataDelegate, @unchecked S
   func cancel() {
     lock.withLock { cancelled = true }
     buffer.cancel()
-    task.cancel()
+    cancelTask()
   }
 
   func urlSession(
@@ -152,7 +184,10 @@ private final class HTTPTransfer: NSObject, URLSessionDataDelegate, @unchecked S
       guard !lock.withLock({ cancelled }) else { throw InputFailure.cancelled }
       guard let response = response as? HTTPURLResponse else { throw InputFailure.ioError }
       expectedBytes = try validateResponse(response, dataTask.currentRequest)
-      responseValidated = true
+      lock.withLock {
+        responseValidated = true
+        lastAcceptedActivity = .now
+      }
       completionHandler(.allow)
     } catch {
       failure = error as? InputFailure ?? .ioError
@@ -166,27 +201,41 @@ private final class HTTPTransfer: NSObject, URLSessionDataDelegate, @unchecked S
   }
 
   func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-    guard failure == nil, !lock.withLock({ cancelled }) else { return }
+    guard failure == nil else { return }
+    let admitted = lock.withLock {
+      guard !cancelled, !completed, !recoveryRequested else { return false }
+      appending = true
+      return true
+    }
+    guard admitted else { return }
+    defer { lock.withLock { appending = false } }
     let remaining = min(UInt64(Int64.max), expectedBytes ?? UInt64(Int64.max)) - received
     let accepted = Int(min(UInt64(data.count), remaining))
     if accepted > 0 {
       let bytes = accepted == data.count ? data : Data(data.prefix(accepted))
       guard buffer.appendBlocking(bytes) else {
-        dataTask.cancel()
+        cancelTask()
         return
       }
       received += UInt64(accepted)
+      lock.withLock { lastAcceptedActivity = .now }
       didReceiveBytes(accepted)
     }
     if accepted != data.count {
       failure = .ioError
-      dataTask.cancel()
+      cancelTask()
     }
   }
 
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    let flags = lock.withLock { () -> (Bool, Bool, Bool)? in
+      guard !completed else { return nil }
+      completed = true
+      return (cancelled, recoveryRequested, responseValidated)
+    }
+    guard let flags else { return }
     let outcome: Result<UInt64, Error>
-    if lock.withLock({ cancelled }) {
+    if flags.0 {
       outcome = .failure(InputFailure.cancelled)
     } else if let refusedStatus {
       outcome = .failure(HTTPOpenFailure(platformError: .httpStatus(code: refusedStatus)))
@@ -194,8 +243,8 @@ private final class HTTPTransfer: NSObject, URLSessionDataDelegate, @unchecked S
       outcome = .failure(failure)
     } else if let expectedBytes, received == expectedBytes {
       outcome = .success(received)
-    } else if responseValidated
-      && (error == nil && expectedBytes != nil
+    } else if flags.2
+      && (flags.1 || error == nil && expectedBytes != nil
         || (error as? URLError).map({ [.networkConnectionLost, .timedOut].contains($0.code) })
           == true)
     {
@@ -264,6 +313,7 @@ private final class HTTPConnection: @unchecked Sendable {
   private let capacity: Int
   private let coalescingReads: Bool
   private let requestTimeout: TimeInterval
+  private var readStallRecoveryDelay: Duration?
   private let configuration: URLSessionConfiguration
   private let startOffset: UInt64
   private let rangeEnd: UInt64?
@@ -284,8 +334,12 @@ private final class HTTPConnection: @unchecked Sendable {
   init(
     request: HTTPRequest, capacity: Int, expected: HTTPIdentityWitness?,
     connectionTimeout: TimeInterval, coalescingReads: Bool,
-    startOffset: UInt64, rangeEnd: UInt64?, deferredUntilSeek: Bool
+    startOffset: UInt64, rangeEnd: UInt64?, deferredUntilSeek: Bool,
+    readStallRecoveryDelay: Duration?
   ) {
+    precondition(readStallRecoveryDelay.map { $0 > .zero } ?? true)
+    self.readStallRecoveryDelay =
+      request.kind == .recording && rangeEnd == nil ? readStallRecoveryDelay : nil
     precondition(capacity > 0 && startOffset <= UInt64(Int64.max))
     precondition(rangeEnd.map { $0 >= startOffset && $0 <= UInt64(Int64.max) } ?? true)
     // Short setup budgets expire through the session deadline and report .limit.
@@ -419,9 +473,39 @@ private final class HTTPConnection: @unchecked Sendable {
   func read(
     _ maximum: Int, coalescing: Bool? = nil, whileWaiting: (() -> Void)? = nil
   ) -> InputRead {
-    lock.withLock { buffer }.read(
-      maximum, minimum: (coalescing ?? coalescingReads) ? capacity : 1,
-      whileWaiting: whileWaiting)
+    let (target, token, delay) = lock.withLock { (buffer, revision, readStallRecoveryDelay) }
+    let readStarted = ContinuousClock.now
+    let minimum = (coalescing ?? coalescingReads) ? capacity : 1
+    let callback: (() -> Void)?
+    if let delay {
+      callback = { [self] in
+        whileWaiting?()
+        guard readStarted.duration(to: .now) >= delay,
+          target.isReadUnsatisfied(maximum: maximum, minimum: minimum)
+        else { return }
+        // Never retain the connection or buffer lock while cancelling.
+        let candidate: HTTPTransfer? = lock.withLock {
+          guard token == revision, target === buffer,
+            readStallRecoveryDelay == delay,
+            case .ready = phase, request.kind == .recording,
+            rangeEnd == nil, info.seekable,
+            let length = info.length, length > 0
+          else { return nil }
+          return transfer
+        }
+        candidate?.interruptStalledTransfer(after: delay)
+      }
+    } else {
+      callback = whileWaiting
+    }
+    return target.read(
+      maximum, minimum: minimum, whileWaiting: callback)
+  }
+  func setReadStallRecoveryDelay(_ delay: Duration?) {
+    precondition(delay.map { $0 > .zero } ?? true)
+    lock.withLock {
+      readStallRecoveryDelay = request.kind == .recording && rangeEnd == nil ? delay : nil
+    }
   }
   func interrupt() { lock.withLock { buffer }.interrupt() }
 
@@ -675,3 +759,73 @@ private final class HTTPConnection: @unchecked Sendable {
     }
   }
 }
+
+#if DEBUG
+  // Internal adapter; HTTPTransfer remains private. No task is resumed, no I/O.
+  final class HTTPPartialAppendTestAdapter: @unchecked Sendable {
+    private let buffer: InputBuffer
+    private let transfer: HTTPTransfer
+    private let delivery = DispatchQueue(label: "kirino.test.scripted-http-delivery")
+    init(
+      capacity: Int, expectedBytes: UInt64,
+      partial: @escaping @Sendable (Int, Int) -> Void,
+      cancelledTask: @escaping @Sendable () -> Void
+    ) {
+      let target = InputBuffer(capacity: capacity)
+      target.afterPartialAppendForTesting = partial
+      buffer = target
+      let responseSize = expectedBytes
+      transfer = HTTPTransfer(
+        configuration: httpSessionConfiguration(connectionTimeout: 60),
+        request: URLRequest(url: URL(string: "http://127.0.0.1/never-started")!), buffer: target,
+        validateResponse: { _, _ in responseSize }, didReceiveBytes: { _ in })
+      transfer.cancelTaskForTesting = cancelledTask
+      transfer.scriptResponseForTesting()
+    }
+    func deliver(_ bytes: Data, done: @escaping @Sendable () -> Void) {
+      delivery.async { [self] in
+        transfer.scriptDataForTesting(bytes)
+        done()
+      }
+    }
+    func read(_ maximum: Int, whileWaiting: (() -> Void)? = nil) -> InputRead {
+      buffer.read(maximum, whileWaiting: whileWaiting)
+    }
+    func probeExpiredStall() {
+      transfer.interruptStalledTransfer(
+        after: .seconds(1), now: ContinuousClock.now.advanced(by: .seconds(60)))
+    }
+    func interruptRead() { buffer.interrupt() }
+    func cancel() { transfer.cancel() }
+    // Call after delivery completion barrier. Completion itself runs serially.
+    func finish() -> (accepted: UInt64?, cancelled: Bool) {
+      delivery.sync { transfer.scriptCompletionForTesting() }
+    }
+    deinit { transfer.stopScriptForTesting() }
+  }
+  extension HTTPTransfer {
+    fileprivate func stopScriptForTesting() {
+      task.cancel()
+      session.invalidateAndCancel()
+    }
+    fileprivate func scriptResponseForTesting() {
+      let response = HTTPURLResponse(
+        url: URL(string: "http://127.0.0.1/never-started")!,
+        statusCode: 206, httpVersion: "HTTP/1.1", headerFields: nil)!
+      urlSession(session, dataTask: task, didReceive: response) { _ in }
+    }
+    fileprivate func scriptDataForTesting(_ bytes: Data) {
+      urlSession(session, dataTask: task, didReceive: bytes)
+    }
+    fileprivate func scriptCompletionForTesting() -> (accepted: UInt64?, cancelled: Bool) {
+      urlSession(session, task: task, didCompleteWithError: URLError(.cancelled))
+      return lock.withLock {
+        switch result {
+        case .failure(let error as HTTPTransferInterruption): return (error.acceptedBytes, false)
+        case .failure(let error as InputFailure): return (nil, error == .cancelled)
+        default: return (nil, false)
+        }
+      }
+    }
+  }
+#endif

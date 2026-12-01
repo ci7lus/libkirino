@@ -167,8 +167,6 @@ private final class HTTPTransfer: NSObject, URLSessionDataDelegate, @unchecked S
 
   func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
     guard failure == nil, !lock.withLock({ cancelled }) else { return }
-    dataTask.suspend()
-    defer { dataTask.resume() }
     let remaining = min(UInt64(Int64.max), expectedBytes ?? UInt64(Int64.max)) - received
     let accepted = Int(min(UInt64(data.count), remaining))
     if accepted > 0 {

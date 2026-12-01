@@ -511,6 +511,45 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(await InputTestDriver.read(input), .failure(.cancelled))
   }
 
+  func testRepeatedPartialResponsesDeliverTheirPrefixWithoutWaitingForEOF() async throws {
+    let body = Data((0..<524288).map { UInt8($0 % 251) })
+    let prefixCount = 294913
+    for kind in [HTTPRequest.Kind.live, .recording] {
+      for attempt in 0..<100 {
+        let server = try HTTPFixtureServer(
+          kind == .live ? .delayed : .rangeDelayed,
+          body: body, initialBytes: prefixCount)
+        let input = HTTPInput(request: .init(url: server.url, kind: kind))
+        defer {
+          input.cancel()
+          server.stop()
+        }
+        _ = try await input.open()
+        let timeout = Task {
+          do { try await Task.sleep(for: .seconds(3)) } catch { return }
+          input.cancel()
+        }
+        var received = Data()
+        readPrefix: while received.count < prefixCount {
+          switch await InputTestDriver.read(
+            input, maximum: received.isEmpty ? 4096 : min(32768, prefixCount - received.count))
+          {
+          case .bytes(let bytes, let offset):
+            XCTAssertEqual(offset, UInt64(received.count))
+            received.append(bytes)
+          case .control: continue
+          case .end, .failure: break readPrefix
+          }
+        }
+        timeout.cancel()
+        input.cancel()
+        await input.join()
+        XCTAssertEqual(received, body.prefix(prefixCount), "\(kind), attempt \(attempt)")
+        if received.count != prefixCount { return }
+      }
+    }
+  }
+
   func testCancelJoinsWhileDelegateWaitsForFullRing() async throws {
     let server = try HTTPFixtureServer(.range, size: 2 * 1024 * 1024)
     defer { server.stop() }

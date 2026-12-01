@@ -275,7 +275,7 @@ final class PreparedSource: @unchecked Sendable {
     self.service = service
     identity = try SourceIdentity()
   }
-  init(dvr: DVRPlaybackSource) {
+  init(dvr: DVRPlaybackSource, retaining previous: PreparedSource? = nil) {
     bufferingRequired = true
     context = nil
     connectionTimeout = 60
@@ -286,6 +286,31 @@ final class PreparedSource: @unchecked Sendable {
     capacity = 0
     service = dvr.clock.tsServiceID.map { .ts(serviceID: $0) } ?? .automatic
     identity = dvr.scope.identity
+    if let retained = previous?.recordingOrigin(for: dvr) {
+      retainedOrigin = retained.origin
+      retainedTimeline = retained.timeline
+    }
+  }
+  private func recordingOrigin(for next: DVRPlaybackSource)
+    -> (origin: NativeRecordingOrigin, timeline: Int64?)?
+  {
+    lock.withLock {
+      guard case .history(let current) = dvr, let origin = retainedOrigin,
+        current.owner === next.owner, current.scope === next.scope,
+        current.requested.native.dvr_id == next.requested.native.dvr_id,
+        current.requested.native.transport == next.requested.native.transport,
+        current.requested.time.epoch == next.requested.time.epoch,
+        current.reception.receptionID == next.reception.receptionID,
+        current.reception.connectionRevision == next.reception.connectionRevision,
+        connection == current.reception.connectionRevision,
+        origin.information.sourceID == next.scope.identity.id,
+        origin.information.serviceID == PlaybackServiceID(next.requested.native.service),
+        !next.clock.isTLV
+          || (retainedTimeline != nil
+            && retainedTimeline == next.clock.mmtTimelineOrigin)
+      else { return nil }
+      return (origin, retainedTimeline)
+    }
   }
   var isDVR: Bool { currentDVR != nil }
   func associatedDVR() async -> DVRSession? {

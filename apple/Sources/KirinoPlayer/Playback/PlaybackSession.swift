@@ -3219,11 +3219,12 @@ public actor PlaybackSession {
     guard operation == userOperationRevision, !Task.isCancelled else {
       throw PlaybackFailure.cancelled
     }
+    _ = informationPublication()
     if source?.isLive == true { await pauseLive() }
     guard operation == userOperationRevision, !Task.isCancelled else {
       throw PlaybackFailure.cancelled
     }
-    source = PreparedSource(dvr: payload)
+    source = PreparedSource(dvr: payload, retaining: source)
     if let serviceID = payload.clock.tsServiceID { service = .ts(serviceID: serviceID) }
     commandIntent = .playing
     try await reconnectLive(purpose: .dvrPlayback)

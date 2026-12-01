@@ -76,7 +76,7 @@ class TransportIndex final : public HistoryIndex {
   struct Program {
     KirinoServiceID service{};
     uint16_t pmt_pid = 0, pcr_pid = 0x1fff;
-    uint64_t epoch = 1, epoch_start = 0;
+    uint64_t epoch = 0, epoch_start = 0;
     ProgramTableReceipt pmt;
     time::TimestampNormalizer clock{{{1, 90000}, 33}};
     std::optional<uint64_t> pcr, pcr_offset;
@@ -87,7 +87,7 @@ class TransportIndex final : public HistoryIndex {
 
   KirinoDVRLimits limits_;
   const uint64_t dvr_id_;
-  uint64_t revision_ = 0, retained_begin_ = 0;
+  uint64_t revision_ = 0, retained_begin_ = 0, last_epoch_ = 0;
   const KirinoSourceID source_;
   std::shared_ptr<Budget> parent_, metadata_;
   std::shared_ptr<Lease> allocation_, analysis_allocation_, control_allocation_;
@@ -99,7 +99,7 @@ class TransportIndex final : public HistoryIndex {
 
   struct Boundary {
     KirinoServiceID service;
-    uint64_t epoch, offset;
+    uint64_t epoch, next_epoch, offset;
     std::shared_ptr<Lease> lease;
   };
 
@@ -109,6 +109,7 @@ class TransportIndex final : public HistoryIndex {
   uint64_t minimum_retained_ = UINT64_MAX;
   void table(const analysis::TableKey &, const analysis::Table &, uint8_t, uint64_t, uint64_t);
   void boundary(Program &);
+  uint64_t allocate_epoch();
   void complete(Program &, uint16_t pid, Track &, uint64_t end);
   std::optional<int64_t> timestamp(Program &, uint64_t);
 

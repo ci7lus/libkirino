@@ -187,6 +187,15 @@ void TransportIndex::table(const analysis::TableKey &key, const analysis::Table 
       p.pmt_pid = pid;
       p.service = analysis_->ts()->identity->catalog->service(analysis_->ts()->roster_owner,
                                                               {key.extension, service});
+      auto previous = std::find_if(boundaries_.rbegin(), boundaries_.rend(), [&](const auto &b) {
+        return b.service.value == p.service.value;
+      });
+      if (previous != boundaries_.rend()) {
+        p.epoch = previous->next_epoch;
+        p.epoch_start = previous->offset;
+      } else {
+        p.epoch = allocate_epoch();
+      }
       programs_.emplace(service, std::move(p));
     }
   } else if (key.id == 2) {
@@ -226,15 +235,20 @@ void TransportIndex::table(const analysis::TableKey &key, const analysis::Table 
   }
 }
 
-void TransportIndex::boundary(Program &p) {
-  if (p.epoch == UINT64_MAX)
+uint64_t TransportIndex::allocate_epoch() {
+  if (last_epoch_ == UINT64_MAX)
     throw api::Error{KIRINO_LIMIT};
+  return ++last_epoch_;
+}
+
+void TransportIndex::boundary(Program &p) {
   if (boundaries_.size() >= limits_.max_index_entries)
     throw ResourceError(KIRINO_DVR_RESOURCE_INDEX, KIRINO_DVR_UNIT_COUNT, 1, boundaries_.size(),
                         limits_.max_index_entries);
+  auto next_epoch = allocate_epoch();
   boundaries_.push_back(
-      {p.service, p.epoch, current_offset_, metadata_->reserve(sizeof(Boundary) + 64)});
-  ++p.epoch;
+      {p.service, p.epoch, next_epoch, current_offset_, metadata_->reserve(sizeof(Boundary) + 64)});
+  p.epoch = next_epoch;
   p.epoch_start = current_offset_;
   p.clock.reset();
   p.pcr.reset();
@@ -639,7 +653,7 @@ bool TransportIndex::history_intervals(const KirinoDVRPosition &start, uint64_t 
     if (b.service.value == start.service.value && b.offset >= begin && b.offset < end) {
       if (!append(b.offset))
         return false;
-      epoch = b.epoch + 1;
+      epoch = b.next_epoch;
     }
   return append(end);
 }

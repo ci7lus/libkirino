@@ -1061,6 +1061,197 @@ void check_fixed_window_index_capacity(unsigned count, uint64_t index_bytes,
   kirino_dvr_release(d);
 }
 
+void test_pat_service_reappearance_keeps_shared_identity_timelines_separate() {
+  auto d = make_dvr();
+  Stream s;
+  s.headers();
+  s.pcr(90000);
+  s.pes(90000, mpeg2());
+  size_t used = 0;
+  feed(d, s, used);
+  auto before = d->ts_index()->position(d->ts_index()->points().front());
+  KirinoAnalysisConfig config{};
+  config.identity = kirino_dvr_identity(d);
+  config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  auto observer = si_test::analysis(&config);
+  si_test::Input initial;
+  initial.add(0, si_test::pat());
+  initial.add(0x100, si_test::pmt());
+  initial.pad();
+  si_test::feed(observer.get(), initial);
+  KirinoDVRReaderResult old_reader{};
+  CHECK_EQ(kirino_dvr_reader_create(d, &before, &old_reader, nullptr), KIRINO_OK);
+  CHECK(old_reader.reader);
+  auto removed = used;
+  s.add(0, si_test::section(0, 42, 1, 0, 0, {}));
+  feed(d, s, used);
+  auto readded = used;
+  s.add(0, si_test::pat(2));
+  auto pmt = si_test::pmt();
+  pmt[12] = 2;
+  pmt.resize(pmt.size() - 4);
+  si_test::checksum(pmt);
+  s.add(0x100, pmt);
+  s.pcr(180000);
+  s.pes(180000, mpeg2());
+  feed(d, s, used);
+  CHECK_EQ(d->ts_index()->points().size(), 2u);
+  auto after = d->ts_index()->position(d->ts_index()->points().back());
+  CHECK_EQ(before.service.value, after.service.value);
+  CHECK(before.timeline_epoch != after.timeline_epoch);
+  CHECK(d->ts_index()->points().back().bootstrap);
+  CHECK(d->ts_index()->points().back().bootstrap->begin >= readded);
+  auto current = snapshot(d);
+  auto view = kirino_dvr_snapshot_view(current.get());
+  CHECK_EQ(view->range_count, 2u);
+  CHECK_EQ(view->ranges[0].begin.timeline_epoch, before.timeline_epoch);
+  CHECK_EQ(view->ranges[0].end.ts.pes_offset, before.ts.pes_offset);
+  CHECK_EQ(view->ranges[1].begin.timeline_epoch, after.timeline_epoch);
+  CHECK_EQ(view->ranges[1].begin.ts.pes_offset, after.ts.pes_offset);
+  CHECK_EQ(d->index->boundary_end(before.service, before.timeline_epoch, UINT64_MAX), removed);
+  CHECK_EQ(d->index->boundary_end(after.service, after.timeline_epoch, used), used);
+  std::vector<KirinoTSSavedRange> intervals;
+  CHECK(d->ts_index()->history_intervals(before, 0, used, intervals, 8));
+  CHECK_EQ(intervals.size(), 2u);
+  CHECK_EQ(intervals[0].transport_epoch, before.timeline_epoch);
+  CHECK_EQ(intervals[0].begin_offset, 0u);
+  CHECK_EQ(intervals[0].end_offset, removed);
+  CHECK_EQ(intervals[1].transport_epoch, after.timeline_epoch);
+  CHECK_EQ(intervals[1].begin_offset, removed);
+  CHECK_EQ(intervals[1].end_offset, used);
+  Bytes bytes(s.bytes.size());
+  auto old_source = kirino_dvr_reader_source(old_reader.reader);
+  auto old_read = old_source.read(old_source.context, bytes.data(), bytes.size());
+  CHECK_EQ(old_read.status, KIRINO_OK);
+  CHECK_GT(old_read.count, 0u);
+  CHECK_EQ(old_read.physical_offset + old_read.count, removed);
+  CHECK(std::equal(bytes.begin(), bytes.begin() + old_read.count,
+                   s.bytes.begin() + old_read.physical_offset));
+  old_read = old_source.read(old_source.context, bytes.data(), bytes.size());
+  CHECK_EQ(old_read.status, KIRINO_SOURCE_CHANGED);
+  CHECK_EQ(old_read.count, 0u);
+  CHECK_EQ(kirino_dvr_reader_reason(old_reader.reader), KIRINO_DVR_TIMELINE_BOUNDARY);
+  KirinoDVRReaderResult new_reader{};
+  CHECK_EQ(kirino_dvr_reader_create(d, &after, &new_reader, nullptr), KIRINO_OK);
+  CHECK(new_reader.reader);
+  auto new_source = kirino_dvr_reader_source(new_reader.reader);
+  auto new_read = new_source.read(new_source.context, bytes.data(), bytes.size());
+  CHECK_EQ(new_read.status, KIRINO_OK);
+  CHECK_GT(new_read.count, 0u);
+  CHECK(new_read.physical_offset >= readded);
+  CHECK_EQ(new_read.physical_offset + new_read.count, used);
+  CHECK(std::equal(bytes.begin(), bytes.begin() + new_read.count,
+                   s.bytes.begin() + new_read.physical_offset));
+  kirino_dvr_reader_release(new_reader.reader);
+  kirino_dvr_reader_release(old_reader.reader);
+  kirino_dvr_release(d);
+}
+
+void test_history_intervals_keep_epochs_after_another_service_is_added() {
+  auto d = make_dvr();
+  Stream s;
+  s.headers();
+  s.pcr(90000);
+  s.pes(90000, mpeg2());
+  size_t used = 0;
+  feed(d, s, used);
+  auto before = d->ts_index()->position(d->ts_index()->points().front());
+  s.add(0, si_test::section(0, 42, 1, 0, 0, {0, 100, 0xe1, 0, 0, 200, 0xe2, 0}));
+  s.add(0x200, si_test::section(2, 200, 0, 0, 0, {0xe2, 1, 0xf0, 0, 2, 0xe2, 1, 0xf0, 0}));
+  s.pcr(135000, 0, false, 0x201);
+  s.pes(135000, mpeg2(), 0x201);
+  feed(d, s, used);
+  CHECK_EQ(d->ts_index()->points().size(), 2u);
+  auto other = d->ts_index()->position(d->ts_index()->points().back());
+  CHECK(before.service.value != other.service.value);
+  auto discontinuity = used;
+  s.pcr(180000, 0, true);
+  s.pes(180000, mpeg2());
+  feed(d, s, used);
+  CHECK_EQ(d->ts_index()->points().size(), 3u);
+  auto after = d->ts_index()->position(d->ts_index()->points().back());
+  CHECK_EQ(before.service.value, after.service.value);
+  CHECK(before.timeline_epoch != after.timeline_epoch);
+  CHECK(other.timeline_epoch != after.timeline_epoch);
+  std::vector<KirinoTSSavedRange> intervals;
+  CHECK(d->ts_index()->history_intervals(before, 0, used, intervals, 8));
+  CHECK_EQ(intervals.size(), 2u);
+  CHECK_EQ(intervals[0].transport_epoch, before.timeline_epoch);
+  CHECK_EQ(intervals[0].begin_offset, 0u);
+  CHECK_EQ(intervals[0].end_offset, discontinuity);
+  CHECK_EQ(intervals[1].transport_epoch, after.timeline_epoch);
+  CHECK_EQ(intervals[1].begin_offset, discontinuity);
+  CHECK_EQ(intervals[1].end_offset, used);
+  kirino_dvr_release(d);
+}
+
+void test_pat_service_reappearance_after_boundary_trim_keeps_epoch_unique() {
+  for (bool trim_boundary : {false, true}) {
+    auto d = make_dvr();
+    Stream s;
+    s.headers();
+    s.pcr(90000);
+    s.pes(90000, mpeg2());
+    size_t used = 0;
+    feed(d, s, used);
+    auto before = d->ts_index()->position(d->ts_index()->points().front());
+    KirinoAnalysisConfig config{};
+    config.identity = kirino_dvr_identity(d);
+    config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+    auto observer = si_test::analysis(&config);
+    si_test::Input initial;
+    initial.add(0, si_test::pat());
+    initial.add(0x100, si_test::pmt());
+    initial.pad();
+    si_test::feed(observer.get(), initial);
+    auto removed = used;
+    s.add(0, si_test::section(0, 42, 1, 0, 0, {}));
+    feed(d, s, used);
+    std::vector<KirinoTSSavedRange> intervals;
+    CHECK(d->ts_index()->history_intervals(before, 0, used, intervals, 8));
+    CHECK_EQ(intervals.size(), 2u);
+    auto reserved_epoch = intervals.back().transport_epoch;
+    CHECK(reserved_epoch != before.timeline_epoch);
+    auto retained = removed + (trim_boundary ? 188 : 0);
+    d->ts_index()->trim(retained);
+    CHECK(d->ts_index()->points().empty());
+    CHECK_EQ(d->index->boundary_end(before.service, before.timeline_epoch, used),
+             trim_boundary ? used : removed);
+    auto readded = used;
+    s.add(0, si_test::pat(2));
+    auto pmt = si_test::pmt();
+    pmt[12] = 2;
+    pmt.resize(pmt.size() - 4);
+    si_test::checksum(pmt);
+    s.add(0x100, pmt);
+    s.pcr(180000);
+    s.pes(180000, mpeg2());
+    // Keep the index retention position fixed; DVR feed would use the unchanged store begin.
+    for (auto offset = readded; offset < s.bytes.size(); offset += 188)
+      d->ts_index()->observe(std::span<const uint8_t>(s.bytes).subspan(offset, 188), offset, offset,
+                             188, retained);
+    CHECK_EQ(d->ts_index()->points().size(), 1u);
+    auto after = d->ts_index()->position(d->ts_index()->points().front());
+    CHECK_EQ(before.service.value, after.service.value);
+    CHECK(before.timeline_epoch != after.timeline_epoch);
+    if (trim_boundary)
+      CHECK(after.timeline_epoch > reserved_epoch);
+    else
+      CHECK_EQ(after.timeline_epoch, reserved_epoch);
+    CHECK(d->ts_index()->points().front().bootstrap);
+    CHECK(d->ts_index()->points().front().bootstrap->begin >= readded);
+    CHECK_EQ(d->index->boundary_end(after.service, after.timeline_epoch, s.bytes.size()),
+             s.bytes.size());
+    CHECK_EQ(d->index->range_count(retained, s.bytes.size()), 1u);
+    CHECK(d->ts_index()->history_intervals(after, readded, s.bytes.size(), intervals, 8));
+    CHECK_EQ(intervals.size(), 1u);
+    CHECK_EQ(intervals.front().transport_epoch, after.timeline_epoch);
+    CHECK_EQ(intervals.front().begin_offset, readded);
+    CHECK_EQ(intervals.front().end_offset, s.bytes.size());
+    kirino_dvr_release(d);
+  }
+}
+
 int main() {
   try {
     test_automatic_index_limit_resolves_once_and_preserves_explicit_limits();
@@ -1090,6 +1281,9 @@ int main() {
     test_audio_rap_cannot_replace_video_bootstrap();
     test_selected_edge_requires_both_completed_tracks();
     test_pat_transport_identity_never_reuses_service_or_bootstrap();
+    test_pat_service_reappearance_keeps_shared_identity_timelines_separate();
+    test_history_intervals_keep_epochs_after_another_service_is_added();
+    test_pat_service_reappearance_after_boundary_trim_keeps_epoch_unique();
     test_future_limit_and_catch_up_completion_are_serialized();
     test_catch_up_compares_fractional_ticks_and_reports_gap();
     test_video_rap_retains_original_audio_pce();
@@ -1104,7 +1298,7 @@ int main() {
     test_periodic_pce_and_video_rap_do_not_drop_completed_pes_receipts();
     test_aac_private_bit_does_not_change_frame_configuration();
     test_aac_large_pes_and_maximum_frames_keep_stream_provenance();
-    std::cout << "dvr_index: 41 passed\n";
+    std::cout << "dvr_index: 44 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

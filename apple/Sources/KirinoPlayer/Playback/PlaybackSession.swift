@@ -6043,10 +6043,16 @@ public actor PlaybackSession {
   }
 
   private func applyRate() async {
-    let waitingForCover =
+    let videoWasAccepted =
+      normalVideoReceipt.map {
+        $0.generation == generation && $0.epoch == epoch
+          && $0.videoRevision == videoRevision && $0.route == outputRouteRevision
+      } ?? false
+    let waitingForVideo =
       videoAccepted && normalActivity == .active
-      && holdingFrozen && !captionPresentation.isCoverReady && !pipActualActive
-    let rate = waitingForCover ? 0 : intent.rate
+      && holdingFrozen && (!captionPresentation.isCoverReady || !videoWasAccepted)
+      && !pipActualActive
+    let rate = waitingForVideo ? 0 : intent.rate
     let output = output
     await OutputActor.run { output.setRate(rate, at: .invalid) }
   }

@@ -15,7 +15,17 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     try await checkReconnectCover(hidingBeforeReady: true)
   }
 
-  private func checkReconnectCover(hidingBeforeReady: Bool) async throws {
+  func testReconnectWaitsForFirstVideoAfterFrozenCoverIsReady() async throws {
+    try await checkReconnectCover(hidingBeforeReady: false, refusingVideo: true)
+  }
+
+  func testHidingUnacceptedFrozenVideoResumesAudioClock() async throws {
+    try await checkReconnectCover(hidingBeforeReady: true, refusingVideo: true)
+  }
+
+  private func checkReconnectCover(hidingBeforeReady: Bool, refusingVideo: Bool = false)
+    async throws
+  {
     let workers = LiveWorkers([
       FakeMediaWorker(finite: false, seekable: false),
       FakeMediaWorker(finite: false, seekable: false),
@@ -41,6 +51,10 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     await OutputActor.run { backend.displayedSample = first.sample }
     await session.pause()
     inputAssertTrue(await session.observation().presentationFrozen)
+    if refusingVideo {
+      await MainActor.run { cover.ready = true }
+      await OutputActor.run { backend.videoResult = .backpressure }
+    }
     try await session.play()
     let next = await session.generation
     let video = try Self.frame(generation: next, value: 180)
@@ -61,6 +75,7 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
       await waitUntil { await backend.currentTime.seconds > 1.1 }
     } else {
       await MainActor.run { cover.ready = true }
+      await OutputActor.run { backend.videoResult = .accepted }
       await waitUntil { await backend.videoPTS.count > before }
       await waitUntil { await backend.rate == 1 }
       inputAssertEqual(

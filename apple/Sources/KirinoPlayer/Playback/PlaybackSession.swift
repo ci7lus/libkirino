@@ -6043,9 +6043,12 @@ public actor PlaybackSession {
   }
 
   private func applyRate() async {
-    let intent = intent
+    let waitingForCover =
+      videoAccepted && normalActivity == .active
+      && holdingFrozen && !captionPresentation.isCoverReady && !pipActualActive
+    let rate = waitingForCover ? 0 : intent.rate
     let output = output
-    await OutputActor.run { output.setRate(intent.rate, at: .invalid) }
+    await OutputActor.run { output.setRate(rate, at: .invalid) }
   }
   private func applyVolume() async {
     let intent = intent

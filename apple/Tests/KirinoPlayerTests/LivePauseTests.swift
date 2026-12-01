@@ -7,6 +7,67 @@ import XCTest
 @testable import KirinoPlayer
 
 final class LivePauseTests: XCTestCase, @unchecked Sendable {
+  func testReconnectWaitsForFrozenCoverBeforeStartingAudioClock() async throws {
+    try await checkReconnectCover(hidingBeforeReady: false)
+  }
+
+  func testHidingUnreadyFrozenCoverResumesAudioClock() async throws {
+    try await checkReconnectCover(hidingBeforeReady: true)
+  }
+
+  private func checkReconnectCover(hidingBeforeReady: Bool) async throws {
+    let workers = LiveWorkers([
+      FakeMediaWorker(finite: false, seekable: false),
+      FakeMediaWorker(finite: false, seekable: false),
+    ])
+    let output = await Self.output()
+    let backend = await OutputActor.run { output.backend as! FakeOutput }
+    let cover = await MainActor.run { LateCoverReadiness() }
+    let session = PlaybackSession(
+      output: output, coverIsReady: { cover.ready }, workerFactory: { workers.next() })
+    addTeardownBlock { await session.stop() }
+    _ = try await session.prepare(
+      PlaybackSourceContext(
+        .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live))))
+    let generation = await session.generation
+    let first = try Self.frame(generation: generation, value: 40)
+    let audio = OwnedMedia(
+      sample: try SyntheticSamples.audio(at: CMTime(value: 1, timescale: 1), frames: 96000),
+      kind: .audio, trackID: .fixture(101), nativeEpoch: first.nativeEpoch,
+      formatID: 1, bytes: 384000)
+    _ = await session.receive(.media(audio, generation: generation))
+    _ = await session.receive(.media(first, generation: generation))
+    try await session.play()
+    await OutputActor.run { backend.displayedSample = first.sample }
+    await session.pause()
+    inputAssertTrue(await session.observation().presentationFrozen)
+    try await session.play()
+    let next = await session.generation
+    let video = try Self.frame(generation: next, value: 180)
+    let before = await backend.videoPTS.count
+    let audioBefore = await session.observation().audioSamples
+    _ = await session.receive(.media(audio, generation: next))
+    _ = await session.receive(.media(video, generation: next))
+    await waitUntil { await session.observation().audioSamples > audioBefore }
+    let clock = await backend.advancingClock()
+    defer { clock.cancel() }
+    try await Task.sleep(for: .milliseconds(300))
+    inputAssertEqual(await backend.rate, 0)
+    inputAssertEqual(await backend.videoPTS.count, before)
+    inputAssertEqual(await session.observation().droppedVideoFrames, 0)
+    if hidingBeforeReady {
+      await session.setInlinePresentationVisible(false)
+      await waitUntil { await backend.rate == 1 }
+      await waitUntil { await backend.currentTime.seconds > 1.1 }
+    } else {
+      await MainActor.run { cover.ready = true }
+      await waitUntil { await backend.videoPTS.count > before }
+      await waitUntil { await backend.rate == 1 }
+      inputAssertEqual(
+        await backend.videoPTS.last, CMSampleBufferGetPresentationTimeStamp(video.sample))
+    }
+  }
+
   @OutputActor func testSupersededVideoSelectionCannotReleaseLaterPauseFreeze() async throws {
     let worker = FakeMediaWorker(kinds: [.video], finite: false, seekable: false)
     let output = Self.output()

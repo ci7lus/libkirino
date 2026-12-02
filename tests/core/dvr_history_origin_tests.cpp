@@ -635,6 +635,109 @@ void late_component_after_thirteen_hours_keeps_initial_pts_cycle() {
   kirino_dvr_release(d);
 }
 
+void fresh_reception_head_uses_raw_origin_after_restart() {
+  auto wire = [](const Stream &stream, size_t stride) {
+    Bytes bytes;
+    for (size_t at = 0; at < stream.bytes.size(); at += 188) {
+      if (stride == 192)
+        bytes.insert(bytes.end(), {0, 0, 0, uint8_t(at / 188)});
+      bytes.insert(bytes.end(), stream.bytes.begin() + at, stream.bytes.begin() + at + 188);
+      if (stride == 204)
+        bytes.insert(bytes.end(), 16, 0);
+    }
+    return bytes;
+  };
+  for (size_t stride : {188u, 192u, 204u}) {
+    auto d = make_dvr();
+    CHECK_EQ(kirino_dvr_bind_source(d, {901}, 1, 1, nullptr), KIRINO_OK);
+    Stream first;
+    first.headers();
+    first.pcr(90000);
+    first.pes(90000, mpeg2());
+    first.utc(1);
+    first.pcr(180000);
+    first.pes(180000, mpeg2());
+    auto initial = wire(first, stride);
+    CHECK_EQ(kirino_dvr_feed(d, initial.data(), initial.size(), 0, nullptr), KIRINO_OK);
+    auto before = first_position(d);
+    auto known = origin(d->ts_index(), before.service, before.timeline_epoch);
+    CHECK(known);
+    auto old = *kirino_recording_origin_view(known);
+    CHECK(old.estimated_utc.valid);
+    CHECK_EQ(old.estimated_utc.value, 1000000);
+    kirino_recording_origin_release(known);
+    auto normalizedBegin = d->received_end;
+    CHECK_GT(normalizedBegin, 0u);
+    CHECK_EQ(kirino_dvr_restart_bound(d, {902}, 2, 2, nullptr), KIRINO_OK);
+    CHECK(d->id != before.dvr_id);
+    CHECK_EQ(d->received_end, normalizedBegin);
+    CHECK_EQ(d->raw_source.value, 902u);
+    CHECK_EQ(d->reception_id, 2u);
+    CHECK_EQ(d->connection_revision, 2u);
+    Stream next;
+    next.headers();
+    next.pcr(900000);
+    next.pes(900000, mpeg2());
+    next.utc(2);
+    next.pcr(990000);
+    next.pes(990000, mpeg2());
+    auto raw = wire(next, stride);
+    CHECK_EQ(kirino_dvr_feed(d, raw.data(), raw.size(), 0, nullptr), KIRINO_OK);
+    auto point = first_position(d);
+    CHECK(point.ts.pes_offset >= normalizedBegin);
+    auto mapping = d->ts_index()->raw_packet(normalizedBegin);
+    CHECK(mapping);
+    CHECK_EQ(mapping->first, stride == 192 ? 4u : 0u);
+    CHECK_EQ(mapping->second, stride);
+    auto value = origin(d->ts_index(), point.service, point.timeline_epoch);
+    CHECK(value);
+    {
+      const auto &view = *kirino_recording_origin_view(value);
+      CHECK(view.head_coverage);
+      CHECK(view.media_origin.valid);
+      CHECK(view.estimated_utc.valid);
+      CHECK_EQ(view.media_origin.value, 10000000);
+      CHECK_EQ(view.estimated_utc.value, 2000000);
+      CHECK(view.origin_identity != old.origin_identity);
+      kirino_recording_origin_release(value);
+    }
+    kirino_dvr_release(d);
+    // A new DVR object joining raw input midway must not certify that point as the head.
+    d = make_dvr();
+    CHECK_EQ(kirino_dvr_bind_source(d, {903}, 3, 3, nullptr), KIRINO_OK);
+    CHECK_EQ(kirino_dvr_feed(d, raw.data(), raw.size(), stride, nullptr), KIRINO_OK);
+    point = first_position(d);
+    value = origin(d->ts_index(), point.service, point.timeline_epoch);
+    CHECK_EQ(value, nullptr);
+    kirino_dvr_release(d);
+  }
+}
+
+void head_origin_rejects_188_noise_and_prior_gap() {
+  for (bool priorGap : {false, true}) {
+    auto d = make_dvr();
+    if (priorGap) {
+      CHECK(d->ts_index());
+      d->ts_index()->gap(0);
+    }
+    Stream s;
+    s.headers();
+    s.pcr(90000);
+    s.pes(90000, mpeg2());
+    s.utc(1);
+    s.pcr(180000);
+    s.pes(180000, mpeg2());
+    Bytes bytes;
+    if (!priorGap)
+      bytes.insert(bytes.end(), 4, 0); // Raw4 is not a head for188-byte TS.
+    bytes.insert(bytes.end(), s.bytes.begin(), s.bytes.end());
+    CHECK_EQ(kirino_dvr_feed(d, bytes.data(), bytes.size(), 0, nullptr), KIRINO_OK);
+    auto p = first_position(d);
+    CHECK_EQ(origin(d->ts_index(), p.service, p.timeline_epoch), nullptr);
+    kirino_dvr_release(d);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -656,6 +759,8 @@ int main() {
     compatible_pmt_keeps_head_but_pat_reappearance_does_not_reprove_it();
     ambiguous_pts_and_reverse_pcr_cannot_finish_a_missing_component_head();
     late_component_after_thirteen_hours_keeps_initial_pts_cycle();
+    fresh_reception_head_uses_raw_origin_after_restart();
+    head_origin_rejects_188_noise_and_prior_gap();
     std::cout << "DVR reception recording origin passed\n";
     return 0;
   } catch (const std::exception &e) {

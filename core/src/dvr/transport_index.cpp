@@ -468,7 +468,7 @@ void TransportIndex::observe(std::span<const uint8_t> packet, uint64_t offset, u
                              size_t stride, uint64_t retained_begin) {
   if (!observed_packet_) {
     observed_packet_ = true;
-    if (offset != 0)
+    if (raw != 0 && !(stride == 192 && raw == 4))
       head_continuous_ = false;
   }
   current_offset_ = offset;

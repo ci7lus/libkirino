@@ -191,7 +191,7 @@ void HistoryRecordingOrigin::packet(std::span<const uint8_t> packet, uint64_t of
     }
   }
   if (pid == pcr_pid_ && (packet[3] & 0x20) && packet[4] && (packet[5] & 0x10)) {
-    if (packet[4] < 7 || (packet[10] & 0x7e) != 0x7e) {
+    if (packet[4] < 7) {
       boundary();
       return;
     }

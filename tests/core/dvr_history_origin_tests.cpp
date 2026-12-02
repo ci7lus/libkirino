@@ -185,17 +185,62 @@ void gap_degrades_old_epoch_without_seeding_new_epoch() {
   kirino_dvr_release(d);
 }
 
+void pcr_reserved_bits_do_not_change_recording_origin() {
+  KirinoRecordingOriginView reference{};
+  for (uint8_t reserved : {uint8_t(0x7e), uint8_t(0), uint8_t(0x2a)}) {
+    auto d = make_dvr();
+    Stream s;
+    s.headers();
+    auto pcr = [&](uint64_t base) {
+      auto at = s.pcr(base, 299);
+      s.bytes[at + 10] = (s.bytes[at + 10] & 0x81) | reserved;
+    };
+    pcr(90001);
+    s.pes(90001, mpeg2());
+    pcr(180001);
+    s.utc(2);
+    pcr(270001);
+    s.pes(270001, mpeg2());
+    feed(d, s);
+    auto p = first_position(d);
+    auto value = origin(d->ts_index(), p.service, p.timeline_epoch);
+    CHECK(value);
+    auto v = kirino_recording_origin_view(value);
+    CHECK(v->head_coverage);
+    CHECK(v->media_origin.valid);
+    CHECK(v->estimated_utc.valid);
+    if (reserved == 0x7e)
+      reference = *v;
+    else {
+      CHECK_EQ(v->media_origin.value, reference.media_origin.value);
+      CHECK_EQ(v->media_origin.timescale, reference.media_origin.timescale);
+      CHECK_EQ(v->estimated_utc.value, reference.estimated_utc.value);
+      CHECK_EQ(v->estimated_utc.timescale, reference.estimated_utc.timescale);
+      CHECK_EQ(v->precision, reference.precision);
+      CHECK_EQ(v->reliability, reference.reliability);
+    }
+    kirino_recording_origin_release(value);
+    kirino_dvr_release(d);
+  }
+}
+
 void malformed_pcr_and_bad_tot_do_not_establish_date() {
-  for (bool bad_pcr : {false, true}) {
+  for (unsigned bad_pcr : {0u, 1u, 2u, 3u}) {
     auto d = make_dvr();
     Stream s;
     s.headers();
     auto at = s.pcr(90000);
-    if (bad_pcr)
-      s.bytes[at + 10] &= ~uint8_t(2);
+    if (bad_pcr == 1)
+      s.bytes[at + 4] = 6;
+    if (bad_pcr >= 2) {
+      unsigned extension = bad_pcr == 2 ? 300 : 511;
+      s.bytes[at + 10] |= 1;
+      s.bytes[at + 11] = uint8_t(extension);
+    }
     s.pes(90000, mpeg2());
     auto tot = si_test::tot();
-    tot.back() ^= 1;
+    if (!bad_pcr)
+      tot.back() ^= 1;
     s.add(0x14, tot);
     s.pcr(180000);
     s.pes(180000, mpeg2());
@@ -594,6 +639,7 @@ void late_component_after_thirteen_hours_keeps_initial_pts_cycle() {
 
 int main() {
   try {
+    pcr_reserved_bits_do_not_change_recording_origin();
     pcr_only_pid_payload_gap_before_head_cannot_establish_origin();
     pcr_payload_gap_cannot_resolve_pending_tot_before_rejection();
     late_tot_establishes_reception_head_before_reader_bootstrap();

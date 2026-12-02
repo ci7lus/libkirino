@@ -54,7 +54,23 @@
             kind: .audio, trackID: .fixture(101), nativeEpoch: 0, formatID: 1, bytes: 384000),
           generation: generation))
       try await session.play()
+      try await waitForAudio(session, samples: 96000)
       return (session, worker, output, backend)
+    }
+
+    // receive() may join an already running pump instead of waiting for its
+    // output awaits. Each manual tick needs the newly submitted audio accepted.
+    func waitForAudio(_ session: PlaybackSession, samples: Int) async throws {
+      let deadline = ContinuousClock.now + .seconds(2)
+      while await session.observation().audioSamples < samples,
+        ContinuousClock.now < deadline
+      {
+        _ = await session.pump()
+        await Task.yield()
+      }
+      let accepted = await session.observation().audioSamples
+      XCTAssertEqual(accepted, samples)
+      guard accepted == samples else { throw PlaybackFailure.invalidState }
     }
 
     func tick(
@@ -64,6 +80,7 @@
       await OutputActor.run { backend.currentTime = CMTime(value: time, timescale: 1) }
       let scope = await session.videoDiagnosticScope
       if time > 0 {
+        let before = await session.observation().audioSamples
         _ = await session.receive(
           .media(
             OwnedMedia(
@@ -71,6 +88,7 @@
                 at: CMTime(value: time, timescale: 1), frames: 96000),
               kind: .audio, trackID: .fixture(101), nativeEpoch: 0, formatID: 1, bytes: 384000),
             generation: scope.generation))
+        try await waitForAudio(session, samples: before + 96000)
       }
       var native = WorkerDiagnosticSnapshot(observedAt: uptime)
       native.generation = scope.generation

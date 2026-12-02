@@ -37,6 +37,70 @@ static void append_audio_mpu(std::vector<uint8_t> &wire, uint32_t sequence, uint
   wire.insert(wire.end(), media.begin(), media.end());
 }
 
+static void exact_source_points_round_once_on_the_common_timeline() {
+  CHECK_EQ(timeline_ticks({100ULL << 32U, -1, 180000}, 100000000, 180000).value(), -1);
+  CHECK_EQ(timeline_ticks({0, 1, 2}, 0, 1).value(), 1);
+  CHECK_EQ(timeline_ticks({0, -1, 2}, 0, 1).value(), -1);
+  CHECK_EQ(timeline_ticks({0, 0, 1}, 500000, 1).value(), -1);
+  CHECK_EQ(timeline_ticks({0, 0, 1}, -500000, 1).value(), 1);
+  CHECK_EQ(timeline_ticks({1ULL << 32U, -1, 3}, 0, 3).value(), 2);
+  CHECK_EQ(timeline_ticks({0, 1, 3}, 0, 6).value(), 2);
+  CHECK_EQ(timeline_ticks({0, INT64_MIN, 1}, 0, 1).value(), INT64_MIN);
+  CHECK_EQ(timeline_ticks({0, INT64_MAX, 1}, 0, 1).value(), INT64_MAX);
+  CHECK(!timeline_ticks({0, INT64_MAX, 1}, 0, 2));
+  CHECK(!timeline_ticks({0, INT64_MIN, 1}, 0, 2));
+  CHECK(!timeline_ticks({UINT64_MAX, INT64_MAX, 1}, 0, 1));
+  CHECK(!timeline_ticks({0, 0, 0}, 0, 1));
+  CHECK(!timeline_ticks({0, 0, 1}, 0, 0));
+  SourceTiming timing{};
+  timing.ntp = 100ULL << 32U;
+  timing.timescale = 180000;
+  timing.pts_offset = 3003;
+  timing.dts_offset = -3003;
+  timing.applied_leap_correction = 1LL << 32U;
+  CHECK_EQ(timeline_ticks(native_presentation_point(timing).value(), 101000000, 180000).value(),
+           3003);
+  CHECK_EQ(timeline_ticks(native_decode_point(timing).value(), 101000000, 180000).value(), -3003);
+  timing.applied_leap_correction = -(1LL << 32U);
+  CHECK_EQ(timeline_ticks(native_presentation_point(timing).value(), 99000000, 180000).value(),
+           3003);
+  timing.ntp = 0;
+  CHECK(!native_presentation_point(timing));
+  timing.ntp = UINT64_MAX;
+  timing.applied_leap_correction = 1;
+  CHECK(!native_presentation_point(timing));
+}
+
+static void continued_reader_preserves_the_same_access_unit_time() {
+  std::vector<uint8_t> first_wire, next_wire;
+  append_audio_mpu(first_wire, 1, 100ULL << 32U);
+  input_test::pad_tlv(first_wire);
+  append_audio_mpu(next_wire, 2, (101ULL << 32U) + 23866);
+  input_test::pad_tlv(next_wire);
+  auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{124});
+  Parser initial({{124}, 1}, ids, 1, Budget{});
+  CHECK_EQ(initial.feed(first_wire, 0), KIRINO_OK);
+  std::shared_ptr<const Sample> first, indexed;
+  CHECK_EQ(initial.next(first), KIRINO_OK);
+  const auto origin = initial.timeline_origin();
+  CHECK(origin);
+  CHECK_EQ(initial.feed(next_wire, first_wire.size()), KIRINO_OK);
+  CHECK_EQ(initial.finish(), KIRINO_OK);
+  CHECK_EQ(initial.next(indexed), KIRINO_OK);
+  Parser reader({{124}, 2}, ids, 1, Budget{});
+  reader.continue_timeline(*origin);
+  CHECK_EQ(reader.feed(next_wire, first_wire.size()), KIRINO_OK);
+  CHECK_EQ(reader.finish(), KIRINO_OK);
+  std::shared_ptr<const Sample> replayed;
+  CHECK_EQ(reader.next(replayed), KIRINO_OK);
+  CHECK_EQ(indexed->header.input_range->begin, replayed->header.input_range->begin);
+  CHECK_EQ(indexed->header.source_timing->ntp, replayed->header.source_timing->ntp);
+  CHECK_EQ(indexed->header.pts.timescale, 180000);
+  CHECK_EQ(indexed->header.pts.value, replayed->header.pts.value);
+  CHECK_EQ(indexed->header.dts.value, replayed->header.dts.value);
+  CHECK_EQ(indexed->header.pts.value, 180001);
+}
+
 static void playback_ignores_unoperated_wire_sample_numbers() {
   for (const uint32_t number : {0u, 1u, 17u}) {
     std::vector<uint8_t> wire;
@@ -463,6 +527,8 @@ static void reorder_and_distinct_scopes_do_not_share_old_anchors() {
 
 int main() {
   try {
+    exact_source_points_round_once_on_the_common_timeline();
+    continued_reader_preserves_the_same_access_unit_time();
     playback_ignores_unoperated_wire_sample_numbers();
     used_declaration_survives_updates_and_payload_release();
     decreasing_source_dts_starts_a_new_native_epoch();

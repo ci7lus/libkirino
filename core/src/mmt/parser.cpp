@@ -1684,6 +1684,23 @@ struct Parser::Impl final : aribtlv::Sink {
         }
       }
     }
+    if (header.source_timing && header.source_timing->ordinal_qualified && timeline_origin_us) {
+      // The provider's acquisition-relative ticks have already been rounded.
+      // Map the original used descriptor coordinate once, identically for the
+      // first parser and readers that continue its timeline.
+      const auto map = [&](KirinoTime &time, std::optional<SourcePoint> point) {
+        if (!point)
+          return;
+        const auto ticks = timeline_ticks(*point, *timeline_origin_us, time.timescale);
+        if (ticks) {
+          time.value = *ticks;
+          time.valid = true;
+        } else
+          time.valid = false;
+      };
+      map(header.pts, native_presentation_point(*header.source_timing));
+      map(header.dts, native_decode_point(*header.source_timing));
+    }
     header.mpu_sequence_number = unit.mpu_sequence_number;
     header.subtitle_timing_mode = unit.subtitle_timing_mode;
     if (unit.source_ntp)

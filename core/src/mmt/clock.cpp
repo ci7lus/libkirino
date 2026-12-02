@@ -75,7 +75,8 @@ std::optional<int> compare(SourcePoint left, SourcePoint right) noexcept {
   return order;
 }
 
-std::optional<SourcePoint> native_decode_point(const SourceTiming &timing) noexcept {
+namespace {
+std::optional<SourcePoint> native_point(const SourceTiming &timing, int64_t offset) noexcept {
   if (!timing.timescale)
     return {};
   auto anchor = timing.ntp;
@@ -90,7 +91,46 @@ std::optional<SourcePoint> native_decode_point(const SourceTiming &timing) noexc
       return {};
     anchor -= correction;
   }
-  return SourcePoint{anchor, timing.dts_offset, timing.timescale};
+  return SourcePoint{anchor, offset, timing.timescale};
+}
+} // namespace
+
+std::optional<SourcePoint> native_decode_point(const SourceTiming &timing) noexcept {
+  return native_point(timing, timing.dts_offset);
+}
+
+std::optional<SourcePoint> native_presentation_point(const SourceTiming &timing) noexcept {
+  return native_point(timing, timing.pts_offset);
+}
+
+std::optional<int64_t> timeline_ticks(SourcePoint point, int64_t origin_us,
+                                      int32_t timescale) noexcept {
+  if (timescale <= 0)
+    return {};
+  const auto source = coordinate(point);
+  if (!source)
+    return {};
+  auto seconds = origin_us / 1000000, micros = origin_us % 1000000;
+  if (micros < 0) {
+    --seconds;
+    micros += 1000000;
+  }
+  // Separate seconds before multiplying: even a full int64 offset and uint32
+  // source scale leave the fractional numerator below 2^116 after rescaling.
+  const auto denominator = __int128(source->denominator) * 1000000;
+  const auto fraction =
+      (__int128(source->numerator) * 1000000 - __int128(micros) * source->denominator) * timescale;
+  auto ticks = (__int128(source->seconds) - seconds) * timescale + fraction / denominator;
+  auto remainder = fraction % denominator;
+  if (remainder < 0) {
+    --ticks;
+    remainder += denominator;
+  }
+  if (remainder * 2 > denominator || (remainder * 2 == denominator && ticks >= 0))
+    ++ticks;
+  if (ticks < INT64_MIN || ticks > INT64_MAX)
+    return {};
+  return int64_t(ticks);
 }
 
 std::optional<HeadCoordinate> declared_head(const Sample::Header &h) noexcept {

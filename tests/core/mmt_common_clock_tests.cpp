@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "catalog/catalog_internal.hpp"
 #include "check.hpp"
 #include "demux/mmt_demux.hpp"
 #include "dvr/archive.hpp"
@@ -6,6 +7,7 @@
 #include "input/input_internal.hpp"
 #include "kirino/demux.h"
 #include "kirino/dvr.h"
+#include "mmt/clock.hpp"
 #include "mmt/parser.hpp"
 #include "mmt_evidence_fixture.hpp"
 #include "mmt_fixture.hpp"
@@ -16,6 +18,7 @@
 #include "ts_fixture.hpp"
 #include <iostream>
 #include <set>
+#include <tuple>
 using namespace kirino;
 using Bytes = std::vector<uint8_t>;
 
@@ -474,6 +477,8 @@ void derived_clocks_do_not_pin_mandatory_configuration_slots() {
     auto next = h.next();
     CHECK(!h.bind(*next));
     CHECK(next->header.source_timing->declaration_limited);
+    CHECK(next->header.pts.valid);
+    CHECK(next->header.dts.valid);
     CHECK(h.clock()->view.acquisition.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
     pressure.reset();
     CHECK(!h.bind(*next));
@@ -1902,16 +1907,48 @@ void submicrosecond_heads_choose_the_exact_earliest_component() {
   append(wire, filler());
   auto id = source_identity();
   Worker worker(wire, id.get());
+  auto identities = std::make_shared<catalog::Identities>(kirino_source_identity_id(id.get()));
+  mmt::Parser parser({kirino_source_identity_id(id.get()), 1}, identities, 1, mmt::Budget{});
+  CHECK_EQ(parser.feed(wire, 0), KIRINO_OK);
+  CHECK_EQ(parser.finish(), KIRINO_OK);
+  const auto head = [&] {
+    std::shared_ptr<const mmt::Sample> sample;
+    CHECK_EQ(parser.next(sample), KIRINO_OK);
+    CHECK(sample->header.source_timing);
+    const auto &header = sample->header;
+    const auto point = mmt::native_presentation_point(*header.source_timing);
+    const auto declared = mmt::declared_head(header);
+    CHECK(point);
+    CHECK(declared);
+    CHECK_EQ(point->ntp, anchor_seconds << 32);
+    return std::tuple{header.pts, point->ticks, *declared};
+  };
+  const auto [first_pts, first_offset, first_head] = head();
+  CHECK_EQ(first_pts.value, 2);
+  CHECK_EQ(first_pts.timescale, 3000000);
+  CHECK_EQ(first_offset, 2);
+  CHECK_EQ(first_head.seconds, 0);
+  CHECK_EQ(first_head.numerator * 3000000, first_head.denominator);
   worker.next();
   CHECK(!worker.origin().media_origin.valid);
+  const auto [next_pts, next_offset, next_head] = head();
+  CHECK_EQ(next_pts.value, 1);
+  CHECK_EQ(next_pts.timescale, 6000000);
+  CHECK_EQ(next_offset, 1);
+  CHECK_EQ(next_head.seconds, 0);
+  CHECK_EQ(next_head.numerator, 0u);
+  CHECK_GT(mmt::compare_heads(first_head, next_head), 0);
   worker.next();
   const auto origin = worker.origin();
   CHECK(origin.head_coverage);
-  CHECK_EQ(origin.media_origin.value, -1);
+  CHECK_EQ(origin.media_origin.value, 0);
   CHECK_EQ(origin.first_anchor_offset, later_offset);
   CHECK_EQ(origin.anchor_resolution.value, 2);
   CHECK(origin.lower_utc.valid && origin.upper_utc.valid);
   CHECK(origin.upper_utc.value - origin.lower_utc.value >= 5);
+  CHECK_EQ(origin.lower_utc.value, 750483901999998);
+  CHECK_EQ(origin.upper_utc.value, 750483902000003);
+  CHECK_EQ(origin.estimated_utc.value, 750483902000000);
 }
 
 void head_metadata_limit_preserves_media_delivery() {

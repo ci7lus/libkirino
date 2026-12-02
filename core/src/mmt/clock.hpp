@@ -11,6 +11,10 @@ struct SourcePoint {
 
 std::optional<int> compare(SourcePoint, SourcePoint) noexcept;
 std::optional<SourcePoint> native_decode_point(const SourceTiming &) noexcept;
+std::optional<SourcePoint> native_presentation_point(const SourceTiming &) noexcept;
+// Converts an exact source point onto the shared microsecond origin, rounding
+// once to sample ticks (nearest, ties away from zero).
+std::optional<int64_t> timeline_ticks(SourcePoint, int64_t origin_us, int32_t timescale) noexcept;
 
 struct HeadCoordinate {
   KirinoTime media{};

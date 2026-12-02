@@ -211,8 +211,13 @@ final class DVRDiagnosticTests: XCTestCase, @unchecked Sendable {
     let before = await dvr.status()
     let after = await dvr.status()
     XCTAssertEqual(before.lifecycle, .receiving)
-    XCTAssertEqual(before.memory.reservedBytes, after.memory.reservedBytes)
+    XCTAssertEqual(after.lifecycle, .receiving)
+    // Capture can change total reservations between actor calls. Status must
+    // remain available without consuming the exhausted snapshot quota.
+    XCTAssertEqual(before.snapshotBytes, 0)
+    XCTAssertEqual(after.snapshotBytes, 0)
     XCTAssertNotNil(before.dvrID)
+    XCTAssertEqual(before.dvrID, after.dvrID)
   }
   func testRecordLifecycleRefusalDiffersFromNativeBindFailure() async throws {
     let dvr = try DVRSession(

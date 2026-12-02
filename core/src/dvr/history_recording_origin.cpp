@@ -118,7 +118,7 @@ void HistoryRecordingOrigin::header(Track &track, std::span<const uint8_t> bytes
       auto id = b[3];
       auto length = (unsigned(b[4]) << 8) | b[5];
       if (b[0] || b[1] || b[2] != 1 || !((id >= 0xc0 && id <= 0xef) || id == 0xbd) ||
-          (b[6] & 0xc0) != 0x80 || !(b[7] & 0x80) || b[8] < 5 ||
+          (b[6] & 0xc0) != 0x80 || ((b[7] >> 6) & 3) == 1 || ((b[7] & 0x80) && b[8] < 5) ||
           (length && length < unsigned(3 + b[8]))) {
         track.active = false;
         boundary();
@@ -134,6 +134,10 @@ void HistoryRecordingOrigin::header(Track &track, std::span<const uint8_t> bytes
   }
   if (track.used == track.wanted) {
     track.active = false;
+    // A PES without PTS supplies no head timestamp. Keep waiting for this
+    // component's first timestamped PES without losing payload continuity.
+    if (!(track.header[7] & 0x80))
+      return;
     track.first_pts =
         transport::read_pes_pts(std::span<const uint8_t, 5>(track.header.data() + 9, 5));
     if (!track.first_pts) {

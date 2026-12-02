@@ -224,6 +224,69 @@ void pcr_reserved_bits_do_not_change_recording_origin() {
   }
 }
 
+void pes_without_pts_waits_for_first_timestamped_component() {
+  for (unsigned mode : {0u, 1u, 2u, 3u, 4u, 6u}) {
+    auto d = make_dvr();
+    Stream s;
+    s.add(0, si_test::pat());
+    s.add(0x100, si_test::section(2, 100, 0, 0, 0,
+                                  {0xe1, 1, 0xf0, 0, 2, 0xe1, 1, 0xf0, 0, 15, 0xe1, 2, 0xf0, 0}));
+    s.pcr(90000);
+    const unsigned extra = mode ? 7 : 0;
+    Bytes header{
+        0, 0, 1, 0xc0, 0, uint8_t(4 + extra), 0x80, uint8_t(mode == 3 ? 0x40 : 0), uint8_t(extra)};
+    header.insert(header.end(), extra, 0xff);
+    header.push_back(0xaa);
+    if (mode == 4)
+      header[5] = 3;
+    auto append = [&](size_t begin, size_t count, bool start) {
+      Bytes packet(188, 0xff);
+      packet[0] = 0x47;
+      packet[1] = uint8_t(start ? 0x41 : 1);
+      packet[2] = 2;
+      packet[3] = uint8_t(0x30 | (s.cc[0x102]++ & 15));
+      packet[4] = uint8_t(183 - count);
+      if (packet[4])
+        packet[5] = 0;
+      std::copy_n(header.begin() + begin, count, packet.begin() + 188 - count);
+      s.bytes.insert(s.bytes.end(), packet.begin(), packet.end());
+    };
+    if (mode == 2 || mode == 6) {
+      auto split = mode == 6 ? 12u : 8u;
+      append(0, split, true);
+      append(split, header.size() - split, false);
+    } else
+      append(0, header.size(), true);
+    s.pes(90000, mpeg2());
+    s.utc(1);
+    s.pcr(180000);
+    s.pes(180000, mpeg2());
+    feed(d, s);
+    auto p = first_position(d);
+    CHECK_EQ(origin(d->ts_index(), p.service, p.timeline_epoch), nullptr);
+    auto begin = s.bytes.size();
+    s.pes(45000, {0x55}, 0x102);
+    s.pcr(270000);
+    s.pes(270000, mpeg2());
+    feed(d, s, begin);
+    auto value = origin(d->ts_index(), p.service, p.timeline_epoch);
+    if (mode == 3 || mode == 4)
+      CHECK_EQ(value, nullptr);
+    else {
+      CHECK(value);
+      auto v = kirino_recording_origin_view(value);
+      CHECK(v->head_coverage);
+      CHECK(v->media_origin.valid);
+      CHECK(v->estimated_utc.valid);
+      CHECK_EQ(v->media_origin.value, 500000);
+      CHECK_EQ(v->estimated_utc.value, 500000);
+      CHECK_EQ(v->reliability, KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED);
+      kirino_recording_origin_release(value);
+    }
+    kirino_dvr_release(d);
+  }
+}
+
 void malformed_pcr_and_bad_tot_do_not_establish_date() {
   for (unsigned bad_pcr : {0u, 1u, 2u, 3u}) {
     auto d = make_dvr();
@@ -742,6 +805,7 @@ void head_origin_rejects_188_noise_and_prior_gap() {
 
 int main() {
   try {
+    pes_without_pts_waits_for_first_timestamped_component();
     pcr_reserved_bits_do_not_change_recording_origin();
     pcr_only_pid_payload_gap_before_head_cannot_establish_origin();
     pcr_payload_gap_cannot_resolve_pending_tot_before_rejection();

@@ -292,7 +292,11 @@ struct MMTState {
   uint64_t clock_revision() const noexcept;
   std::optional<kirino::timing::MMTClockReceipt> application_clock(uint64_t offset) const noexcept;
   KirinoStatus seed_recording_origin(const KirinoRecordingOrigin &);
+  bool has_pending_dvr_origin(const KirinoRecordingOrigin &, KirinoServiceID,
+                              uint64_t origin_identity, int64_t timeline) const;
   void confirm_recording_service(const mmt::Parser &);
+  void certify_recording_head(int64_t timeline_origin, uint64_t head_begin, uint64_t head_end,
+                              const std::shared_ptr<const KirinoClockEvidence> &);
   std::shared_ptr<const KirinoClockEvidence> bind_sample_clock(KirinoSourceIdentity *,
                                                                const mmt::SampleClockInput &,
                                                                const mmt::Parser &, mmt::Budget);

@@ -23,5 +23,6 @@
 | [0017-bs4k-application-resources](0017-bs4k-application-resources.patch) | BS4Kアプリケーションの伝送情報を使って資源を識別し、受信したデータを組み立てます。 |
 | [0009-application-presentation-signalling](0009-application-presentation-signalling.patch) | 要求されたLCTの受信完了位置と、EMTが通知するNPT・UTCの対応を報告します。 |
 | [0018-directory-index-catalogue](0018-directory-index-catalogue.patch) | DDMT・DAMTのコンポーネント、MPU、ディレクトリの対応をコールバック中に参照できる一覧で渡します。 |
+| [0019-first-framed-packet-offset](0019-first-framed-packet-offset.patch) | 入力区間で最初に確定したTLVパケットのバイト位置を報告します。 |
 
 パッケージ、経路、現在・次番組の扱いはARIB TR-B39 2.5-E1の13.1、14.3.1、18.1、34.1〜34.3、34.17節を参照します。時刻付きMFUの順序は同規格の第1部第7編5.5.2.3節、表5-15・5-17に従います。IPとUDPのチェックサムはRFC 791の3.1節、RFC 768、RFC 2460の8.1節に基づきます。

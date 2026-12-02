@@ -611,7 +611,9 @@ public actor DVRSession {
       throw DVRFailure.cancelled(operation: .restart, stage: .restart, status: status())
     }
   }
-  func prepareEntry(at position: DVRPosition) throws -> PreparedDVREntry {
+  func prepareEntry(at position: DVRPosition, retaining previous: PreparedSource? = nil) throws
+    -> PreparedDVREntry
+  {
     guard lifecycle == .receiving, let native, let input, let reception else {
       throw DVRFailure.precondition(
         .notReceiving, operation: .entry, stage: .entryPrepare, status: status())
@@ -619,7 +621,8 @@ public actor DVRSession {
     do {
       return try PreparedDVREntry(
         owner: self, input: input, scope: native, position: position,
-        reception: reception, receiverGeneration: receiverGeneration, status: status())
+        reception: reception, receiverGeneration: receiverGeneration, status: status(),
+        retaining: previous)
     } catch { throw failure(error, operation: .entry, stage: .entryPrepare) }
   }
   func completeEntry(_ receipt: DVREntryReceipt) async {

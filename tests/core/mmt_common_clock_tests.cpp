@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "check.hpp"
 #include "demux/mmt_demux.hpp"
+#include "dvr/archive.hpp"
+#include "dvr/tlv_index.hpp"
 #include "input/input_internal.hpp"
 #include "kirino/demux.h"
+#include "kirino/dvr.h"
 #include "mmt/parser.hpp"
 #include "mmt_evidence_fixture.hpp"
 #include "mmt_fixture.hpp"
 #include "mmt_information_fixture.hpp"
 #include "mmt_package_fixture.hpp"
 #include "timing/mmt_clock_journal.hpp"
+#include "timing/mmt_origin_head.hpp"
 #include "ts_fixture.hpp"
 #include <iostream>
 #include <set>
@@ -1201,8 +1205,8 @@ struct Worker {
                                                                       kirino_demux_destroy};
 
   Worker(Bytes wire, KirinoSourceIdentity *identity, bool assume = false,
-         const KirinoRecordingOrigin *seed = nullptr,
-         std::optional<KirinoServiceID> selected = {}) {
+         const KirinoRecordingOrigin *seed = nullptr, std::optional<KirinoServiceID> selected = {},
+         std::optional<int64_t> timeline = {}) {
     input_test::pad_tlv(wire);
     memory = std::make_unique<fixture::MemorySource>(wire);
     source = memory->source();
@@ -1226,6 +1230,10 @@ struct Worker {
     KirinoDemuxConfig demux_config{};
     demux_config.observer = a;
     demux_config.max_recovery_bytes = 8192;
+    if (timeline) {
+      demux_config.has_mmt_timeline_origin = true;
+      demux_config.mmt_timeline_origin_us = *timeline;
+    }
     if (selected) {
       demux_config.selection.kind = KIRINO_SERVICE_CANONICAL;
       demux_config.selection.value.canonical = *selected;
@@ -1267,6 +1275,312 @@ std::unique_ptr<KirinoSourceIdentity, decltype(&kirino_source_identity_release)>
 }
 
 Bytes video_head();
+
+void dvr_live_origin_bridge_preserves_known_head(size_t leading_prefix = 0) {
+  auto wire = headers();
+  wire.insert(wire.begin(), leading_prefix, 0);
+  append(wire, ntp(anchor_seconds << 32));
+  append(wire, media());
+  append(wire, filler());
+  for (unsigned i = 0; i < 6; ++i)
+    append(wire, filler(32768));
+  const auto later = wire.size();
+  append(wire, signal(audio_mpt(((anchor_seconds + 1) << 32) | 0x80000000, 60000, 9, 2), 0x8000, 2,
+                      true));
+  append(wire, ntp((anchor_seconds + 1) << 32));
+  append(wire, media(2, true, 2));
+  append(wire, filler());
+  auto id = source_identity();
+  Worker live(wire, id.get(), false, nullptr, {}, int64_t(anchor_seconds) * 1000000 - 2000000);
+  live.next();
+  auto raw_origin = live.publication();
+  CHECK(raw_origin->view.estimated_utc.valid);
+  CHECK(raw_origin->view.head_coverage);
+  CHECK_EQ(raw_origin->view.precision, KIRINO_RECORDING_PRECISION_BOUNDED);
+  CHECK(raw_origin->mmt_head);
+  CHECK(raw_origin->mmt_head->native_head);
+  CHECK_EQ(raw_origin->mmt_head->coverage_begin, leading_prefix);
+  Worker same_source_seed(wire, id.get(), false, raw_origin.get(), {},
+                          int64_t(anchor_seconds) * 1000000 - 2000000);
+  same_source_seed.next();
+  auto same_source_publication = same_source_seed.publication();
+  CHECK_EQ(same_source_publication->mmt_head.get(), raw_origin->mmt_head.get());
+  CHECK_EQ(same_source_publication->mmt_head->observation.acquisition_epoch,
+           raw_origin->mmt_head->observation.acquisition_epoch);
+  KirinoDVRLimits limits{};
+  limits.max_past_bytes = 65536;
+  limits.max_future_bytes = 0;
+  limits.max_index_bytes = 1 << 20;
+  limits.max_index_entries = 256;
+  limits.max_bootstrap_bytes = 65536;
+  limits.max_readers = 4;
+  limits.max_reader_bytes = 65536;
+  limits.max_jobs = 1;
+  limits.max_export_pin_bytes = 65536;
+  limits.max_writer_queue_bytes = 65536;
+  limits.max_snapshot_bytes = 65536;
+  CHECK_EQ(kirino_dvr_recommended_total_bytes(&limits, &limits.max_total_bytes, nullptr),
+           KIRINO_OK);
+  KirinoDVR *d = nullptr;
+  CHECK_EQ(kirino_dvr_create(nullptr, &limits, &d, nullptr), KIRINO_OK);
+  auto owner = std::unique_ptr<KirinoDVR, decltype(&kirino_dvr_release)>(d, kirino_dvr_release);
+  CHECK_EQ(kirino_dvr_bind_source(d, kirino_source_identity_id(id.get()), 1, 1, nullptr),
+           KIRINO_OK);
+  CHECK_EQ(kirino_dvr_feed(d, wire.data(), wire.size(), 0, nullptr), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_finish(d, KIRINO_DVR_INPUT_ENDED, nullptr), KIRINO_OK);
+  CHECK_GT(d->read_begin(), raw_origin->view.first_anchor_offset);
+  const kirino::dvr::TLVIndex::Point *point = nullptr;
+  for (const auto &p : d->tlv_index()->points())
+    if (p.begin + leading_prefix >= later && p.playback_accessible() && p.bootstrap)
+      point = &p;
+  CHECK(point);
+  auto position = d->tlv_index()->position(*point);
+  KirinoDVRReaderResult receipt{};
+  CHECK_EQ(kirino_dvr_reader_create(d, &position, &receipt, nullptr), KIRINO_OK);
+  auto reader = std::unique_ptr<KirinoDVRReader, decltype(&kirino_dvr_reader_release)>(
+      receipt.reader, kirino_dvr_reader_release);
+  CHECK(reader);
+  CHECK_GT(receipt.clock.bootstrap_begin, 0u);
+  const auto fresh = [&] {
+    KirinoAnalysisConfig ac{};
+    ac.identity = kirino_dvr_identity(d);
+    ac.transport = KIRINO_TRANSPORT_MMT;
+    ac.mode = KIRINO_ANALYSIS_CONTINUOUS;
+    ac.observe_clock = true;
+    KirinoAnalysis *a = nullptr;
+    CHECK_EQ(kirino_analysis_create(&ac, &a), KIRINO_OK);
+    return Analysis(a, kirino_analysis_destroy);
+  };
+  auto other_wire = signal(mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0, 1, true, 2);
+  append(other_wire, signal(audio_mpt((anchor_seconds << 32) | 0x80000000), 0x8000, 1, false, 2));
+  append(other_wire, ntp(anchor_seconds << 32, 0x25, 2));
+  append(other_wire, media());
+  append(other_wire, filler());
+  Worker other_flow(other_wire, id.get());
+  other_flow.next();
+  auto foreign_flow = other_flow.publication();
+  CHECK(foreign_flow->view.estimated_utc.valid);
+  {
+    KirinoDVR *lag = nullptr;
+    CHECK_EQ(kirino_dvr_create(nullptr, &limits, &lag, nullptr), KIRINO_OK);
+    auto lag_owner =
+        std::unique_ptr<KirinoDVR, decltype(&kirino_dvr_release)>(lag, kirino_dvr_release);
+    CHECK_EQ(kirino_dvr_bind_source(lag, kirino_source_identity_id(id.get()), 1, 1, nullptr),
+             KIRINO_OK);
+    const auto partial = raw_origin->mmt_head->coverage_end - 1;
+    CHECK(partial < wire.size());
+    CHECK_EQ(kirino_dvr_feed(lag, wire.data(), partial, 0, nullptr), KIRINO_OK);
+    const kirino::dvr::TLVIndex::Point *first = nullptr;
+    for (const auto &p : lag->tlv_index()->points())
+      if (p.playback_accessible() && p.bootstrap)
+        first = &p;
+    CHECK(first);
+    auto p = lag->tlv_index()->position(*first);
+    KirinoDVRReaderResult rr{};
+    CHECK_EQ(kirino_dvr_reader_create(lag, &p, &rr, nullptr), KIRINO_OK);
+    auto r = std::unique_ptr<KirinoDVRReader, decltype(&kirino_dvr_reader_release)>(
+        rr.reader, kirino_dvr_reader_release);
+    KirinoAnalysisConfig ac{};
+    ac.identity = kirino_dvr_identity(lag);
+    ac.transport = KIRINO_TRANSPORT_MMT;
+    ac.mode = KIRINO_ANALYSIS_CONTINUOUS;
+    ac.observe_clock = true;
+    KirinoAnalysis *a = nullptr;
+    CHECK_EQ(kirino_analysis_create(&ac, &a), KIRINO_OK);
+    Analysis pending(a, kirino_analysis_destroy);
+    CHECK_EQ(kirino_dvr_reader_seed_live_recording_origin(r.get(), a, raw_origin.get(), 1, 1),
+             KIRINO_AGAIN);
+    const auto catchup = std::min<size_t>(wire.size(), partial + 8192);
+    CHECK_EQ(kirino_dvr_feed(lag, wire.data() + partial, catchup - partial, partial, nullptr),
+             KIRINO_OK);
+    CHECK_EQ(kirino_dvr_reader_seed_live_recording_origin(r.get(), a, raw_origin.get(), 1, 1),
+             KIRINO_OK);
+  }
+  {
+    auto different_prefix = wire;
+    different_prefix.insert(different_prefix.begin(), 0);
+    Worker other_head(different_prefix, id.get(), false, nullptr, {},
+                      int64_t(anchor_seconds) * 1000000 - 2000000);
+    other_head.next();
+    auto other_origin = other_head.publication();
+    CHECK(other_origin->view.estimated_utc.valid);
+    CHECK(other_origin->mmt_head);
+    CHECK_EQ(other_origin->mmt_head->coverage_begin, leading_prefix + 1);
+    auto mismatch = fresh();
+    CHECK_EQ(kirino_dvr_reader_seed_live_recording_origin(reader.get(), mismatch.get(),
+                                                          other_origin.get(), 1, 1),
+             KIRINO_AGAIN);
+  }
+  auto analysis = fresh();
+  CHECK_EQ(kirino_dvr_reader_seed_live_recording_origin(reader.get(), analysis.get(),
+                                                        foreign_flow.get(), 1, 1),
+           leading_prefix ? KIRINO_AGAIN : KIRINO_SOURCE_CHANGED);
+  CHECK_EQ(kirino_analysis_seed_recording_origin(analysis.get(), raw_origin.get()),
+           KIRINO_SOURCE_CHANGED);
+  CHECK_EQ(kirino_dvr_reader_seed_live_recording_origin(reader.get(), analysis.get(),
+                                                        raw_origin.get(), 2, 1),
+           KIRINO_SOURCE_CHANGED);
+  CHECK_EQ(kirino_dvr_reader_seed_live_recording_origin(reader.get(), analysis.get(),
+                                                        raw_origin.get(), 1, 2),
+           KIRINO_SOURCE_CHANGED);
+  auto fed = fresh();
+  auto padding = filler(16);
+  CHECK_EQ(kirino_analysis_feed(fed.get(), padding.data(), padding.size(), 0), KIRINO_OK);
+  CHECK_EQ(
+      kirino_dvr_reader_seed_live_recording_origin(reader.get(), fed.get(), raw_origin.get(), 1, 1),
+      KIRINO_INVALID_DATA);
+  auto limited = fresh();
+  const auto handle_limit = limited->mmt()->budget()->max_handles;
+  limited->mmt()->budget()->max_handles = 0;
+  CHECK_EQ(kirino_dvr_reader_seed_live_recording_origin(reader.get(), limited.get(),
+                                                        raw_origin.get(), 1, 1),
+           KIRINO_LIMIT);
+  CHECK_EQ(kirino_dvr_reader_seed_live_recording_origin(reader.get(), analysis.get(),
+                                                        raw_origin.get(), 1, 1),
+           KIRINO_OK);
+  const auto used = analysis->mmt()->budget()->usage().storage;
+  CHECK_EQ(kirino_dvr_reader_seed_live_recording_origin(reader.get(), analysis.get(),
+                                                        raw_origin.get(), 1, 1),
+           KIRINO_OK);
+  CHECK_EQ(analysis->mmt()->budget()->usage().storage, used);
+  const auto decode = [&](Analysis &state, int mismatch) {
+    KirinoDVRReaderResult rr{};
+    CHECK_EQ(kirino_dvr_reader_create(d, &position, &rr, nullptr), KIRINO_OK);
+    auto r = std::unique_ptr<KirinoDVRReader, decltype(&kirino_dvr_reader_release)>(
+        rr.reader, kirino_dvr_reader_release);
+    std::unique_ptr<fixture::MemorySource> replacement;
+    auto source = kirino_dvr_reader_source(r.get());
+    if (mismatch == 2) {
+      replacement = std::make_unique<fixture::MemorySource>(other_wire);
+      source = replacement->source();
+    }
+    KirinoInputConfig ic{};
+    ic.identity = kirino_dvr_identity(d);
+    KirinoInput *in = nullptr;
+    CHECK_EQ(kirino_input_create(&source, &ic, &in), KIRINO_OK);
+    auto input =
+        std::unique_ptr<KirinoInput, decltype(&kirino_input_release)>(in, kirino_input_release);
+    KirinoDemuxConfig dc{};
+    dc.observer = state.get();
+    if (!mismatch)
+      dc.dvr_clock = &rr.clock;
+    else {
+      dc.has_mmt_timeline_origin = true;
+      dc.mmt_timeline_origin_us = rr.clock.tlv.timeline_origin_us + (mismatch == 1 ? 1000000 : 0);
+    }
+    KirinoDemux *demux = nullptr;
+    const auto opened_status = kirino_demux_open_input(in, &dc, &demux, nullptr);
+    if (opened_status != KIRINO_OK)
+      std::cerr << "bridge open mismatch=" << mismatch << " status=" << opened_status << '\n';
+    CHECK_EQ(opened_status, KIRINO_OK);
+    auto opened =
+        std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)>(demux, kirino_demux_destroy);
+    size_t packet_count = 0;
+    for (unsigned i = 0; i < 16; ++i) {
+      KirinoPacket *packet = nullptr;
+      auto status = kirino_demux_next(demux, &packet);
+      if (packet) {
+        ++packet_count;
+        kirino_packet_release(packet);
+      }
+      if (status == KIRINO_END)
+        break;
+      CHECK(status == KIRINO_OK || status == KIRINO_AGAIN);
+    }
+    CHECK_GT(packet_count, 0u);
+    KirinoRecordingOrigin *result = nullptr;
+    CHECK_EQ(kirino_analysis_recording_origin(state.get(), &result), KIRINO_OK);
+    return Origin(result, kirino_recording_origin_release);
+  };
+  auto wrong = fresh();
+  CHECK_EQ(kirino_dvr_reader_seed_live_recording_origin(reader.get(), wrong.get(), raw_origin.get(),
+                                                        1, 1),
+           KIRINO_OK);
+  auto rejected = decode(wrong, 1);
+  CHECK(!rejected->view.estimated_utc.valid);
+  auto changed = fresh();
+  CHECK_EQ(kirino_dvr_reader_seed_live_recording_origin(reader.get(), changed.get(),
+                                                        raw_origin.get(), 1, 1),
+           KIRINO_OK);
+  auto changed_result = decode(changed, 2);
+  CHECK(!changed_result->mmt_head);
+  CHECK(changed_result->view.origin_identity != d->normalization_observation.acquisition_epoch);
+  limited->mmt()->budget()->max_handles = handle_limit;
+  auto unseeded = decode(limited, 0);
+  CHECK(!unseeded->view.estimated_utc.valid);
+  auto result = decode(analysis, 0);
+  CHECK(result->view.estimated_utc.valid);
+  CHECK_EQ(result->view.estimated_utc.value, raw_origin->view.estimated_utc.value);
+  CHECK_EQ(result->view.source.value, kirino_source_identity_id(kirino_dvr_identity(d)).value);
+  CHECK_EQ(result->view.service.value, receipt.clock.service.value);
+  const auto expected = raw_origin->view.media_origin.value +
+                        raw_origin->mmt_head->timeline_origin_us -
+                        receipt.clock.tlv.timeline_origin_us;
+  CHECK_EQ(result->view.media_origin.value, expected);
+  CHECK(expected != raw_origin->view.media_origin.value);
+  CHECK(result->mmt_head);
+  CHECK(!result->mmt_head->native_head);
+  auto continuation = fresh();
+  CHECK_EQ(kirino_analysis_seed_recording_origin(continuation.get(), result.get()), KIRINO_OK);
+  auto continued = decode(continuation, 0);
+  CHECK_EQ(continued->view.origin_identity, result->view.origin_identity);
+  CHECK_EQ(continued->view.estimated_utc.value, result->view.estimated_utc.value);
+  Worker seeded_again(wire, kirino_dvr_identity(d), false, result.get());
+  seeded_again.next();
+  auto seeded_publication = seeded_again.publication();
+  CHECK(seeded_publication->mmt_head);
+  CHECK(!seeded_publication->mmt_head->native_head);
+  kirino_recording_origin_retain(result.get());
+  Origin retained(result.get(), kirino_recording_origin_release);
+  kirino_recording_origin_retain(raw_origin.get());
+  Origin prior_raw(raw_origin.get(), kirino_recording_origin_release);
+  d->tlv_index()->trim(wire.size());
+  auto missing = fresh();
+  CHECK_EQ(kirino_dvr_reader_seed_live_recording_origin(reader.get(), missing.get(),
+                                                        raw_origin.get(), 1, 1),
+           KIRINO_AGAIN);
+  d->tlv_index()->gap(wire.size());
+  auto boundary = fresh();
+  CHECK_EQ(kirino_dvr_reader_seed_live_recording_origin(reader.get(), boundary.get(),
+                                                        raw_origin.get(), 1, 1),
+           KIRINO_SOURCE_CHANGED);
+  CHECK_EQ(kirino_dvr_clear(d, true, nullptr), KIRINO_OK);
+  auto stale = fresh();
+  CHECK_EQ(kirino_dvr_reader_seed_live_recording_origin(reader.get(), stale.get(), raw_origin.get(),
+                                                        1, 1),
+           KIRINO_SOURCE_CHANGED);
+  auto source = kirino_dvr_reader_source(reader.get());
+  source.cancel(source.context);
+  CHECK_EQ(kirino_dvr_reader_seed_live_recording_origin(reader.get(), stale.get(), raw_origin.get(),
+                                                        1, 1),
+           KIRINO_CANCELLED);
+  reader.reset();
+  live.demux.reset();
+  live.analysis.reset();
+  raw_origin.reset();
+  CHECK(retained->view.estimated_utc.valid);
+  CHECK_EQ(retained->view.transport.value.mmt.package_id.data[1], 101u);
+  CHECK_EQ(kirino_dvr_restart_bound(d, kirino_source_identity_id(id.get()), 2, 2, nullptr),
+           KIRINO_OK);
+  CHECK_EQ(kirino_dvr_feed(d, wire.data(), wire.size(), 0, nullptr), KIRINO_OK);
+  const kirino::dvr::TLVIndex::Point *new_point = nullptr;
+  for (const auto &p : d->tlv_index()->points())
+    if (p.playback_accessible() && p.bootstrap)
+      new_point = &p;
+  CHECK(new_point);
+  auto new_position = d->tlv_index()->position(*new_point);
+  KirinoDVRReaderResult new_receipt{};
+  CHECK_EQ(kirino_dvr_reader_create(d, &new_position, &new_receipt, nullptr), KIRINO_OK);
+  auto new_reader = std::unique_ptr<KirinoDVRReader, decltype(&kirino_dvr_reader_release)>(
+      new_receipt.reader, kirino_dvr_reader_release);
+  auto new_analysis = fresh();
+  CHECK_EQ(kirino_dvr_reader_seed_live_recording_origin(new_reader.get(), new_analysis.get(),
+                                                        prior_raw.get(), 1, 1),
+           KIRINO_SOURCE_CHANGED);
+  prior_raw.reset();
+  CHECK(retained->view.estimated_utc.valid);
+  CHECK_EQ(retained->view.transport.value.mmt.package_id.data[1], 101u);
+}
 
 void origin_seed_waits_for_the_selected_service() {
   auto id = source_identity();
@@ -2244,7 +2558,11 @@ int main(int argc, char **argv) {
   try {
     if (argc > 1) {
       const std::string_view selected = argv[1];
-      if (selected == "preflow")
+      if (selected == "dvr-bridge-prefix")
+        dvr_live_origin_bridge_preserves_known_head(1189);
+      else if (selected == "dvr-bridge")
+        dvr_live_origin_bridge_preserves_known_head();
+      else if (selected == "preflow")
         preflow_authority_switch_retires_pending_declarations();
       else if (selected == "exhaustion")
         absent_basic_does_not_hide_a_known_extended_array_overrun();
@@ -2266,6 +2584,8 @@ int main(int argc, char **argv) {
         CHECK(false);
       return 0;
     }
+    dvr_live_origin_bridge_preserves_known_head();
+    dvr_live_origin_bridge_preserves_known_head(1189);
     origin_seed_waits_for_the_selected_service();
     repeated_native_seeks_preserve_the_origin_and_asymmetric_anchor();
     head_seed_roundtrip_preserves_both_anchor_bounds_and_transport_owner();

@@ -13,6 +13,7 @@ typedef struct KirinoDVRBytes KirinoDVRBytes;
 typedef struct KirinoDVRSnapshot KirinoDVRSnapshot;
 typedef struct KirinoDVRReader KirinoDVRReader;
 typedef struct KirinoAnalysis KirinoAnalysis;
+typedef struct KirinoRecordingOrigin KirinoRecordingOrigin;
 typedef struct KirinoTSWriteJob KirinoTSWriteJob;
 typedef struct KirinoTSWriteResult KirinoTSWriteResult;
 
@@ -335,6 +336,14 @@ void kirino_dvr_reader_release(KirinoDVRReader *);
  * 未確定はAGAIN、所有範囲の不一致はSOURCE_CHANGED、コピーの資源不足はLIMITを返す。
  * 解析への他の操作とは直列に呼ぶ。コピーの保持量は解析側の予算で計上する。 */
 KirinoStatus kirino_dvr_reader_update_recording_origin(KirinoDVRReader *, KirinoAnalysis *);
+/* 確定済みのライブMMT先頭情報を、同じ受信のDVRリーダー用解析へ渡す。
+ * 入力前だけ呼べる。OKはシードの保留登録を示し、実際の選択・経路・
+ * タイムラインがdemuxで一致してから採用する。不足はAGAIN、不一致は
+ * SOURCE_CHANGED、任意の保持上限はLIMIT。通常の異入力シードは許可しない。 */
+KirinoStatus kirino_dvr_reader_seed_live_recording_origin(KirinoDVRReader *, KirinoAnalysis *,
+                                                          const KirinoRecordingOrigin *,
+                                                          uint64_t old_reception_id,
+                                                          uint64_t old_connection_revision);
 
 typedef struct {
   uint64_t dvr_id;

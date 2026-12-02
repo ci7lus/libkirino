@@ -282,6 +282,10 @@
         {
           "path": "dependencies/patches/libaribtlv/0018-directory-index-catalogue.patch",
           "sha256": "b2995aeffc06ae9e0f09d96f16e54ddf12604c91e057f6716f6b3a812c54a82b"
+        },
+        {
+          "path": "dependencies/patches/libaribtlv/0019-first-framed-packet-offset.patch",
+          "sha256": "7694e40152f2c0719462a9e96c15406786894d1537bb1fc0a6c2a187f1775fab"
         }
       ],
       "configure": [

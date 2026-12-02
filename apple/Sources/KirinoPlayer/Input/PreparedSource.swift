@@ -122,7 +122,8 @@ final class NativeAnalysis: @unchecked Sendable {
   init(
     identity: SourceIdentity, transport: MediaTransport, service: PlaybackServiceSelector,
     observeClock: Bool = true, origin: NativeRecordingOrigin? = nil,
-    policy: AssumedContinuityPolicy = .disabled, dvrReader: NativeDVRReader? = nil
+    policy: AssumedContinuityPolicy = .disabled, dvrReader: NativeDVRReader? = nil,
+    rawDVRSeed: PendingRawDVRSeed? = nil
   ) throws {
     self.dvrReader = transport == .ts ? dvrReader : nil
     var config = KirinoAnalysisConfig()
@@ -153,6 +154,14 @@ final class NativeAnalysis: @unchecked Sendable {
           phase: .analysisSeed,
           error: Self.inputFailure(seeded), nativeStatus: seeded)
       }
+    }
+    if transport == .mmt, let dvrReader, let rawDVRSeed {
+      // Optional metadata admission only. OK means pending actual parser
+      // confirmation, not a publication; every refusal keeps A/V usable.
+      _ = kirino_dvr_reader_seed_live_recording_origin(
+        dvrReader.handle, result,
+        rawDVRSeed.origin.handle, rawDVRSeed.reception.receptionID,
+        rawDVRSeed.reception.connectionRevision)
     }
     refreshRecordingOrigin()
   }
@@ -230,7 +239,43 @@ final class PreparedSource: @unchecked Sendable {
   private var connection: UInt64 = 0
   private var latestCapabilities: InputCapabilitySnapshot?
   private var latestFormat: KirinoInputInfo?
+  private struct ScopedDVRRecordingOrigin {
+    let origin: NativeRecordingOrigin
+    let timeline: Int64?
+    let owner, scope, input: ObjectIdentifier
+    let dvrID, epoch: UInt64
+    let reception: DVRReceptionScope
+    let transport: KirinoDVRTransport
+    init(_ current: DVRPlaybackSource, origin: NativeRecordingOrigin, timeline: Int64?) {
+      self.origin = origin
+      self.timeline = timeline
+      owner = ObjectIdentifier(current.owner)
+      scope = ObjectIdentifier(current.scope)
+      input = ObjectIdentifier(current.input)
+      dvrID = current.requested.native.dvr_id
+      epoch = current.requested.time.epoch
+      reception = current.reception
+      transport = current.requested.native.transport
+    }
+    var hasKnownCoordinates: Bool {
+      origin.information.mediaOrigin != nil && origin.information.estimatedDate != nil
+    }
+    func matches(_ next: DVRPlaybackSource) -> Bool {
+      owner == ObjectIdentifier(next.owner) && scope == ObjectIdentifier(next.scope)
+        && input == ObjectIdentifier(next.input)
+        && dvrID == next.requested.native.dvr_id
+        && epoch == next.requested.time.epoch && transport == next.requested.native.transport
+        && reception.receptionID == next.reception.receptionID
+        && reception.connectionRevision == next.reception.connectionRevision
+        && origin.information.sourceID == next.scope.identity.id
+        && origin.information.serviceID == PlaybackServiceID(next.requested.native.service)
+        && (!next.clock.isTLV || (timeline != nil && timeline == next.clock.mmtTimelineOrigin))
+    }
+  }
   private var retainedOrigin: NativeRecordingOrigin?
+  // A canonical history publication is never used as the live input's metadata.
+  private var scopedDVRRecordingOrigin: ScopedDVRRecordingOrigin?
+  private var pendingRawDVRSeed: PendingRawDVRSeed?
   private var retainedTimeline: Int64?
   private var timeState = RecordingTimeState()
   private var primaryOpenID: UUID?
@@ -299,30 +344,60 @@ final class PreparedSource: @unchecked Sendable {
     capacity = 0
     service = dvr.clock.tsServiceID.map { .ts(serviceID: $0) } ?? .automatic
     identity = dvr.scope.identity
-    if let retained = previous?.recordingOrigin(for: dvr) {
+    let pending = previous?.rawDVRSeed(for: dvr)
+    if let retained = previous?.recordingOrigin(for: dvr),
+      pending == nil || retained.origin.information.estimatedDate != nil
+    {
       retainedOrigin = retained.origin
       retainedTimeline = retained.timeline
+      if retained.hasKnownCoordinates { scopedDVRRecordingOrigin = retained }
+    } else {
+      pendingRawDVRSeed = pending
     }
   }
-  private func recordingOrigin(for next: DVRPlaybackSource)
-    -> (origin: NativeRecordingOrigin, timeline: Int64?)?
-  {
+  private func rawDVRSeed(for next: DVRPlaybackSource) -> PendingRawDVRSeed? {
     lock.withLock {
-      guard case .history(let current) = dvr, let origin = retainedOrigin,
-        current.owner === next.owner, current.scope === next.scope,
-        current.requested.native.dvr_id == next.requested.native.dvr_id,
-        current.requested.native.transport == next.requested.native.transport,
-        current.requested.time.epoch == next.requested.time.epoch,
-        current.reception.receptionID == next.reception.receptionID,
-        current.reception.connectionRevision == next.reception.connectionRevision,
-        connection == current.reception.connectionRevision,
-        origin.information.sourceID == next.scope.identity.id,
-        origin.information.serviceID == PlaybackServiceID(next.requested.native.service),
-        !next.clock.isTLV
-          || (retainedTimeline != nil
-            && retainedTimeline == next.clock.mmtTimelineOrigin)
+      guard let pending = pendingRawDVRSeed, pending.matches(next) else { return nil }
+      if case .history(let current) = dvr {
+        guard current.owner === next.owner, current.scope === next.scope,
+          current.requested.native.dvr_id == next.requested.native.dvr_id,
+          current.requested.time.epoch == next.requested.time.epoch,
+          connection == 0 || connection == current.reception.connectionRevision
+        else { return nil }
+      } else {
+        guard sharedLive === next.input,
+          connection == pending.reception.connectionRevision
+        else { return nil }
+      }
+      return pending
+    }
+  }
+  // Called only while lock is held. Opened history always uses its latest
+  // publication, including an unknown or contradicted state.
+  private func currentHistoryRecordingOrigin() -> ScopedDVRRecordingOrigin? {
+    guard case .history(let current) = dvr else { return nil }
+    if connection == current.reception.connectionRevision {
+      guard let retainedOrigin else { return nil }
+      return ScopedDVRRecordingOrigin(current, origin: retainedOrigin, timeline: retainedTimeline)
+    }
+    guard connection == 0, let retained = scopedDVRRecordingOrigin,
+      retained.hasKnownCoordinates, retained.matches(current)
+    else { return nil }
+    return retained
+  }
+  private func recordingOrigin(for next: DVRPlaybackSource) -> ScopedDVRRecordingOrigin? {
+    lock.withLock {
+      if case .history = dvr {
+        guard let retained = currentHistoryRecordingOrigin(), retained.matches(next) else {
+          return nil
+        }
+        return retained
+      }
+      guard case .live = dvr, sharedLive === next.input,
+        connection == next.reception.connectionRevision,
+        let retained = scopedDVRRecordingOrigin, retained.matches(next)
       else { return nil }
-      return (origin, retainedTimeline)
+      return retained
     }
   }
   var isDVR: Bool { currentDVR != nil }
@@ -365,6 +440,22 @@ final class PreparedSource: @unchecked Sendable {
         retainedOrigin == nil || origin.information.revision >= retainedOrigin!.information.revision
       else { return false }
       retainedOrigin = origin
+      if case .history(let current) = dvr {
+        if origin.information.mediaOrigin != nil, origin.information.estimatedDate != nil,
+          origin.information.serviceID == PlaybackServiceID(current.requested.native.service),
+          !current.clock.isTLV
+            || ((timeline ?? retainedTimeline) != nil
+              && (timeline ?? retainedTimeline) == current.clock.mmtTimelineOrigin)
+        {
+          pendingRawDVRSeed = nil
+        }
+      } else if let sharedLive, case .mmt = origin.information.transport,
+        origin.information.headCoverage, origin.information.mediaOrigin != nil
+      {
+        pendingRawDVRSeed = PendingRawDVRSeed(
+          origin: origin, input: sharedLive,
+          reception: .init(receptionID: expected, connectionRevision: expected))
+      }
       if let timeline { retainedTimeline = timeline }
       return true
     }
@@ -482,8 +573,24 @@ final class PreparedSource: @unchecked Sendable {
         identityEvidence: lease.driver.identityWitness.evidence,
         connection: lease.connectionRevision, isPrimary: true)
       lock.withLock {
+        if case .history(let playback) = dvr {
+          let latest = currentHistoryRecordingOrigin()
+          // Replace with the latest exact state; never fall back to an
+          // older good publication when this history no longer qualifies.
+          if let latest, latest.hasKnownCoordinates, latest.matches(playback),
+            latest.input == ObjectIdentifier(sharedLive),
+            latest.reception.connectionRevision == lease.connectionRevision
+          {
+            scopedDVRRecordingOrigin = latest
+          } else {
+            scopedDVRRecordingOrigin = nil
+          }
+        } else if identity.id != lease.identity.id || connection != lease.connectionRevision {
+          scopedDVRRecordingOrigin = nil
+        }
         if identity.id != lease.identity.id || connection != lease.connectionRevision {
           retainedOrigin = nil
+          pendingRawDVRSeed = nil
           retainedTimeline = nil
         }
         if case .history(let playback) = dvr {
@@ -491,6 +598,7 @@ final class PreparedSource: @unchecked Sendable {
           // The history reader's origin and MMT timeline belong to the
           // history identity, not the live input joined here.
           retainedOrigin = nil
+          pendingRawDVRSeed = nil
           retainedTimeline = nil
         }
         liveReader = lease.driver
@@ -547,6 +655,8 @@ final class PreparedSource: @unchecked Sendable {
         guard isLive else { throw InputFailure.invalidRequest }
         identity = try SourceIdentity()
         retainedOrigin = nil
+        scopedDVRRecordingOrigin = nil
+        pendingRawDVRSeed = nil
         retainedTimeline = nil
       }
       if purpose == .recordingSeek || purpose == .durationProbe {
@@ -617,8 +727,8 @@ final class PreparedSource: @unchecked Sendable {
   }
   func mediaAnalysis(for opened: OpenedRawInput, transport: MediaTransport) throws -> NativeAnalysis
   {
-    let (origin, policy) = try lock.withLock {
-      () throws -> (NativeRecordingOrigin?, AssumedContinuityPolicy) in
+    let (origin, policy, rawSeed) = try lock.withLock {
+      () throws -> (NativeRecordingOrigin?, AssumedContinuityPolicy, PendingRawDVRSeed?) in
       guard opened.isPrimary, opened.connection == connection, opened.id == primaryOpenID else {
         throw InputFailure.cancelled
       }
@@ -633,7 +743,15 @@ final class PreparedSource: @unchecked Sendable {
         hasDVRClock: opened.dvrClock != nil, isHTTP: isHTTP,
         timelineCarried: retainedTimeline != nil, time: timeState.latest)
       let seeds = transport == .ts || (transport == .mmt && (!isHTTP || retainedTimeline != nil))
-      return (seeds ? retainedOrigin : nil, policy)
+      let rawSeed: PendingRawDVRSeed?
+      if transport == .mmt, case .history(let current) = dvr,
+        let pending = pendingRawDVRSeed, pending.matches(current)
+      {
+        rawSeed = pending
+      } else {
+        rawSeed = nil
+      }
+      return (seeds ? retainedOrigin : nil, policy, rawSeed)
     }
     // Live DVR history retains TS or native TLV. The remote recording
     // cache indexes TS only; an MMT recording plays unbuffered on the
@@ -648,8 +766,9 @@ final class PreparedSource: @unchecked Sendable {
     try remoteRecording?.confirm(transport)
     return try NativeAnalysis(
       identity: opened.identity, transport: transport, service: service,
-      origin: origin, policy: policy, dvrReader: (opened.driver as? DVRInput)?.recordingOriginReader
-    )
+      origin: origin, policy: policy,
+      dvrReader: (opened.driver as? DVRInput)?.recordingOriginReader,
+      rawDVRSeed: rawSeed)
   }
   func shutdown() async { await remoteRecording?.close() }
   func capabilities(

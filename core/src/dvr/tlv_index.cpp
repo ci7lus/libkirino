@@ -3,6 +3,8 @@
 #include "catalog/service_selection.hpp"
 #include "input/input_internal.hpp"
 #include "limits.hpp"
+#include "mmt/association.hpp"
+#include "timing/mmt_origin_head.hpp"
 #include <algorithm>
 
 namespace kirino::dvr {
@@ -462,6 +464,50 @@ uint64_t TLVIndex::playable_end(uint64_t begin, uint64_t end) const {
       result = std::max(result, p.end);
   });
   return result;
+}
+
+KirinoStatus TLVIndex::admit_live_origin(const timing::MMTOriginHeadCertificate &proof,
+                                         const KirinoDVRClockBinding &clock, uint64_t raw_anchor,
+                                         uint64_t &anchor) const {
+  if (epoch_ != 1 || clock.timeline_epoch != 1 || !clock.tlv.has_timeline_origin ||
+      !parser_->timeline_origin() || *parser_->timeline_origin() != clock.tlv.timeline_origin_us)
+    return KIRINO_SOURCE_CHANGED;
+  if (proof.coverage_begin >= proof.coverage_end || raw_anchor < proof.coverage_begin ||
+      raw_anchor >= proof.coverage_end)
+    return KIRINO_AGAIN;
+  uint64_t covered = proof.coverage_begin, expected = 0;
+  bool first = true;
+  for (const auto &span : spans_) {
+    if (span.raw_begin != covered || (!first && span.begin != expected))
+      return KIRINO_AGAIN;
+    first = false;
+    covered += span.count;
+    expected = span.begin + span.count;
+    if (covered >= proof.coverage_end)
+      break;
+  }
+  if (covered < proof.coverage_end)
+    return KIRINO_AGAIN;
+  auto mapped = normalized(raw_anchor);
+  if (!mapped)
+    return KIRINO_AGAIN;
+  anchor = *mapped;
+  auto root = parser_->information();
+  if (!root || !root->inventory)
+    return KIRINO_AGAIN;
+  auto selected = std::find_if(
+      root->inventory->services.begin(), root->inventory->services.end(), [&](const auto &s) {
+        return s.id.value == clock.service.value && s.mpt_acquired &&
+               s.transport.context == proof.context && s.transport.package == proof.package;
+      });
+  if (selected == root->inventory->services.end())
+    return KIRINO_SOURCE_CHANGED;
+  auto flow = std::find_if(root->flows.begin(), root->flows.end(),
+                           [&](const auto &f) { return f->context == proof.context; });
+  if (flow == root->flows.end() || (*flow)->flow != proof.flow ||
+      mmt::route_generation(root.get(), proof.context) != 1)
+    return KIRINO_SOURCE_CHANGED;
+  return KIRINO_OK;
 }
 
 std::optional<uint64_t> TLVIndex::normalized(uint64_t raw) const {

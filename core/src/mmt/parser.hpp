@@ -60,6 +60,7 @@ public:
   uint64_t timeline_breaks() const noexcept;
   bool has_timeline_origin() const noexcept;
   std::optional<int64_t> timeline_origin() const noexcept;
+  std::optional<uint64_t> first_packet_offset() const noexcept;
   // Places the first acquisition on the timeline of an earlier acquisition of
   // the same source, given its origin in NTP-based microseconds.
   void continue_timeline(int64_t origin_us) noexcept;

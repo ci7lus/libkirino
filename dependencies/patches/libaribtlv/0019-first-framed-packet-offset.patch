@@ -1,0 +1,100 @@
+--- a/include/aribtlv/demuxer.hpp
++++ b/include/aribtlv/demuxer.hpp
+@@ -84,6 +84,8 @@
+     // leaves the current scope intact. Payload storage has its own allocator.
+     bool setApplicationData(std::optional<ProductApplicationDataSelection>, storage::Resource = {});
+     std::optional<BroadcastClock> broadcastClock() const;
++    // First emitted TLV boundary in this input interval; reset/reposition clear it.
++    std::optional<std::uint64_t> firstPacketOffset() const noexcept;
+ 
+ private:
+     class Impl;
+--- a/src/demuxer.cpp
++++ b/src/demuxer.cpp
+@@ -89,7 +89,10 @@
+               },
+               [this](const ApplicationDataLoss& loss) { sink_.onApplicationDataLoss(loss); }),
+           tlv_(limits_,
+-               [this](const detail::TlvPacketView& packet) { ip_.consume(packet); },
++               [this](const detail::TlvPacketView& packet) {
++                   if (!first_packet_offset_) first_packet_offset_ = packet.input_offset;
++                   ip_.consume(packet);
++               },
+                [this](const ErrorCode code, const std::uint64_t offset,
+                       const bool recoverable, aribtlv::storage::String message) {
+                    error(code, offset, recoverable, std::move(message));
+@@ -132,6 +135,7 @@
+     void reset() {
+         sink_.onServiceStateReset(
+             ServiceStateReset{selected_service_, ServiceStateResetReason::FullReset});
++        first_packet_offset_.reset();
+         tlv_.reset();
+         ip_.reset();
+         if (limits_.collect_application_resources) application_resources_.reset();
+@@ -145,6 +149,7 @@
+     }
+ 
+     void reposition(const RepositionOptions options) {
++        first_packet_offset_.reset();
+         tlv_.reset(options.input_offset);
+         ip_.reset();
+         if (limits_.collection_policy != CollectionPolicy::Full) emitted_reposition_epochs_.clear();
+@@ -187,6 +192,7 @@
+     }
+ 
+     std::optional<BroadcastClock> broadcast_clock() const { return broadcast_clock_; }
++    std::optional<std::uint64_t> first_packet_offset() const noexcept { return first_packet_offset_; }
+ 
+ private:
+     void clear_service_state() {
+@@ -1017,6 +1023,7 @@
+     std::array<bool, 3> selection_wait_for_rap_{};
+     bool subtitle_passthrough_enabled_ = false;
+     std::uint64_t input_end_offset_ = 0;
++    std::optional<std::uint64_t> first_packet_offset_;
+     aribtlv::storage::Map<TransportContext, aribtlv::storage::Vector<std::uint8_t>> services_;
+     aribtlv::storage::UnorderedMap<aribtlv::storage::String, std::uint64_t> track_ids_;
+     aribtlv::storage::UnorderedMap<std::uint64_t, TrackInfo> current_tracks_;
+@@ -1116,4 +1123,8 @@
+     return impl_->broadcast_clock();
+ }
+ 
++std::optional<std::uint64_t> Demuxer::firstPacketOffset() const noexcept {
++    return impl_->first_packet_offset();
++}
++
+ } // namespace aribtlv
+--- a/tests/demuxer_tests.cpp
++++ b/tests/demuxer_tests.cpp
+@@ -3168,7 +3168,31 @@
+ 
+ } // namespace
+ 
++void test_first_packet_offset_uses_validated_boundary() {
++    TestSink sink;
++    aribtlv::Demuxer demux(sink);
++    check(!demux.firstPacketOffset(), "a fresh input has no framed boundary");
++    std::vector<std::uint8_t> wire(1189, 0);
++    const std::vector<std::uint8_t> packets{0x7f, 0xff, 0, 0, 0x7f, 0xff, 0, 0};
++    wire.insert(wire.end(), packets.begin(), packets.end());
++    demux.push(wire.data(), 1193);
++    check(!demux.firstPacketOffset(), "one header must not certify a boundary");
++    demux.push(wire.data() + 1193, wire.size() - 1193);
++    check(demux.firstPacketOffset() == 1189, "initial discarded bytes must not become a packet");
++    demux.push(packets.data(), packets.size());
++    check(demux.firstPacketOffset() == 1189, "later packets must not replace the first boundary");
++    demux.reset();
++    check(!demux.firstPacketOffset(), "reset must retire the prior boundary");
++    demux.push(packets.data(), packets.size());
++    check(demux.firstPacketOffset() == 0, "a packet at zero is a present boundary");
++    demux.reposition({500, true});
++    check(!demux.firstPacketOffset(), "reposition must retire the prior boundary");
++    demux.push(wire.data(), wire.size());
++    check(demux.firstPacketOffset() == 1689, "reposition must preserve absolute raw coordinates");
++}
++
+ int main() {
++    test_first_packet_offset_uses_validated_boundary();
+     test_split_at_every_boundary();
+     test_one_byte_input();
+     test_garbage_recovery();

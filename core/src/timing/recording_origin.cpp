@@ -17,6 +17,7 @@ kirino::timing::copy_recording_origin(const KirinoRecordingOrigin &source,
   result->view = source.view;
   result->view.revision = revision;
   result->transport_owner = source.transport_owner;
+  result->mmt_head = source.mmt_head;
   result->anchor_utc = source.anchor_utc;
   result->anchor_utc_upper = source.anchor_utc_upper;
   result->established_lower = source.established_lower;
@@ -37,6 +38,7 @@ void RecordingOriginState::initialize(KirinoObservationID id, KirinoServiceTrans
   view_.source = id.source;
   view_.transport = transport;
   transport_owner_.reset();
+  mmt_head_.reset();
   view_.origin_identity = id.acquisition_epoch;
   view_.continuity_identity = (id.acquisition_epoch << 32) | 1;
   budget_ = std::move(budget);
@@ -62,6 +64,7 @@ void RecordingOriginState::seed(const KirinoRecordingOrigin &publication) {
   publication_ = nullptr;
   view_ = view;
   transport_owner_ = publication.transport_owner;
+  mmt_head_ = publication.mmt_head;
   established_lower_ = publication.established_lower;
   established_upper_ = publication.established_upper;
   if (publication.anchor_utc.valid)
@@ -82,6 +85,13 @@ void RecordingOriginState::seed(const KirinoRecordingOrigin &publication) {
                                            false};
 }
 
+void RecordingOriginState::set_mmt_head(std::shared_ptr<const MMTOriginHeadCertificate> head) {
+  if (mmt_head_ == head)
+    return;
+  mmt_head_ = std::move(head);
+  changed();
+}
+
 KirinoRecordingOrigin *RecordingOriginState::publication() {
   if (publication_ && publication_->view.revision == view_.revision) {
     kirino_recording_origin_retain(publication_);
@@ -95,6 +105,7 @@ KirinoRecordingOrigin *RecordingOriginState::publication() {
       analysis::Usage{0, 0, sizeof(KirinoRecordingOrigin) + sizeof(analysis::Reservation), 1});
   p->view = view_;
   p->transport_owner = transport_owner_;
+  p->mmt_head = mmt_head_;
   if (anchor_) {
     p->anchor_utc = anchor_->utc_lower;
     p->anchor_utc_upper = anchor_->utc_upper;

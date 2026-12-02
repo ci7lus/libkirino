@@ -3137,7 +3137,7 @@ public actor PlaybackSession {
       let position = try await dvr.resolvePresentedPosition(frozen)
       guard operation == userOperationRevision, generation == frozenGeneration, !Task.isCancelled
       else { throw PlaybackFailure.cancelled }
-      let ticket = try await dvr.prepareEntry(at: position)
+      let ticket = try await dvr.prepareEntry(at: position, retaining: originalSource)
       defer { ticket.abortIfPrepared() }
       #if DEBUG
         if let entryCheckpoint { await entryCheckpoint(.prepared) }

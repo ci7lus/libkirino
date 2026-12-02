@@ -12,6 +12,18 @@ final class NativeRecordingOrigin: @unchecked Sendable {
   }
   deinit { kirino_recording_origin_release(handle) }
 }
+/// A live publication keeps its original reception stamp until native code
+/// validates it against an actual DVR reader. It is never presentation metadata.
+struct PendingRawDVRSeed: Sendable {
+  let origin: NativeRecordingOrigin
+  let input: LiveInputSession
+  let reception: DVRReceptionScope
+  func matches(_ next: DVRPlaybackSource) -> Bool {
+    input === next.input && next.clock.isTLV
+      && reception.receptionID == next.reception.receptionID
+      && reception.connectionRevision == next.reception.connectionRevision
+  }
+}
 struct RecordingCacheTarget: Sendable, Equatable {
   let mediaTime: PlaybackTime
   let serviceID: UInt16

@@ -11,9 +11,14 @@ struct Budget;
 struct Reservation;
 } // namespace kirino::analysis
 
+namespace kirino::timing {
+struct MMTOriginHeadCertificate;
+}
+
 struct KirinoRecordingOrigin {
   std::atomic<size_t> references{1};
   KirinoRecordingOriginView view{};
+  std::shared_ptr<const kirino::timing::MMTOriginHeadCertificate> mmt_head;
   // Keeps the bytes that view.transport points to alive.
   std::shared_ptr<const void> transport_owner;
   KirinoTime anchor_utc{}, anchor_utc_upper{}, established_lower{}, established_upper{};
@@ -75,6 +80,7 @@ class RecordingOriginState {
   std::shared_ptr<analysis::Budget> budget_;
   std::unique_ptr<analysis::Reservation> reservation_;
   KirinoRecordingOrigin *publication_ = nullptr;
+  std::shared_ptr<const MMTOriginHeadCertificate> mmt_head_;
 
   struct Component {
     KirinoTrackID track{};
@@ -124,6 +130,10 @@ public:
   void observe_clock_relation(const ClockRelation &);
   void lose_continuity(KirinoRecordingOriginReason);
   void seed(const KirinoRecordingOrigin &);
+  void set_mmt_head(std::shared_ptr<const MMTOriginHeadCertificate>);
+
+  bool has_mmt_head() const noexcept { return bool(mmt_head_); }
+
   KirinoRecordingOrigin *publication();
 };
 } // namespace kirino::timing

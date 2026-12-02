@@ -235,6 +235,14 @@ struct MMTDemux::Impl {
     analysis.observe_recording_head(head_components[first].clock,
                                     head_components[first].coordinate.media, head_count, true, true,
                                     head_components[first].coordinate.rounded);
+    const auto initial_boundary = parser->first_packet_offset();
+    if (auto origin = parser->timeline_origin(); origin && initial_boundary) {
+      uint64_t end = 0;
+      for (size_t i = 0; i < head_count; ++i)
+        end = std::max(end, head_components[i].clock->point.value.mmt.input_range.end);
+      analysis.certify_recording_head(*origin, *initial_boundary, end,
+                                      head_components[first].clock);
+    }
   }
 
   void observe_media(const mmt::Sample &sample,

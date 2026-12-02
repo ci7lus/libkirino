@@ -9,6 +9,10 @@
 #include <vector>
 struct KirinoSourceIdentity;
 
+namespace kirino::timing {
+struct MMTOriginHeadCertificate;
+}
+
 namespace kirino::dvr {
 struct TLVSink {
   virtual void tlv_packet(std::span<const uint8_t>, uint64_t raw_offset) = 0;
@@ -145,6 +149,9 @@ public:
 
   std::optional<int64_t> timeline_origin() const noexcept { return parser_->timeline_origin(); }
 
+  KirinoStatus admit_live_origin(const timing::MMTOriginHeadCertificate &,
+                                 const KirinoDVRClockBinding &, uint64_t raw_anchor,
+                                 uint64_t &anchor) const;
   // The playable access point at or before a position, and the newest one.
   const Point *access_point(const KirinoDVRPosition &, uint64_t begin, uint64_t end) const;
   const Point *latest_access_point(uint64_t begin, uint64_t end) const;

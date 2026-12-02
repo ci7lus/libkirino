@@ -1862,6 +1862,10 @@ std::optional<int64_t> Parser::timeline_origin() const noexcept {
   return impl_->timeline_origin_us;
 }
 
+std::optional<uint64_t> Parser::first_packet_offset() const noexcept {
+  return impl_->provider ? impl_->provider->firstPacketOffset() : std::nullopt;
+}
+
 void Parser::continue_timeline(int64_t origin_us) noexcept {
   if (!impl_->timeline_origin_us)
     impl_->timeline_origin_us = origin_us;

@@ -7,6 +7,7 @@
 #include "dvr/recording_job.hpp"
 #include "dvr/transport_index.hpp"
 #include "timing/clock_map.hpp"
+#include "timing/mmt_origin_head.hpp"
 
 namespace {
 KirinoStatus edge_locked(KirinoDVR *d, const KirinoDVRPlaybackSelection &selection,
@@ -60,6 +61,96 @@ KirinoStatus edge_locked(KirinoDVR *d, const KirinoDVRPlaybackSelection &selecti
 } // namespace
 
 extern "C" {
+KirinoStatus kirino_dvr_reader_seed_live_recording_origin(KirinoDVRReader *reader,
+                                                          KirinoAnalysis *analysis,
+                                                          const KirinoRecordingOrigin *origin,
+                                                          uint64_t reception, uint64_t connection) {
+  if (!reader || !analysis || !origin || !reception || !connection)
+    return KIRINO_INVALID_DATA;
+  if (!reader->owner || !analysis->mmt() || origin->view.transport.kind != KIRINO_TRANSPORT_MMT)
+    return KIRINO_UNSUPPORTED;
+  if (analysis->mmt()->has_offset() || !analysis->mmt()->continuous())
+    return KIRINO_INVALID_DATA;
+  return kirino::api::boundary([&]() -> KirinoStatus {
+    auto &owner = *reader->owner;
+    std::lock_guard lock(owner.mutex);
+    if (reader->cancelled || reader->state != KirinoDVRReader::State::active)
+      return KIRINO_CANCELLED;
+    const auto &clock = reader->clock;
+    if (clock.transport != KIRINO_DVR_TRANSPORT_TLV || !owner.tlv_index())
+      return KIRINO_UNSUPPORTED;
+    if (clock.dvr_id != owner.id || reader->requested.dvr_id != owner.id ||
+        reader->requested.service.value != clock.service.value ||
+        reader->requested.timeline_epoch != clock.timeline_epoch ||
+        clock.service.source.value != clock.source.value ||
+        kirino_analysis_identity(analysis) != owner.identity ||
+        clock.source.value != kirino_source_identity_id(owner.identity).value ||
+        owner.raw_source.value != origin->view.source.value || owner.reception_id != reception ||
+        owner.connection_revision != connection)
+      return KIRINO_SOURCE_CHANGED;
+    const auto &view = origin->view;
+    const auto &proof = origin->mmt_head;
+    if (!proof || !proof->native_head || !view.head_coverage || !view.estimated_utc.valid ||
+        !view.media_origin.valid || view.media_origin.timescale <= 0 ||
+        view.reliability != KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED ||
+        view.precision != KIRINO_RECORDING_PRECISION_BOUNDED)
+      return KIRINO_AGAIN;
+    if (proof->observation.source.value != view.source.value ||
+        proof->origin_identity != view.origin_identity ||
+        proof->continuity_identity != view.continuity_identity)
+      return KIRINO_SOURCE_CHANGED;
+    uint64_t anchor = 0;
+    auto status =
+        owner.tlv_index()->admit_live_origin(*proof, clock, view.first_anchor_offset, anchor);
+    if (status != KIRINO_OK)
+      return status;
+    int64_t old_media = 0;
+    if (!kirino::time::rescale_to_microseconds(
+            view.media_origin.value, {1, uint32_t(view.media_origin.timescale)}, old_media))
+      return KIRINO_SOURCE_CHANGED;
+    const auto shifted =
+        __int128(old_media) + proof->timeline_origin_us - clock.tlv.timeline_origin_us;
+    if (shifted < INT64_MIN || shifted > INT64_MAX)
+      return KIRINO_SOURCE_CHANGED;
+    if (analysis->mmt()->has_pending_dvr_origin(*origin, clock.service,
+                                                owner.normalization_observation.acquisition_epoch,
+                                                clock.tlv.timeline_origin_us))
+      return KIRINO_OK;
+    if (analysis->mmt()->recording_origin().view().revision == UINT64_MAX)
+      return KIRINO_LIMIT;
+    auto budget = analysis->mmt()->budget();
+    auto target = kirino::timing::copy_recording_origin(
+        *origin, budget, analysis->mmt()->recording_origin().view().revision + 1);
+    auto admitted = std::make_shared<kirino::timing::MMTOriginHeadCertificate>();
+    admitted->reservation = std::make_unique<kirino::analysis::Reservation>(
+        budget, kirino::analysis::Usage{0, 0, sizeof(*admitted) + proof->package.size() + 256, 1});
+    admitted->observation = proof->observation;
+    admitted->origin_identity = proof->origin_identity;
+    admitted->continuity_identity = proof->continuity_identity;
+    admitted->coverage_begin = proof->coverage_begin;
+    admitted->coverage_end = proof->coverage_end;
+    admitted->source_revision = view.revision;
+    admitted->timeline_origin_us = clock.tlv.timeline_origin_us;
+    admitted->context = proof->context;
+    admitted->flow = proof->flow;
+    admitted->package = proof->package;
+    admitted->native_head = false;
+    target->view.source = clock.source;
+    target->view.service = clock.service;
+    target->view.origin_identity = owner.normalization_observation.acquisition_epoch;
+    target->view.continuity_identity = (target->view.origin_identity << 32) | clock.timeline_epoch;
+    target->view.media_origin = {int64_t(shifted), 1000000, 0, true};
+    target->view.first_anchor_offset = anchor;
+    target->mmt_head = admitted;
+    target->transport_owner = admitted;
+    target->view.transport.value.mmt = {kirino::mmt::context_view(admitted->context),
+                                        {admitted->package.data(), admitted->package.size()}};
+    const auto seeded = analysis->mmt()->seed_recording_origin(*target);
+    kirino_recording_origin_release(target.release());
+    return seeded;
+  });
+}
+
 KirinoStatus kirino_dvr_reader_update_recording_origin(KirinoDVRReader *reader,
                                                        KirinoAnalysis *analysis) {
   if (!reader || !analysis)

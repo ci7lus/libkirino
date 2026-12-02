@@ -6,6 +6,7 @@
 #include "mmt/parser.hpp"
 #include "si_internal.hpp"
 #include "timing/mmt_clock_journal.hpp"
+#include "timing/mmt_origin_head.hpp"
 #include <algorithm>
 
 namespace kirino::analysis {
@@ -396,6 +397,39 @@ struct MMTState::Impl {
   bool head_rounded = false;
   std::optional<uint64_t> head_anchor_revision;
   bool candidate_closed = false;
+  bool recording_origin_seeded = false;
+  std::shared_ptr<const timing::MMTClockRoot> certificate_root;
+  int64_t certificate_timeline = 0;
+  uint64_t certificate_begin = 0, certificate_head_end = 0;
+
+  void seal_head_certificate() {
+    const auto &v = recording_origin.view();
+    if (recording_origin_seeded || !certificate_root || acquisition_begin ||
+        certificate_head_end > next_offset || !v.head_coverage || !v.estimated_utc.valid ||
+        v.reliability != KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED ||
+        v.precision != KIRINO_RECORDING_PRECISION_BOUNDED)
+      return;
+    try {
+      auto proof = std::make_shared<timing::MMTOriginHeadCertificate>();
+      proof->reservation = std::make_unique<Reservation>(
+          budget, Usage{0, 0, sizeof(*proof) + certificate_root->package.size() + 256, 1});
+      proof->observation = observation;
+      proof->origin_identity = v.origin_identity;
+      proof->continuity_identity = v.continuity_identity;
+      proof->coverage_begin = certificate_begin;
+      proof->coverage_end = next_offset;
+      proof->timeline_origin_us = certificate_timeline;
+      proof->context = certificate_root->context;
+      proof->flow = certificate_root->flow;
+      proof->package = certificate_root->package;
+      recording_origin.set_mmt_head(std::move(proof));
+      certificate_root.reset();
+    } catch (const Limit &) {
+      certificate_root.reset();
+    } catch (const std::bad_alloc &) {
+      certificate_root.reset();
+    }
+  }
 
   // What decided the last unknown candidate projection: the journal revision
   // and the sample's leap fields and NTP era. A later sample that agrees on all
@@ -497,6 +531,7 @@ struct MMTState::Impl {
     acquired = {};
     if (clocks)
       clocks->reset(next);
+    certificate_root.reset();
     head_first.reset();
     head_anchor.reset();
     observation = next;
@@ -529,6 +564,7 @@ struct MMTState::Impl {
 
   void lose_recording_continuity() {
     recording_origin.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
+    certificate_root.reset();
     head_first.reset();
     head_anchor.reset();
     candidate_closed = true;
@@ -550,6 +586,7 @@ struct MMTState::Impl {
         {source, service, offset, lower, upper, interval, head, timing::micros(rounded ? 2 : 1)});
     recording_origin.observe_clock_relation({source, service, offset, timing::micros(e.begin_us),
                                              timing::micros(e.begin_us), interval});
+    seal_head_certificate();
   }
 
   // The head anchor is projected again only after the journal changed.
@@ -643,6 +680,21 @@ KirinoClockPublication *MMTState::clock_publication() {
                       : nullptr;
 }
 
+bool MMTState::has_pending_dvr_origin(const KirinoRecordingOrigin &raw, KirinoServiceID service,
+                                      uint64_t identity, int64_t timeline) const {
+  const auto &pending = impl->pending_seed;
+  return pending && pending->mmt_head && !pending->mmt_head->native_head && raw.mmt_head &&
+         pending->view.service.value == service.value &&
+         pending->view.service.source.value == service.source.value &&
+         pending->view.origin_identity == identity &&
+         pending->mmt_head->source_revision == raw.view.revision &&
+         pending->mmt_head->observation.source.value == raw.mmt_head->observation.source.value &&
+         pending->mmt_head->observation.acquisition_epoch ==
+             raw.mmt_head->observation.acquisition_epoch &&
+         pending->mmt_head->origin_identity == raw.mmt_head->origin_identity &&
+         pending->mmt_head->timeline_origin_us == timeline;
+}
+
 KirinoStatus MMTState::seed_recording_origin(const KirinoRecordingOrigin &seed) {
   auto &a = *impl;
   const auto &v = seed.view;
@@ -663,6 +715,8 @@ KirinoStatus MMTState::seed_recording_origin(const KirinoRecordingOrigin &seed) 
     if (selected.source.value != v.service.source.value || selected.value != v.service.value)
       return KIRINO_INVALID_DATA;
   }
+  a.recording_origin_seeded = true;
+  a.certificate_root.reset();
   auto *retained = const_cast<KirinoRecordingOrigin *>(&seed);
   kirino_recording_origin_retain(retained);
   a.pending_seed.reset(retained);
@@ -723,7 +777,14 @@ void MMTState::confirm_recording_service(const mmt::Parser &parser) {
                         (transport.package_id.data &&
                          std::equal(current->transport.package.begin(),
                                     current->transport.package.end(), transport.package_id.data)));
-  if (matches) {
+  bool admitted = matches;
+  if (seed.mmt_head && !seed.mmt_head->native_head) {
+    const auto &proof = *seed.mmt_head;
+    admitted = admitted && current->transport.context == proof.context &&
+               (*media_flow)->flow == proof.flow && parser.timeline_origin() &&
+               *parser.timeline_origin() == proof.timeline_origin_us;
+  }
+  if (admitted) {
     a.recording_origin.seed(seed);
     if (a.acquisition_begin)
       a.recording_origin.lose_continuity(KIRINO_RECORDING_REASON_HEAD_MISSING);
@@ -791,6 +852,23 @@ void MMTState::observe_recording_continuity(const mmt::Sample &sample, const mmt
   a.try_head_anchor();
 }
 
+void MMTState::certify_recording_head(int64_t timeline, uint64_t begin, uint64_t end,
+                                      const std::shared_ptr<const KirinoClockEvidence> &e) {
+  auto &a = *impl;
+  if (a.recording_origin_seeded || !e || a.acquisition_begin || begin >= end ||
+      begin > e->point.physical_offset || end > a.next_offset)
+    return;
+  if (a.recording_origin.view().head_coverage && a.recording_origin.view().media_origin.valid) {
+    if (a.recording_origin.has_mmt_head())
+      return;
+    a.certificate_root = std::get<std::shared_ptr<const timing::MMTClockRoot>>(e->source);
+    a.certificate_timeline = timeline;
+    a.certificate_begin = begin;
+    a.certificate_head_end = end;
+    a.seal_head_certificate();
+  }
+}
+
 void MMTState::observe_recording_head(const std::shared_ptr<const KirinoClockEvidence> &e,
                                       KirinoTime head_media, size_t component_count,
                                       bool input_head, bool anchor, bool rounded) {
@@ -824,6 +902,7 @@ void MMTState::observe_recording_head(const std::shared_ptr<const KirinoClockEvi
 
 void MMTState::invalidate_recording_head(KirinoRecordingOriginReason reason) {
   impl->recording_origin.lose_continuity(reason);
+  impl->certificate_root.reset();
   impl->head_first.reset();
   impl->head_anchor.reset();
   impl->candidate_closed = true;

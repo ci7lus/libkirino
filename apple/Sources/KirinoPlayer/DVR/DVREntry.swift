@@ -20,7 +20,8 @@ final class PreparedDVREntry: @unchecked Sendable {
   private let receiverGeneration: UInt64
   init(
     owner: DVRSession, input: LiveInputSession, scope: NativeDVRScope, position: DVRPosition,
-    reception: DVRReceptionScope, receiverGeneration: UInt64, status: DVRStatus
+    reception: DVRReceptionScope, receiverGeneration: UInt64, status: DVRStatus,
+    retaining previous: PreparedSource? = nil
   ) throws {
     self.status = status
     self.receiverGeneration = receiverGeneration
@@ -43,7 +44,7 @@ final class PreparedDVREntry: @unchecked Sendable {
         dvr: DVRPlaybackSource(
           owner: owner, input: input, scope: scope, reader: reader,
           requested: position, accessPoint: DVRPosition(view.access_point),
-          clock: DVRClockBinding(view.clock), reception: reception))
+          clock: DVRClockBinding(view.clock), reception: reception), retaining: previous)
       handle = prepared
     } catch {
       kirino_dvr_entry_release(prepared)

@@ -143,7 +143,7 @@ void test_entry_rejects_evicted_preparation_without_mutation() {
   auto pos = a.range.begin;
   KirinoDVRPreparedEntry *entry = nullptr;
   CHECK_EQ(kirino_dvr_entry_prepare(a.handle, &pos, &entry, nullptr), KIRINO_OK);
-  for (unsigned n = 0; n < 100; ++n) {
+  for (uint64_t n = 0; n < 100; ++n) {
     a.input.headers();
     a.input.pcr(600000 + n * 90000);
     a.input.pes(600000 + n * 90000, mpeg2());
@@ -182,7 +182,7 @@ void test_entry_reclaims_history_outside_fixed_window_before_catch_up() {
   l.max_future_bytes = 188 * 32;
   l.max_index_entries = 8;
   Archive a(l);
-  for (unsigned n = 5; n < 8; ++n) {
+  for (uint64_t n = 5; n < 8; ++n) {
     a.input.headers();
     a.input.pcr(90000 + n * 90000);
     a.input.pes(90000 + n * 90000, mpeg2());
@@ -206,7 +206,7 @@ void test_entry_reclaims_history_outside_fixed_window_before_catch_up() {
   kirino_dvr_entry_release(entry);
   CHECK_EQ(result.window.begin_offset, 188u * 16);
   CHECK_EQ(result.window.state, KIRINO_DVR_ACTIVE);
-  for (unsigned n = 8; n < 10; ++n) {
+  for (uint64_t n = 8; n < 10; ++n) {
     a.input.headers();
     a.input.pcr(90000 + n * 90000);
     a.input.pes(90000 + n * 90000, mpeg2());
@@ -249,7 +249,7 @@ void test_entry_abort_and_failed_commit_preserve_older_rolling_positions() {
     l.max_future_bytes = 188 * 16;
     l.max_index_entries = 8;
     Archive a(l);
-    for (unsigned n = 5; n < 8; ++n) {
+    for (uint64_t n = 5; n < 8; ++n) {
       a.input.headers();
       a.input.pcr(90000 + n * 90000);
       a.input.pes(90000 + n * 90000, mpeg2());
@@ -296,7 +296,7 @@ void test_entry_discards_completed_pes_that_started_before_fixed_window() {
               si_test::section(2, 100, 0, 0, 0,
                                {0xe1, 1, 0xf0, 0, 2, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, 0}));
   };
-  for (unsigned n = 0; n < 8; ++n) {
+  for (uint64_t n = 0; n < 8; ++n) {
     video_headers();
     input.pcr(90000 + n * 9000);
     input.pes(90000 + n * 9000, mpeg2());
@@ -310,7 +310,7 @@ void test_entry_discards_completed_pes_that_started_before_fixed_window() {
   KirinoDVREntryResult result{};
   CHECK_EQ(kirino_dvr_entry_commit(entry, &result, nullptr), KIRINO_OK);
   kirino_dvr_entry_release(entry);
-  for (unsigned n = 8; n < 12; ++n) {
+  for (uint64_t n = 8; n < 12; ++n) {
     video_headers();
     input.pcr(90000 + n * 9000);
     input.pes(90000 + n * 9000, mpeg2());

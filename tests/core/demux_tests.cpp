@@ -240,7 +240,7 @@ void reacquire_program_after_search() {
       auto *packet = memory.bytes.data() + offset;
       if ((((packet[1] & 31) << 8) | packet[2]) != 0x1000 || !(packet[1] & 0x40))
         continue;
-      size_t payload = 4 + ((packet[3] & 0x20) ? packet[4] + 1 : 0);
+      size_t payload = (packet[3] & 0x20) ? 5 + size_t(packet[4]) : 4;
       auto *section = packet + payload + packet[payload] + 1;
       const auto length = 3 + ((section[1] & 15) << 8) + section[2];
       section[5] = (section[5] & 0xc1) | 2;

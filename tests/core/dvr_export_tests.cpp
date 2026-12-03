@@ -319,7 +319,7 @@ void test_slow_export_owns_receipts_without_retaining_trimmed_index_quota() {
   KirinoTSWriteJob *job = nullptr;
   CHECK_EQ(kirino_dvr_export_create(a.handle, &a.range, dir.file().c_str(), nullptr, &job, nullptr),
            KIRINO_OK);
-  for (unsigned n = 0; n < 1000; ++n) {
+  for (uint64_t n = 0; n < 1000; ++n) {
     a.input.headers();
     a.input.pcr(600000 + n * 9000);
     a.input.pes(600000 + n * 9000, mpeg2());

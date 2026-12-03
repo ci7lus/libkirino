@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "initialization.hpp"
 #include "api/status_boundary.hpp"
+#include "hevc_nal_bound.h"
 #include "reservation_allocator.hpp"
 #include <algorithm>
 #include <climits>
@@ -341,9 +342,10 @@ Shape scan(Bytes bytes, Work &work) {
   for (const auto charge :
        {multiply(shape.vps, 68136), multiply(shape.sps, 19520), multiply(shape.pps, 7856),
         multiply(shape.slices, 11808), multiply(n, 64), multiply(descriptors, 128),
-        multiply(grow(multiply(n, 96)), 2), multiply(shape.epbs, 8), multiply(shape.hrd, 7672),
-        multiply(shape.vps, 64), shape.parameters, multiply(parameters, 64),
-        multiply(add(multiply(n, 16), 64), 128), multiply(add(96, multiply(n, 64)), 256)})
+        multiply(grow(multiply(n, KIRINO_HEVC_NAL_BYTES)), 2), multiply(shape.epbs, 8),
+        multiply(shape.hrd, 7672), multiply(shape.vps, 64), shape.parameters,
+        multiply(parameters, 64), multiply(add(multiply(n, 16), 64), 128),
+        multiply(add(96, multiply(n, 64)), 256)})
     metadata = add(metadata, charge);
   size_t scratch = 1024 * 1024;
   while (scratch < add(shape.max_write, 16))

@@ -179,7 +179,7 @@ static void pending_program_does_not_activate_after_a_clock_break() {
   fresh.pcr(918000);
   fresh.pes(922500);
   fresh.pcr(927000);
-  feed(a.get(), fresh, s.bytes.size() + tail.bytes.size());
+  feed(a.get(), fresh, uint64_t(s.bytes.size()) + tail.bytes.size());
   clock = snapshot_clock(a.get());
   si = snapshot(a.get());
   p = project_point(si.get(), clock.get(), 1);
@@ -326,7 +326,7 @@ static void activation_quota_refusal_preserves_owners_and_reacquires() {
   recovery.pes(927000);
   recovery.utc();
   recovery.pcr(936000);
-  feed(a.get(), recovery, s.bytes.size() + next.bytes.size());
+  feed(a.get(), recovery, uint64_t(s.bytes.size()) + next.bytes.size());
   auto clock = snapshot_clock(a.get());
   auto si = snapshot(a.get());
   auto p = project_point(si.get(), clock.get(), 0);
@@ -540,7 +540,7 @@ static void readded_service_requires_fresh_pf_observation() {
   fresh.program();
   fresh.pes(918000);
   fresh.pcr(918000);
-  feed(a.get(), fresh, s.bytes.size() + next.bytes.size());
+  feed(a.get(), fresh, uint64_t(s.bytes.size()) + next.bytes.size());
   c = snapshot_clock(a.get());
   si = snapshot(a.get());
   auto &current = *kirino_clock_snapshot_view(c.get());
@@ -619,7 +619,7 @@ static void continuous_pts_history_preserves_recent_program_evidence() {
   for (int i = 0; i < 600; ++i) {
     pts += 1500;
     s.pcr(pts);
-    last_offset = next_offset + s.bytes.size();
+    last_offset = uint64_t(next_offset) + s.bytes.size();
     s.pes(pts);
   }
   s.pcr(pts + 1500);
@@ -713,7 +713,7 @@ static void compact_rejects_fifo_interval_eviction_and_foreign_journal() {
 #ifdef KIRINO_SI_TEST_WORK
   const auto before = kirino::analysis::work_counts.clock_snapshot;
 #endif
-  for (int n = 0; n < 4200; ++n) {
+  for (uint64_t n = 0; n < 4200; ++n) {
     Stream next;
     next.cc = s.cc;
     next.pcr(909001 + n);

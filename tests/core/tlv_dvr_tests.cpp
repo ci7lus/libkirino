@@ -20,7 +20,7 @@
 namespace {
 using Bytes = std::vector<uint8_t>;
 using kirino::dvr::TLVIndex;
-constexpr size_t part = 1024;
+constexpr uint64_t part = 1024;
 constexpr KirinoSourceID raw_source{901};
 constexpr uint64_t reception = 3, revision = 4;
 
@@ -741,7 +741,7 @@ void damaged_bytes_start_a_new_timeline() {
   const Bytes damage(200, 0);
   dvr.feed(damage, first.size());
   const auto second = mmt_live_fixture::live_wire(3, 4);
-  dvr.feed(second, first.size() + damage.size());
+  dvr.feed(second, uint64_t(first.size()) + damage.size());
   // Damaged bytes are dropped; retained TLV stays aligned.
   CHECK_EQ(dvr.d->received_end, first.size() + second.size());
   Snapshot snapshot(dvr.d);
@@ -818,7 +818,7 @@ bool local_capture_restarts_with_a_new_parser(bool resolve_first_access = false,
     Bytes wire(bytes);
     file.read(reinterpret_cast<char *>(wire.data()), std::streamsize(bytes));
     wire.resize(size_t(file.gcount()));
-    auto l = limits((trim_history ? 8 : 64) * 1024 * 1024, 0);
+    auto l = limits((trim_history ? 8ULL : 64ULL) * 1024 * 1024, 0);
     l.max_index_entries = 8192;
     l.max_index_bytes = 2 * 1024 * 1024;
     DVR dvr(l);

@@ -12,7 +12,7 @@ void test_presented_source_position_requires_exact_scope_and_pes() {
     CHECK_EQ(kirino_dvr_create(nullptr, &limits, &d, nullptr), KIRINO_OK);
     CHECK_EQ(kirino_dvr_bind_source(d, {901}, 3, 4, nullptr), KIRINO_OK);
     Stream stream;
-    for (unsigned n = 0; n < 5; ++n) {
+    for (uint64_t n = 0; n < 5; ++n) {
       stream.headers();
       stream.pcr(90000 + n * 90000);
       stream.pes(90000 + n * 90000, mpeg2());
@@ -223,7 +223,7 @@ void test_receipt_only_entries_obey_index_quota() {
     Stream s;
     s.headers();
     s.pcr(90000);
-    for (unsigned n = 0; n < 12; ++n)
+    for (uint64_t n = 0; n < 12; ++n)
       s.pes(90000 + n * 9000, Bytes{0, 0, 1, 0, 0, 0x17, 0xff, 0xf8});
     auto status = kirino_dvr_feed(d, s.bytes.data(), s.bytes.size(), 0, nullptr);
     CHECK_EQ(status, KIRINO_OK);
@@ -281,7 +281,7 @@ void test_default_snapshot_quota_allows_retained_refresh_at_8192_points() {
   CHECK_EQ(kirino_dvr_create(nullptr, &limits, &raw, nullptr), KIRINO_OK);
   std::unique_ptr<KirinoDVR, decltype(&kirino_dvr_release)> d(raw, kirino_dvr_release);
   Stream stream;
-  for (unsigned n = 0; n < 8192; ++n) {
+  for (uint64_t n = 0; n < 8192; ++n) {
     stream.headers();
     stream.pcr(90000 + n * 3000);
     stream.pes(90000 + n * 3000, mpeg2());

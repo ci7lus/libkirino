@@ -235,7 +235,7 @@ static void continuous_analysis_survives_identity_storage_pressure() {
   si_test::Input retry;
   retry.cc[0] = 2;
   retry.add(0, si_test::pat(1));
-  si_test::feed(analysis.get(), retry, initial.bytes.size() + 188);
+  si_test::feed(analysis.get(), retry, uint64_t(initial.bytes.size()) + 188);
   KirinoAcquisitionSummary state{};
   CHECK_EQ(kirino_analysis_query(analysis.get(), &state), KIRINO_OK);
   CHECK(!state.finished);

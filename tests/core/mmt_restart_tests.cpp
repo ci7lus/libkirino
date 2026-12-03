@@ -713,7 +713,7 @@ static void actual_missing_parameter_and_selected_subtitle_closure_refuse() {
     } else {
       bool changed = false;
       for (size_t begin = 0; begin + 4 < wire.size();) {
-        const auto size = size_t(4 + (uint16_t(wire[begin + 2]) << 8 | wire[begin + 3]));
+        const auto size = 4 + (size_t(wire[begin + 2]) << 8 | wire[begin + 3]);
         constexpr size_t nal = 4 + 3 + 12 + 22 + 4;
         if (size > nal && wire[begin + 9] == 0xf3 && wire[begin + 10] == 0 &&
             (wire[begin + nal] >> 1 & 63) == 32) {
@@ -798,6 +798,31 @@ static void exact_duration_evidence_does_not_invent_a_terminal_video_frame() {
   CHECK_EQ(evidence.observed_hull.timescale, 375);
   terminal[0] = {};
   CHECK_EQ(observed_duration(audio, terminal).state, KIRINO_RESUME_DURATION_UNKNOWN);
+}
+
+static void duration_preserves_cancellation_and_rejects_wide_overflow() {
+  using namespace kirino::mmt;
+  std::array<Witness, 2> witnesses{};
+  std::array<KirinoTime, 2> terminal{};
+  auto &first = witnesses[0].header.source_timing.emplace();
+  auto &last = witnesses[1].header.source_timing.emplace();
+  first.timescale = last.timescale = UINT32_MAX;
+
+  // The NTP anchor advances 2^30 seconds. The tick offset cancels all but one.
+  last.ntp = uint64_t{1} << 62;
+  last.pts_offset = -((int64_t{1} << 30) - 1) * last.timescale;
+  const auto duration = observed_duration(witnesses, terminal);
+  CHECK_EQ(duration.state, KIRINO_RESUME_DURATION_PROVISIONAL);
+  CHECK_EQ(duration.observed_hull.value, 1);
+  CHECK_EQ(duration.observed_hull.timescale, 1);
+  terminal.back() = {INT64_MAX, 1, 0, true};
+  CHECK_EQ(observed_duration(witnesses, terminal).state, KIRINO_RESUME_DURATION_UNKNOWN);
+
+  terminal.back() = {};
+  last.ntp = 0;
+  first.pts_offset = INT64_MIN;
+  last.pts_offset = INT64_MAX;
+  CHECK_EQ(observed_duration(witnesses, terminal).state, KIRINO_RESUME_DURATION_UNKNOWN);
 }
 
 static void presentation_binding_rejects_local_dts_change_with_unchanged_source_facts() {
@@ -1263,6 +1288,7 @@ int main() {
     externally_released_old_metadata_does_not_corrupt_operation_admission();
     current_proof_expires_on_actual_configuration_change();
     exact_duration_evidence_does_not_invent_a_terminal_video_frame();
+    duration_preserves_cancellation_and_rejects_wide_overflow();
     selected_audio_and_video_are_both_replayed_before_save_promotion();
     presentation_binding_rejects_local_dts_change_with_unchanged_source_facts();
     repeated_actual_receipt_keeps_semantics_and_rebased_presentation_is_bound();

@@ -60,7 +60,7 @@ std::optional<B32Extension> extension_at(std::span<const uint8_t> tail) {
   if (out.dialogue) {
     // 6.2.3(3)(d) audio_chans_table gives 24 for channel_configuration 13,
     // the only configuration parsed here: chn_bits = ceil(log2(24)) = 5.
-    constexpr unsigned chn_bits = 5;
+    constexpr size_t chn_bits = 5;
     uint32_t dialogue = 0, comment = 0, additional = 0;
     if (!r.read(chn_bits, dialogue) || !r.skip(3 + 3 + 24) || !r.read(8, comment) ||
         !r.skip(size_t(comment) * 8))

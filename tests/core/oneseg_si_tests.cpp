@@ -56,7 +56,7 @@ static void pair_versions_and_after_corruption() {
   Input version;
   version.cc = next.cc;
   version.add(0x27, eit_l(1, 1));
-  uint64_t offset = input.bytes.size() + next.bytes.size();
+  uint64_t offset = uint64_t(input.bytes.size()) + next.bytes.size();
   feed(a.get(), version, offset);
   auto partial = snapshot(a.get());
   CHECK_EQ(view(partial).events[0].version, 0u);
@@ -132,7 +132,7 @@ static void duplicate_repairs_corruption_and_preserves_owned_text() {
   Input repaired;
   repaired.cc = bad.cc;
   repaired.add(0x27, eit_l());
-  feed(a.get(), repaired, input.bytes.size() + bad.bytes.size());
+  feed(a.get(), repaired, uint64_t(input.bytes.size()) + bad.bytes.size());
   auto current = snapshot(a.get());
   CHECK_EQ(view(current).programs[0].acquisition.state, KIRINO_ACQUISITION_AVAILABLE);
   a.reset();
@@ -206,7 +206,7 @@ static void after_error_does_not_hide_pair_error() {
   auto bad_pair = eit_l();
   bad_pair.back() ^= 1;
   pair.add(0x27, bad_pair);
-  feed(a.get(), pair, first.bytes.size() + after.bytes.size());
+  feed(a.get(), pair, uint64_t(first.bytes.size()) + after.bytes.size());
   auto broken = snapshot(a.get());
   CHECK(view(broken).programs[0].acquisition.reasons & KIRINO_ACQUISITION_REASON_INVALID);
   CHECK(view(broken).acquisition.state_revision > revision);

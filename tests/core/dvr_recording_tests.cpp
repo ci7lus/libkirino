@@ -236,7 +236,7 @@ void test_index_limit_stops_only_history_not_recording() {
   KirinoDVRWindowResult window{};
   CHECK_EQ(dvr_test::enter_window(a.handle, &pos, &window, nullptr), KIRINO_OK);
   auto cutoff = a.input.bytes.size();
-  for (unsigned n = 0; n < 10; ++n) {
+  for (uint64_t n = 0; n < 10; ++n) {
     a.input.headers();
     a.input.pcr(600000 + n * 90000);
     a.input.pes(600000 + n * 90000, mpeg2());

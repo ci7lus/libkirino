@@ -71,7 +71,7 @@ void pce(Reader &r, LATMHeader &h) {
     fail(Reason::unsupported);
   if (r.bit % 8)
     r.skip(8 - r.bit % 8);
-  const auto comment = r.read(8);
+  const size_t comment = r.read(8);
   r.skip(comment * 8);
   if (!h.channels || !front)
     fail(Reason::malformed);
@@ -97,7 +97,7 @@ LATMHeaderResult inspect_latm_header(std::span<const uint8_t> bytes,
     Reader r{bytes};
     if (r.read(11) != 0x2b7)
       fail(Reason::malformed);
-    const auto length = r.read(13);
+    const size_t length = r.read(13);
     if (length + 3 > bytes.size())
       fail(Reason::incomplete);
     if (length + 3 != bytes.size())

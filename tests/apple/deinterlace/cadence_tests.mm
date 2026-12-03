@@ -55,7 +55,7 @@ static void cadence(const std::vector<KDFieldOrder> &orders, bool nonuniform = f
 static void field_order(const KDConfig *config = nullptr) {
   for (int scenario = 0; scenario < 3; ++scenario) {
     Inputs input;
-    for (int n = 0; n < 3; ++n) {
+    for (int64_t n = 0; n < 3; ++n) {
       auto order = scenario == 0   ? KD_TOP_FIRST
                    : scenario == 1 ? KD_BOTTOM_FIRST
                                    : (n % 2 ? KD_BOTTOM_FIRST : KD_TOP_FIRST);
@@ -95,7 +95,7 @@ static void retained_pixels_stay_unchanged() {
   KDProcessor *p = nullptr;
   CHECK_EQ(kd_create(nullptr, &p), KD_OK);
   std::unique_ptr<KDProcessor, decltype(&kd_destroy)> owned(p, kd_destroy);
-  for (int n = 0; n < 3; ++n) {
+  for (int64_t n = 0; n < 3; ++n) {
     auto f = make_frame(64, 48, CMTimeMake(n * 1001, 30000), CMTimeMake(1001, 30000), KD_TOP_FIRST);
     CHECK_EQ(CVPixelBufferLockBaseAddress(f.buffer, 0), kCVReturnSuccess);
     auto *base = static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(f.buffer, 0));

@@ -117,7 +117,7 @@ static void late_tot_resolves_without_duration() {
   later.cc = more.cc;
   later.utc(2);
   later.pcr(927000);
-  feed(a.get(), later, s.bytes.size() + more.bytes.size());
+  feed(a.get(), later, uint64_t(s.bytes.size()) + more.bytes.size());
   CHECK_EQ(query(a.get()).estimated_utc.value, v.estimated_utc.value);
   CHECK_EQ(query(a.get()).first_anchor_offset, first);
   a->ts()->clocks->discontinuity();
@@ -395,7 +395,7 @@ static void first_tot_after_rolling_history_eviction() {
   s.pcr(900000);
   s.pes(904500);
   s.pes(906000, 0x102);
-  for (int n = 1; n <= 4100; ++n) {
+  for (uint64_t n = 1; n <= 4100; ++n) {
     s.pcr(900000 + n * 9000);
     s.pes(904500 + n * 9000);
   }

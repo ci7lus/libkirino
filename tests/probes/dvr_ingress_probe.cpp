@@ -24,7 +24,7 @@ int main() {
     CHECK_EQ(kirino_dvr_create(nullptr, &limits, &raw, nullptr), KIRINO_OK);
     std::unique_ptr<KirinoDVR, decltype(&kirino_dvr_release)> d(raw, kirino_dvr_release);
     Stream seed;
-    for (unsigned n = 0; n < 6000; ++n) {
+    for (uint64_t n = 0; n < 6000; ++n) {
       seed.headers();
       seed.pcr(90000 + n * 3003);
       seed.pes(90000 + n * 3003, mpeg2());

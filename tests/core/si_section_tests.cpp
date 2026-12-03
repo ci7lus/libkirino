@@ -148,7 +148,7 @@ static void conflicting_version_stays_invalid() {
   conflict[15] ^= 1;
   conflict.resize(conflict.size() - 4);
   checksum(conflict);
-  for (auto wire : {conflict, eit(), eit(1)}) {
+  for (const auto &wire : {conflict, eit(), eit(1)}) {
     Input update;
     update.cc[0x12] = uint8_t(1 + (offset / 188));
     update.add(0x12, wire);

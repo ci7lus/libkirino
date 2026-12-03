@@ -375,7 +375,7 @@ static void collector_publishes_resources_atomically() {
   replacement.cc[0x150] = 2;
   add(replacement, carousel_test::dii(replacement_payload, 3, 2, descriptor));
   add(replacement, carousel_test::ddb(0, replacement_payload, 2, 0));
-  feed(a.get(), replacement, headers.bytes.size() + data.bytes.size());
+  feed(a.get(), replacement, uint64_t(headers.bytes.size()) + data.bytes.size());
   process(b.get());
   CHECK_EQ(query(b.get()).resources.state, KIRINO_ACQUISITION_UNSUPPORTED);
   CHECK_EQ(b->published_resource_count, 0);

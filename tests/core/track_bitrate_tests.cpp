@@ -142,7 +142,7 @@ void tracks_have_independent_windows_and_bounded_capacity() {
   rates.observe(second);
   CHECK_EQ(rates.copy(nullptr, 0), 2u);
 
-  for (size_t track = 3; track <= KIRINO_MAX_TRACK_BITRATES + 1; ++track) {
+  for (size_t track = 3; track <= size_t(KIRINO_MAX_TRACK_BITRATES) + 1; ++track) {
     auto next = packet(0);
     next.track.value = track;
     rates.observe(next);

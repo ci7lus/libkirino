@@ -117,7 +117,7 @@ static void canonical_selection_requires_current_ts_proof() {
   retired.cc[0] = 1;
   retired.add(0, section(0, 42, 1, 0, 0, {}));
   retired.pad();
-  feed(consumer.get(), retired, original.bytes.size() + unrelated.bytes.size());
+  feed(consumer.get(), retired, uint64_t(original.bytes.size()) + unrelated.bytes.size());
   CHECK_EQ(kirino_analysis_query(consumer.get(), &summary), KIRINO_OK);
   CHECK_EQ(summary.selection.acquisition.state, KIRINO_ACQUISITION_STALE);
   CHECK_EQ(summary.selection.selected_service.value, 0u);
@@ -128,7 +128,7 @@ static void canonical_selection_requires_current_ts_proof() {
   replacement.add(0x100, pmt());
   replacement.pad();
   feed(consumer.get(), replacement,
-       original.bytes.size() + unrelated.bytes.size() + retired.bytes.size());
+       uint64_t(original.bytes.size()) + unrelated.bytes.size() + retired.bytes.size());
   CHECK_EQ(kirino_analysis_query(consumer.get(), &summary), KIRINO_OK);
   CHECK_EQ(summary.selection.acquisition.state, KIRINO_ACQUISITION_STALE);
   CHECK_EQ(view(snapshot(consumer.get())).service_count, 0u);
@@ -469,20 +469,21 @@ void catalog_tests() {
   // Complete versions publish atomically. One section may not mix with old p/f.
   Input next;
   next.add(0x12, eit(0, 1));
-  feed(a.get(), next, i.bytes.size() + bad.bytes.size());
+  feed(a.get(), next, uint64_t(i.bytes.size()) + bad.bytes.size());
   auto pending = snapshot(a.get());
   CHECK_EQ(view(pending).events[0].version, 0);
   CHECK_EQ(view(pending).eit_state, KIRINO_SI_PARTIAL);
   Input end;
   end.cc[0x12] = 1;
   end.add(0x12, eit(1, 1));
-  feed(a.get(), end, i.bytes.size() + bad.bytes.size() + next.bytes.size());
+  feed(a.get(), end, uint64_t(i.bytes.size()) + bad.bytes.size() + next.bytes.size());
   auto updated = snapshot(a.get());
   CHECK_EQ(view(updated).events[0].version, 1);
   CHECK_EQ(view(updated).events[1].version, 1);
   // Repeated valid sections must not grow the retained catalog.
   size_t before = view(updated).retained_bytes;
-  uint64_t offset = i.bytes.size() + bad.bytes.size() + next.bytes.size() + end.bytes.size();
+  uint64_t offset =
+      uint64_t(i.bytes.size()) + bad.bytes.size() + next.bytes.size() + end.bytes.size();
   for (unsigned n = 0; n < 10000; ++n) {
     Input duplicate;
     duplicate.cc[0x12] = uint8_t(2 + n);

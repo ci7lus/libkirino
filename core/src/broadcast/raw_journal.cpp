@@ -21,7 +21,7 @@ std::optional<RawLoss> validate_raw(std::span<const std::byte> bytes, RawSection
   const bool known_si = id == 0x40u || id == 0x41u || id == 0x42u || id == 0x46u || id == 0x4au ||
                         (id >= 0x4eu && id <= 0x6fu);
   const bool time_table = id == 0x70u || id == 0x73u;
-  const auto length = ((u8(bytes[1]) & 15u) << 8u) | u8(bytes[2]);
+  const size_t length = ((u8(bytes[1]) & 15u) << 8u) | u8(bytes[2]);
   if ((!program_table && !known_si && !time_table && (u8(bytes[1]) & 0x30u) != 0x30u) ||
       length + 3u != bytes.size())
     return RawLoss::malformed;

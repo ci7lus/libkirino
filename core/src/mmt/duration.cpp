@@ -7,9 +7,22 @@ namespace kirino::mmt {
 namespace {
 using Wide = __int128;
 
-bool multiply(Wide a, Wide b, Wide &out) { return !__builtin_mul_overflow(a, b, &out); }
+// The NTP and tick terms can each exceed the signed 128-bit range before reduction.
+bool scale(Wide value, uint64_t factor, Wide &out) {
+  if (factor && (value > std::numeric_limits<Wide>::max() / factor ||
+                 value < std::numeric_limits<Wide>::min() / factor))
+    return false;
+  out = value * factor;
+  return true;
+}
 
-bool add(Wide a, Wide b, Wide &out) { return !__builtin_add_overflow(a, b, &out); }
+bool add(Wide a, Wide b, Wide &out) {
+  if ((b > 0 && a > std::numeric_limits<Wide>::max() - b) ||
+      (b < 0 && a < std::numeric_limits<Wide>::min() - b))
+    return false;
+  out = a + b;
+  return true;
+}
 
 KirinoTime rational(Wide numerator, Wide denominator, uint64_t epoch) {
   if (numerator < 0 || denominator <= 0)
@@ -28,23 +41,23 @@ KirinoTime rational(Wide numerator, Wide denominator, uint64_t epoch) {
 }
 
 KirinoTime distance(SourcePoint a, SourcePoint b, uint64_t epoch) {
-  Wide scales, anchor, left, right, offset, numerator, denominator;
-  if (!a.timescale || !b.timescale || !multiply(a.timescale, b.timescale, scales) ||
-      !multiply(Wide(b.ntp) - a.ntp, scales, anchor) || !multiply(b.ticks, a.timescale, left) ||
-      !multiply(a.ticks, b.timescale, right) || !add(left, -right, offset) ||
-      !multiply(offset, Wide(1) << 32, offset) || !add(anchor, offset, numerator) ||
-      !multiply(scales, Wide(1) << 32, denominator))
+  if (!a.timescale || !b.timescale)
     return {};
-  return rational(numerator, denominator, epoch);
+  constexpr uint64_t ntp_scale = uint64_t{1} << 32;
+  const auto scales = uint64_t{a.timescale} * b.timescale;
+  const auto ticks = Wide(b.ticks) * a.timescale - Wide(a.ticks) * b.timescale;
+  Wide anchor, offset, numerator;
+  if (!scale(Wide(b.ntp) - a.ntp, scales, anchor) || !scale(ticks, ntp_scale, offset) ||
+      !add(anchor, offset, numerator))
+    return {};
+  return rational(numerator, Wide(scales) * ntp_scale, epoch);
 }
 
 KirinoTime sum(KirinoTime a, KirinoTime b) {
-  Wide numerator, left, right, denominator;
-  if (!a.valid || !b.valid || !multiply(a.value, b.timescale, left) ||
-      !multiply(b.value, a.timescale, right) || !add(left, right, numerator) ||
-      !multiply(a.timescale, b.timescale, denominator))
+  if (!a.valid || !b.valid)
     return {};
-  return rational(numerator, denominator, a.epoch);
+  return rational(Wide(a.value) * b.timescale + Wide(b.value) * a.timescale,
+                  Wide(a.timescale) * b.timescale, a.epoch);
 }
 } // namespace
 

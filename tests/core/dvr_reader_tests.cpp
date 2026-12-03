@@ -36,7 +36,7 @@ void append(KirinoDVR *d, const Stream &s, size_t &at) {
 }
 
 void initial(Stream &s) {
-  for (unsigned n = 0; n < 5; ++n) {
+  for (uint64_t n = 0; n < 5; ++n) {
     s.headers();
     s.pcr(90000 + n * 90000);
     s.pes(90000 + n * 90000, mpeg2());
@@ -232,7 +232,7 @@ void test_reader_continues_when_audio_components_change() {
       body.insert(body.end(), {0x0f, 0xe1, 3, 0xf0, 0});
     stream.add(0x100, si_test::section(2, 100, version, 0, 0, body));
   };
-  for (unsigned n = 0; n < 5; ++n) {
+  for (uint64_t n = 0; n < 5; ++n) {
     headers(0, true);
     stream.pcr(90000 + n * 90000);
     stream.pes(90000 + n * 90000, mpeg2());
@@ -246,7 +246,7 @@ void test_reader_continues_when_audio_components_change() {
   auto source = kirino_dvr_reader_source(reader.reader);
   Bytes bytes(20000);
   CHECK_EQ(source.read(source.context, bytes.data(), bytes.size()).status, KIRINO_OK);
-  for (unsigned version : {1, 2}) {
+  for (uint64_t version : {1, 2}) {
     auto old_end = at;
     headers(version, version == 2);
     stream.pcr(450000 + version * 90000);

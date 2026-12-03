@@ -122,7 +122,7 @@ struct Assembly {
     };
     if (n < 8 || p[0] != (kind ? 0x81 : 0x80) || p[1] != 0xff)
       return invalid();
-    size_t start = 3 + (p[2] & 15);
+    size_t start = 3 + size_t(p[2] & 15);
     if (start > n || n - start < 5)
       return invalid();
     size_t bytes = size_t(p[start + 3]) << 8 | p[start + 4];
@@ -340,7 +340,7 @@ inline bool parse(const Group &group, Languages &catalog, size_t &loop, ParsedUn
     return false;
   unsigned tmd = b[0] >> 6;
   bool management = (group.id & 0xf) == 0;
-  size_t offset = 1 + ((management ? tmd == 2 : tmd == 1 || tmd == 2) ? 5 : 0);
+  size_t offset = (tmd == 2 || (!management && tmd == 1)) ? 6 : 1;
   if (offset > b.size())
     return false;
   if (management) {

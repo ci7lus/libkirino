@@ -229,6 +229,7 @@ void moved_from_containers_can_allocate_again() {
     CHECK_EQ(original[0], 9);
     aribtlv::storage::Vector<uint8_t> assigned;
     assigned = std::move(original);
+    original.clear();
     original.push_back(11);
     CHECK_EQ(assigned[0], 9);
     CHECK_EQ(original[0], 11);

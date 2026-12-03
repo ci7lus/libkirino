@@ -32,7 +32,7 @@ KirinoDVRLimits tight_limits(bool tlv) {
   l.max_future_bytes = 0;
   l.max_index_bytes = 262144;
   l.max_index_entries = 32;
-  l.max_total_bytes = (tlv ? kirino::dvr::TLVIndex::parse_bytes : 0) + 1024 * 1024;
+  l.max_total_bytes = (tlv ? kirino::dvr::TLVIndex::parse_bytes : 0) + 1024ULL * 1024;
   return l;
 }
 
@@ -530,8 +530,8 @@ void rounded_history_capacity_and_required_layout() {
   CHECK_EQ(kirino_dvr_create(nullptr, &l, &d, &detail), KIRINO_LIMIT);
   CHECK(!d);
   CHECK_EQ(detail.resource.kind, KIRINO_DVR_RESOURCE_TOTAL);
-  l.max_total_bytes =
-      kirino::dvr::budget_layout(l).live_bytes + kirino::dvr::budget_layout(l).framing_bytes;
+  const auto layout = kirino::dvr::budget_layout(l);
+  l.max_total_bytes = uint64_t(layout.live_bytes) + layout.framing_bytes;
   CHECK_EQ(kirino_dvr_validate_limits(&l, &detail), KIRINO_OK);
   CHECK_EQ(kirino_dvr_create(nullptr, &l, &d, &detail), KIRINO_LIMIT);
   CHECK(!d);
@@ -626,8 +626,8 @@ void recommended_and_validation_contract() {
   CHECK(!d);
   CHECK_EQ(detail.resource.kind, KIRINO_DVR_RESOURCE_TOTAL);
   CHECK_EQ(detail.resource.limit, l.max_total_bytes);
-  l.max_total_bytes =
-      kirino::dvr::budget_layout(l).live_bytes + kirino::dvr::budget_layout(l).framing_bytes;
+  const auto layout = kirino::dvr::budget_layout(l);
+  l.max_total_bytes = uint64_t(layout.live_bytes) + layout.framing_bytes;
   CHECK_EQ(kirino_dvr_create(nullptr, &l, &d, &detail), KIRINO_LIMIT);
   CHECK(!d);
   CHECK_EQ(detail.resource.kind, KIRINO_DVR_RESOURCE_HISTORY);

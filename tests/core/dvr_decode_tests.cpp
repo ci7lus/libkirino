@@ -52,7 +52,7 @@ void test_positioned_packets_decode_in_admitted_clock_without_changing_ts() {
   shift_timestamps(bytes, (uint64_t(1) << 33) - 180000);
   auto limits = write_limits();
   limits.max_total_bytes = 64 * 1024 * 1024;
-  limits.max_past_bytes = bytes.size() + 188;
+  limits.max_past_bytes = uint64_t(bytes.size()) + 188;
   limits.max_future_bytes = 0;
   limits.max_index_bytes = 8 * 1024 * 1024;
   limits.max_index_entries = 16384;
@@ -287,7 +287,7 @@ void test_audio_inventory_changes_preserve_decoded_dvr_media() {
   CHECK_EQ(decode_artifact(changed), baseline);
   auto limits = write_limits();
   limits.max_total_bytes = 64 * 1024 * 1024;
-  limits.max_past_bytes = changed.size() + 188;
+  limits.max_past_bytes = uint64_t(changed.size()) + 188;
   limits.max_index_bytes = 8 * 1024 * 1024;
   limits.max_index_entries = 16384;
   KirinoDVR *raw = nullptr;
@@ -321,7 +321,7 @@ void test_stored_artifact_matches_complete_pcm_video_and_timestamps() {
   CHECK_GT(baseline.samples, 0u);
   auto limits = write_limits();
   limits.max_total_bytes = 64 * 1024 * 1024;
-  limits.max_past_bytes = original.size() + 188;
+  limits.max_past_bytes = uint64_t(original.size()) + 188;
   limits.max_index_bytes = 8 * 1024 * 1024;
   limits.max_index_entries = 16384;
   limits.max_export_pin_bytes = 16 * 1024 * 1024;

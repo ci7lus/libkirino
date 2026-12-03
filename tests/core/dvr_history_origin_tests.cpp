@@ -343,7 +343,7 @@ void optional_budget_is_reclaimed_before_critical_index_limit() {
   CHECK(value);
   kirino_recording_origin_release(value);
   bool reclaimed = false;
-  for (unsigned n = 3; n < 300 && !reclaimed; ++n) {
+  for (uint64_t n = 3; n < 300 && !reclaimed; ++n) {
     auto begin = s.bytes.size();
     s.headers();
     s.pcr(n * 90000);

@@ -1,0 +1,20 @@
+InheritParentConfig: false
+Checks:
+  - '-*'
+  - 'clang-analyzer-core.*'
+  - clang-analyzer-cplusplus.NewDelete
+  - clang-analyzer-cplusplus.NewDeleteLeaks
+  - clang-analyzer-unix.Malloc
+  - clang-analyzer-unix.MismatchedDeallocator
+  - bugprone-dangling-handle
+  - bugprone-misplaced-widening-cast
+  - bugprone-sizeof-expression
+  - bugprone-spuriously-wake-up-functions
+  - bugprone-unused-raii
+  - bugprone-use-after-move
+  - performance-for-range-copy
+WarningsAsErrors: '*'
+HeaderFilterRegex: '(^|/)core/(src|include)/'
+ExcludeHeaderFilterRegex: '(^|/)core/src/si/arib_gaiji_table\.hpp$'
+CheckOptions:
+  bugprone-misplaced-widening-cast.CheckImplicitCasts: 'true'

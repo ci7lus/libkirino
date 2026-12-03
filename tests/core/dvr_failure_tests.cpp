@@ -34,7 +34,7 @@ void test_index_capacity_drains_retained_history_to_eof() {
   CHECK(reader.reader);
   KirinoDVRWindowResult window{};
   CHECK_EQ(enter_window(a.handle, &position, &window, nullptr), KIRINO_OK);
-  for (unsigned n = 0; n < 10; ++n) {
+  for (uint64_t n = 0; n < 10; ++n) {
     a.input.headers();
     a.input.pcr(600000 + n * 90000);
     a.input.pes(600000 + n * 90000, mpeg2());
@@ -90,7 +90,7 @@ void test_byte_capacity_drains_retained_history_to_eof(KirinoDVRResourceKind kin
   CHECK(reader.reader);
   KirinoDVRWindowResult window{};
   CHECK_EQ(enter_window(a.handle, &position, &window, nullptr), KIRINO_OK);
-  for (unsigned n = 0; n < 1000; ++n) {
+  for (uint64_t n = 0; n < 1000; ++n) {
     a.input.headers();
     a.input.pcr(600000 + n * 90000);
     a.input.pes(600000 + n * 90000, mpeg2());

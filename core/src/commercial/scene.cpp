@@ -16,7 +16,7 @@ namespace kirino::commercial {
 namespace {
 constexpr int kWidth = 320;
 constexpr int kHeight = 180;
-constexpr size_t kPixels = kWidth * kHeight;
+constexpr size_t kPixels = size_t(kWidth) * kHeight;
 constexpr int64_t kSamplePeriodUs = 199'000;
 constexpr int64_t kFrameGapUs = 100'000;
 constexpr int64_t kSampleGapUs = 250'000;

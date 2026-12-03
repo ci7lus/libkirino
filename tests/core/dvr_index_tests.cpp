@@ -5,7 +5,7 @@
 #include <iostream>
 using namespace dvr_test;
 
-KirinoDVR *make_dvr(size_t packets = 128, size_t future_packets = 0,
+KirinoDVR *make_dvr(uint64_t packets = 128, uint64_t future_packets = 0,
                     uint64_t bootstrap_bytes = 65536) {
   KirinoDVRLimits l{};
   l.max_total_bytes = 4 * 1024 * 1024;
@@ -49,7 +49,7 @@ void test_repeated_complete_tables_replace_evicted_bootstrap_occurrence() {
   feed(d, s, used);
   auto first = snapshot(d);
   CHECK_GT(kirino_dvr_snapshot_view(first.get())->range_count, 0u);
-  for (unsigned n = 0; n < 5; ++n) {
+  for (uint64_t n = 0; n < 5; ++n) {
     s.headers();
     s.pcr(180000 + n * 90000);
     s.pes(180000 + n * 90000, mpeg2());
@@ -498,7 +498,7 @@ void test_future_limit_and_catch_up_completion_are_serialized() {
   for (bool seal_first : {false, true}) {
     auto d = make_dvr(128, 4);
     Stream s;
-    for (unsigned n = 0; n < 4; ++n) {
+    for (uint64_t n = 0; n < 4; ++n) {
       s.headers();
       s.pcr(90000 + n * 9000);
       s.pes(90000 + n * 9000, mpeg2());
@@ -512,7 +512,7 @@ void test_future_limit_and_catch_up_completion_are_serialized() {
     KirinoDVRPlaybackSelection selection{position, true, false, 0x101, 0};
     KirinoDVREdgeResult edge{};
     auto receive = [&] {
-      for (unsigned n = 4; n < 8; ++n) {
+      for (uint64_t n = 4; n < 8; ++n) {
         s.headers();
         s.pcr(90000 + n * 9000);
         s.pes(90000 + n * 9000, mpeg2());
@@ -539,7 +539,7 @@ void test_future_limit_and_catch_up_completion_are_serialized() {
 void test_catch_up_compares_fractional_ticks_and_reports_gap() {
   auto d = make_dvr(128, 32);
   Stream s;
-  for (unsigned n = 0; n < 4; ++n) {
+  for (uint64_t n = 0; n < 4; ++n) {
     s.headers();
     s.pcr(90000 + n * 9000);
     s.pes(90000 + n * 9000, mpeg2());
@@ -721,7 +721,8 @@ void check_aac_fragments(const Bytes &frame, size_t first, size_t chunk) {
   Bytes elementary;
   for (unsigned n = 0; n < 24; ++n)
     elementary.insert(elementary.end(), frame.begin(), frame.end());
-  size_t cursor = 0, part = 0;
+  size_t cursor = 0;
+  uint64_t part = 0;
   while (cursor < elementary.size()) {
     auto count = std::min(elementary.size() - cursor, part ? chunk : first);
     s.headers(0, 0x0f);
@@ -798,7 +799,7 @@ void test_aac_framing_obeys_fixed_budget() {
   auto frame = stereo_adts();
   size_t cursor = 0, used = 0;
   uint64_t received = 0;
-  for (unsigned n = 0; n < 19000; ++n) {
+  for (uint64_t n = 0; n < 19000; ++n) {
     Bytes fragment;
     fragment.reserve(400);
     for (unsigned k = 0; k < 400; ++k) {
@@ -829,7 +830,7 @@ void test_periodic_pce_and_video_rap_do_not_drop_completed_pes_receipts() {
   std::vector<uint64_t> offsets;
   auto pmt = si_test::section(2, 100, 0, 0, 0,
                               {0xe1, 1, 0xf0, 0, 2, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, 0});
-  for (unsigned n = 0; n < 8; ++n) {
+  for (uint64_t n = 0; n < 8; ++n) {
     auto pts = 90000 + n * 9000;
     s.add(0, si_test::pat());
     s.add(0x100, pmt);
@@ -946,7 +947,7 @@ void test_automatic_count_keeps_byte_budget_and_explicit_small_count_hard() {
     CHECK_EQ(kirino_dvr_create(nullptr, &l, &d, nullptr), KIRINO_OK);
     Stream input;
     size_t used = 0;
-    for (unsigned n = 0; n < 4; ++n) {
+    for (uint64_t n = 0; n < 4; ++n) {
       input.headers();
       input.pcr(90000 + n * 90);
       input.pes(90000 + n * 90, mpeg2());
@@ -957,7 +958,7 @@ void test_automatic_count_keeps_byte_budget_and_explicit_small_count_hard() {
     KirinoDVRWindowResult window{};
     CHECK_EQ(enter_window(d, &anchor, &window, nullptr), KIRINO_OK);
     const unsigned count = automatic ? 12000 : 600;
-    for (unsigned n = 4; n < count; ++n) {
+    for (uint64_t n = 4; n < count; ++n) {
       input.headers();
       input.pcr(90000 + n * 90);
       input.pes(90000 + n * 90, mpeg2());
@@ -997,7 +998,7 @@ void check_fixed_window_index_capacity(unsigned count, uint64_t index_bytes,
   size_t used = 0;
   std::vector<uint64_t> offsets;
   const auto append = [&](unsigned first, unsigned end) {
-    for (unsigned n = first; n < end; ++n) {
+    for (uint64_t n = first; n < end; ++n) {
       input.headers();
       input.pcr(90000 + n * 90);
       offsets.push_back(input.pes(90000 + n * 90, mpeg2()));

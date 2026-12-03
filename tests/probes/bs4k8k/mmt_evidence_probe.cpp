@@ -154,7 +154,7 @@ void ordinary_udp_validates_before_admission() {
       const auto message =
           mmt_fixture::signalling_mmtp(1, 0, mmt_package_fixture::video_mpt(101), 0x8000);
       auto ip = v6 ? input_test::ipv6(message) : input_test::ipv4(message);
-      const auto header = v6 ? 40u : 20u;
+      const size_t header = v6 ? 40 : 20;
       if (defect == 7 && !v6) {
         ip.insert(ip.begin() + 20, {1, 1, 1, 0});
         ip[0] = 0x46;
@@ -212,7 +212,7 @@ void ordinary_udp_keeps_flow_assembly_and_capacity_separate() {
                           const std::vector<uint8_t> &part) {
       const auto payload = mmt_fixture::signalling_mmtp(sequence, flags, part, 0x8000);
       auto ip = v6 ? input_test::ipv6(payload) : input_test::ipv4(payload);
-      const auto header = v6 ? 40u : 20u;
+      const size_t header = v6 ? 40 : 20;
       ip[header] = uint8_t(port >> 8);
       ip[header + 1] = uint8_t(port);
       input_test::seal_udp_checksums(ip);

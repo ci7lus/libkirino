@@ -20,13 +20,13 @@ std::unique_ptr<KirinoDVRSnapshot> KirinoDVR::snapshot(KirinoDVRWindowResult win
   auto bytes = sizeof(KirinoDVRSnapshot) + count * sizeof(KirinoDVRRange);
   auto parent = budget->reserve(bytes);
   auto quota = snapshots->reserve(bytes);
-  auto ranges = count ? std::make_unique<KirinoDVRRange[]>(count) : nullptr;
-  if (index)
-    index->copy_ranges(begin, end, {ranges.get(), count});
   auto snapshot = std::make_unique<KirinoDVRSnapshot>();
   snapshot->parent_lease = std::move(parent);
   snapshot->snapshot_lease = std::move(quota);
-  snapshot->ranges = std::move(ranges);
+  if (count)
+    snapshot->ranges = std::make_unique<KirinoDVRRange[]>(count);
+  if (index)
+    index->copy_ranges(begin, end, {snapshot->ranges.get(), count});
 
   snapshot->view = {id,
                     kirino_source_identity_id(identity),

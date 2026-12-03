@@ -780,7 +780,7 @@ NSData *mmt_pcm_fixture(MMTFixture variant = MMTFixture::audio_format_change,
     if (positioned_mix && mpu == 3) {
       for (size_t i = 0; i < 256; ++i)
         append_null_tlv();
-      *replay_offset = wire.size() + 4 * 1024 * 1024;
+      *replay_offset = uint64_t(wire.size()) + 4 * 1024 * 1024;
     }
     const bool replace_track = variant == MMTFixture::replaced_audio_track;
     if (replace_track && mpu == 3) {
@@ -1496,7 +1496,7 @@ void test_hevc_gop_windows(NSData *bytes, int frames, CMTime period) {
 }
 
 void test_hevc_vbr_seeks(NSData *bytes) {
-  for (int frame : {66, 425, 480, 538}) {
+  for (int64_t frame : {66, 425, 480, 538}) {
     auto source = [[TestByteSource alloc] initWithBytes:bytes mode:ReadMode::inline_read];
     auto video = tracks(open(source))[0];
     const auto expected = CMTimeAdd(CMTimeMake(1024, 48000), CMTimeMake(frame * 1001, 30000));
@@ -1522,7 +1522,7 @@ void test_hevc_tail(NSData *bytes) {
   CHECK_LE(source.bytesRead, bytes.length * 4);
 }
 
-void test_hevc_vbv_seek(NSData *bytes, int frame) {
+void test_hevc_vbv_seek(NSData *bytes, int64_t frame) {
   auto source = [[TestByteSource alloc] initWithBytes:bytes mode:ReadMode::inline_read];
   auto video = tracks(open(source))[0];
   const auto expected = CMTimeAdd(CMTimeMake(1024, 48000), CMTimeMake(frame * 1001, 30000));
@@ -1533,7 +1533,7 @@ void test_hevc_vbv_seek(NSData *bytes, int frame) {
       CMTimeCompare(cursor.presentationTimeStamp, CMTimeAdd(expected, CMTimeMake(1001, 30000))), 0);
 }
 
-void test_hevc_vbv_window_steps(NSData *bytes, int request, int64_t first_pts) {
+void test_hevc_vbv_window_steps(NSData *bytes, int64_t request, int64_t first_pts) {
   using namespace kirino::media_reader;
   for (bool presentation : {false, true}) {
     for (int64_t count : {-1, 1}) {
@@ -1863,7 +1863,7 @@ void test_ts_partial_audio_head(NSData *bytes) {
   prefix[4] = uint8_t(start - 5);
   prefix[5] = 0;
   std::copy_n(packet + payload, header, prefix.begin() + start);
-  const size_t length = (packet[payload + 4] << 8 | packet[payload + 5]) + 5;
+  const size_t length = (size_t(packet[payload + 4]) << 8 | packet[payload + 5]) + 5;
   CHECK_LE(length, 65535u);
   prefix[start + 4] = uint8_t(length >> 8);
   prefix[start + 5] = uint8_t(length);

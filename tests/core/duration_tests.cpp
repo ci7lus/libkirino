@@ -213,7 +213,7 @@ static void declared_unobserved_media_does_not_confirm_complete_time() {
     auto *packet = data.data() + n;
     if ((((packet[1] & 31) << 8) | packet[2]) != 0x1000 || !(packet[1] & 0x40))
       continue;
-    size_t start = 4 + ((packet[3] & 0x20) ? packet[4] + 1 : 0);
+    size_t start = (packet[3] & 0x20) ? 5 + size_t(packet[4]) : 4;
     start += packet[start] + 1;
     CHECK_LE(replacement.size(), 188 - start);
     std::fill(packet + start, packet + 188, 255);
@@ -266,7 +266,7 @@ static fixture::Bytes changing_audio(bool added, bool unrelated = false,
         fixture::Bytes copy(packet, packet + 188);
         copy[2] = 0x02;
         if (unrelated && (copy[1] & 0x40)) {
-          size_t payload = 4 + ((copy[3] & 0x20) ? copy[4] + 1 : 0);
+          size_t payload = (copy[3] & 0x20) ? 5 + size_t(copy[4]) : 4;
           CHECK_LE(payload + 14, copy.size());
           auto *t = copy.data() + payload + 9;
           uint64_t pts = (uint64_t(t[0] & 14) << 29) | (uint64_t(t[1]) << 22) |
@@ -639,7 +639,7 @@ static void overlapping_tail_accepts_audio_before_late_video() {
     auto *packet = data.data() + n;
     if ((((packet[1] & 31) << 8) | packet[2]) != 0x100)
       continue;
-    const size_t payload = 4 + ((packet[3] & 0x20) ? packet[4] + 1 : 0);
+    const size_t payload = (packet[3] & 0x20) ? 5 + size_t(packet[4]) : 4;
     if ((packet[1] & 0x40) && payload + 14 <= 188 && (packet[payload + 7] & 0x80)) {
       const auto *t = packet + payload + 9;
       const uint64_t pts = (uint64_t(t[0] & 14) << 29) | (uint64_t(t[1]) << 22) |
@@ -925,7 +925,7 @@ static void shift_timestamps(fixture::Bytes &data, uint64_t ticks) {
       p[3] = pcr >> 1;
       p[4] = (p[4] & 127) | ((pcr & 1) << 7);
     }
-    const size_t payload = 4 + ((packet[3] & 0x20) ? packet[4] + 1 : 0);
+    const size_t payload = (packet[3] & 0x20) ? 5 + size_t(packet[4]) : 4;
     if (!(packet[1] & 0x40) || payload + 14 > 188 || !(packet[payload + 7] & 0x80))
       continue;
     auto *pes = packet + payload;
@@ -1007,7 +1007,7 @@ static void continuing_member_regression_is_not_hidden_by_other_tracks() {
     auto *packet = data.data() + n;
     if ((((packet[1] & 31) << 8) | packet[2]) != 0x100 || !(packet[1] & 0x40))
       continue;
-    const size_t payload = 4 + ((packet[3] & 0x20) ? packet[4] + 1 : 0);
+    const size_t payload = (packet[3] & 0x20) ? 5 + size_t(packet[4]) : 4;
     CHECK_LE(payload + 19, 188u);
     auto *pes = packet + payload;
     CHECK(pes[7] & 0x80);

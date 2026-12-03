@@ -253,7 +253,7 @@ static void collector_routes_selected_carousel() {
   repeated.cc[0x150] = 3;
   append(repeated, ddb(0, std::span(payload).first(1), 1, 1));
   kirino::analysis::work_counts = {};
-  feed(a.get(), repeated, headers.bytes.size() + data.bytes.size());
+  feed(a.get(), repeated, uint64_t(headers.bytes.size()) + data.bytes.size());
   process(b.get());
   auto unchanged = query(b.get());
   CHECK_EQ(unchanged.progress_revision, after.progress_revision);
@@ -303,7 +303,7 @@ static void collector_routes_selected_carousel() {
   CHECK_GT(state.completed(7)->key.generation, retained->key.generation);
   auto no_carousel = collector();
   attach(a.get(), no_carousel.get());
-  feed(a.get(), repeated, offset + reacquired.bytes.size());
+  feed(a.get(), repeated, uint64_t(offset) + reacquired.bytes.size());
   process(no_carousel.get());
   CHECK_EQ(kirino_broadcast_diagnostics(no_carousel.get(), &diagnostics), KIRINO_OK);
   CHECK_EQ(diagnostics.carousel_sections, 0);

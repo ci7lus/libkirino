@@ -26,10 +26,10 @@ void test_wrappers_fragmented_input_preserve_every_pid() {
     Packets sink;
     kirino::transport::TSFramer framer;
     for (size_t n = 0; n < input.size(); ++n) {
-      framer.feed({&input[n], 1}, 700 + n, false, sink);
+      framer.feed({&input[n], 1}, 700 + uint64_t(n), false, sink);
       CHECK_LE(framer.buffered_bytes(), 409u);
     }
-    framer.feed({}, 700 + input.size(), true, sink);
+    framer.feed({}, 700 + uint64_t(input.size()), true, sink);
     CHECK_EQ(sink.bytes, transport(188));
     CHECK_EQ(sink.offsets.size(), 12u);
     for (size_t n = 0; n < 12; ++n)

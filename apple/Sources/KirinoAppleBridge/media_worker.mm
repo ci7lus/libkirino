@@ -1997,15 +1997,19 @@ struct KirinoAppleWorker {
       return status;
     }
     using namespace kirino::apple;
-    const bool has_packet = !slot.packets.empty();
-    const auto *packet_view = has_packet ? kirino_packet_view(slot.packets.front().get()) : nullptr;
-    const bool skip = packet_view && !slot.has_start &&
-                      (packet_view->physical_offset < slot.minimum_offset ||
-                       (slot.needs_random_access && !packet_view->random_access));
+    std::optional<uint64_t> payload_size;
+    bool skip = false;
+    if (!slot.packets.empty()) {
+      const auto *packet_view = kirino_packet_view(slot.packets.front().get());
+      if (!packet_view)
+        return KIRINO_INVALID_DATA;
+      skip = !slot.has_start && (packet_view->physical_offset < slot.minimum_offset ||
+                                 (slot.needs_random_access && !packet_view->random_access));
+      payload_size = skip ? 0 : packet_view->payload_size;
+    }
     Frame frame(nullptr, kirino_frame_release);
     auto outcome = slot.codec_recovery.advance(
-        has_packet ? std::optional<uint64_t>{skip ? 0 : packet_view->payload_size} : std::nullopt,
-        slot.input_closed || terminal != KIRINO_AGAIN, audio_recovery_bytes,
+        payload_size, slot.input_closed || terminal != KIRINO_AGAIN, audio_recovery_bytes,
         std::chrono::milliseconds(audio_recovery_milliseconds),
         [&](CodecOperation operation) -> CodecCallResult {
           if (demux->io.status() == KIRINO_CANCELLED)

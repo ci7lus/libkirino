@@ -512,10 +512,13 @@ void MMTClockJournal::collect(const mmt::Information &root) {
           auto allocation =
               reserve(budget_, sizeof(MMTClockRoot) + sizeof(KirinoClockEvidence) + 1024 +
                                    m->service.package.size() + asset.asset.size() + extra);
-          auto record = old == mappings_.end() ? std::make_shared<MMTClockRoot>()
-                                               : copy_mapping(*old->source, std::move(allocation));
-          if (old == mappings_.end())
+          std::shared_ptr<MMTClockRoot> record;
+          if (old == mappings_.end()) {
+            record = std::make_shared<MMTClockRoot>();
             record->reservation = std::move(allocation);
+          } else {
+            record = copy_mapping(*old->source, std::move(allocation));
+          }
           record->context = m->service.context;
           if (generation)
             record->flow = *flow(root, m->service.context);

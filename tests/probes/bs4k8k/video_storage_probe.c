@@ -5,6 +5,7 @@
 #include "libavformat/avformat.h"
 #include "libavutil/mem.h"
 #include "libavutil/refstruct.h"
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -120,8 +121,9 @@ static void refstruct_control(void) {
 }
 
 static uint8_t *escaped_nal(int escapes, int *size) {
+  CHECK(escapes >= 0 && escapes <= (INT_MAX - 7) / 4);
   int nal = 2 + escapes * 4 + 1;
-  uint8_t *input = av_mallocz(nal + 4 + AV_INPUT_BUFFER_PADDING_SIZE);
+  uint8_t *input = av_mallocz((size_t)nal + 4 + AV_INPUT_BUFFER_PADDING_SIZE);
   CHECK(input);
   input[0] = nal >> 24;
   input[1] = nal >> 16;
@@ -470,7 +472,7 @@ static uint8_t *owned_pps_zero_as_one(const HEVCPPS *pps, unsigned *size) {
     stop--;
   CHECK(stop > 17);
   unsigned bits = stop + 2, bytes = (bits + 7) / 8;
-  uint8_t *adapted = av_mallocz(bytes + AV_INPUT_BUFFER_PADDING_SIZE);
+  uint8_t *adapted = av_mallocz((size_t)bytes + AV_INPUT_BUFFER_PADDING_SIZE);
   CHECK(adapted);
   memcpy(adapted, pps->data, 2);
   adapted[2] = 0x40;
@@ -520,7 +522,8 @@ static void vt_current_owners(const char *path) {
   unsigned bytes;
   uint8_t *adapted = owned_pps_zero_as_one(pps, &bytes);
   int escaped = escape_ps(NULL, adapted, bytes);
-  uint8_t *input = av_mallocz(4 + escaped + AV_INPUT_BUFFER_PADDING_SIZE);
+  CHECK(escaped > 0 && escaped <= INT_MAX - 4);
+  uint8_t *input = av_mallocz(4 + (size_t)escaped + AV_INPUT_BUFFER_PADDING_SIZE);
   CHECK(input);
   input[3] = 1;
   CHECK(escape_ps(input + 4, adapted, bytes) == escaped);

@@ -429,7 +429,7 @@ static void next_table_and_empty_complete_roster() {
   Input empty;
   empty.cc[0x100] = 2;
   empty.add(0x100, section(2, 100, 1, 0, 0, {0xe1, 1, 0xf0, 0}));
-  feed(a.get(), empty, first.bytes.size() + pending.bytes.size());
+  feed(a.get(), empty, uint64_t(first.bytes.size()) + pending.bytes.size());
   process(b.get());
   CHECK_EQ(query(b.get()).catalog.state, KIRINO_ACQUISITION_ABSENT);
   auto retained = snapshot(b.get());

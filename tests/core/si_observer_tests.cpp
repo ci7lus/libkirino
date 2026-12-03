@@ -55,7 +55,7 @@ static void continuous_input_exceeds_finite_budget() {
   Input block;
   for (size_t n = 0; n < 128; ++n)
     block.add(0x1fff, {});
-  const uint64_t bound = 64 * 1024 * 1024 + block.bytes.size();
+  const uint64_t bound = 64 * 1024 * 1024 + uint64_t(block.bytes.size());
   KirinoStatus finite_status = KIRINO_OK;
   for (uint64_t offset = 0; offset < bound; offset += block.bytes.size()) {
     CHECK_EQ(kirino_analysis_feed(live.get(), block.bytes.data(), block.bytes.size(), offset),

@@ -479,10 +479,11 @@ void event_local_invalid_clock_and_long_duration() {
 }
 
 void bounded_event_descriptors_keep_typed_values() {
-  for (auto bytes : {descriptor(0x4d, {'j', 'p', 'n', 2, 0x0e, 'P', 0, 0xaa}),
-                     descriptor(0x50, {0xf2, 1, 1, 'j', 'p', 'n'}), descriptor(0x54, Bytes(16, 0)),
-                     descriptor(0x4e, {0, 'j', 'p', 'n', 0, 0, 0xaa}),
-                     descriptor(0x4e, {0x10, 'j', 'p', 'n', 0, 0})}) {
+  for (const auto &bytes :
+       {descriptor(0x4d, {'j', 'p', 'n', 2, 0x0e, 'P', 0, 0xaa}),
+        descriptor(0x50, {0xf2, 1, 1, 'j', 'p', 'n'}), descriptor(0x54, Bytes(16, 0)),
+        descriptor(0x4e, {0, 'j', 'p', 'n', 0, 0, 0xaa}),
+        descriptor(0x4e, {0x10, 'j', 'p', 'n', 0, 0})}) {
     auto result = kirino::si::parse_eit(wire_bytes(information(bytes)));
     CHECK(result.valid());
     CHECK_EQ(result.snapshot->events[0].descriptors[0].support,

@@ -329,7 +329,7 @@ void hints_do_not_override() {
 }
 
 void eof_and_false_sync() {
-  for (auto bytes :
+  for (const auto &bytes :
        {Bytes{}, Bytes{0x47}, ts(188, 2), Bytes(940, 0x47), Bytes(1000, 0x47), Bytes(4096, 0x47)}) {
     Source source(bytes);
     Input input(source);

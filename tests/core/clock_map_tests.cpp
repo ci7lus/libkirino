@@ -23,7 +23,7 @@ static void publication_preserves_retained_pcr_floor() {
   CHECK_EQ(*retained->observation_floor, first);
   Stream more;
   more.cc = s.cc;
-  for (unsigned n = 1; n <= 40; ++n)
+  for (uint64_t n = 1; n <= 40; ++n)
     more.pcr(900000 + n * 9000);
   feed(a.get(), more, s.bytes.size());
   CHECK(*publication()->observation_floor > first);
@@ -523,7 +523,7 @@ static void audio_component_changes_preserve_clock_and_recording_origin() {
   const auto &original = *kirino_clock_snapshot_view(before.get());
   CHECK(original.recording_origin.estimated_utc.valid);
   CHECK_EQ(original.point_count, 3u);
-  for (unsigned version : {1, 2}) {
+  for (uint64_t version : {1, 2}) {
     auto offset = s.bytes.size();
     pmt(version, version == 2);
     s.pcr(909000 + version * 9000);
@@ -760,7 +760,7 @@ static void continuous_si_publication_survives_clock_history_pressure() {
   std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)> clock(
       nullptr, kirino_clock_publication_release);
   std::shared_ptr<const KirinoClockEvidence> original_point;
-  for (unsigned i = 0; i < 8000; ++i) {
+  for (uint64_t i = 0; i < 8000; ++i) {
     Stream next;
     next.cc = counters;
     next.pcr(900000 + i * 3000);
@@ -839,7 +839,7 @@ static void continuous_clock_snapshot_survives_history_pressure() {
   auto counters = initial.cc;
   Clock original(nullptr, kirino_clock_snapshot_release);
   Clock current(nullptr, kirino_clock_snapshot_release);
-  for (unsigned i = 0; i < 8000; ++i) {
+  for (uint64_t i = 0; i < 8000; ++i) {
     Stream next;
     next.cc = counters;
     next.pcr(900000 + i * 3000);
@@ -913,7 +913,7 @@ static void finite_clock_snapshot_pressure_does_not_discard_history() {
   auto offset = initial.bytes.size();
   auto counters = initial.cc;
   Clock current(nullptr, kirino_clock_snapshot_release);
-  for (unsigned i = 0; i < 8000; ++i) {
+  for (uint64_t i = 0; i < 8000; ++i) {
     Stream next;
     next.cc = counters;
     next.pcr(900000 + i * 3000);

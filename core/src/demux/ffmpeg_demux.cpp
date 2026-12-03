@@ -139,7 +139,7 @@ KirinoStatus KirinoDemux::admit_buffer(KirinoMediaKind media_kind, uint64_t byte
       if (!add(sizeof(AVPacketSideData)) || !add(packet->side_data[i].size))
         return KIRINO_LIMIT;
   }
-  if (!add(sizeof(KirinoPacket) + sizeof(AVPacket) + 64) || !add(packet_run_bytes))
+  if (!add(sizeof(KirinoPacket) + sizeof(AVPacket) + uint64_t{64}) || !add(packet_run_bytes))
     return KIRINO_LIMIT;
   return config.buffer_admission(config.buffer_admission_context, media_kind, bytes) == KIRINO_OK
              ? KIRINO_OK

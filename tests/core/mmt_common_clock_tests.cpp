@@ -80,7 +80,7 @@ Bytes ntp(uint64_t timestamp, uint8_t control = 0x25, uint8_t sender = 1, bool d
   ip[45] = 56;
   ip[48] = control;
   ip[51] = precision; // Stratum zero is valid in this broadcast profile.
-  for (unsigned i = 0; i < 8; ++i)
+  for (size_t i = 0; i < 8; ++i)
     ip[88 + i] = uint8_t(timestamp >> (56 - i * 8));
   input_test::seal_udp_checksums(ip);
   return mmt_fixture::tlv(2, ip);

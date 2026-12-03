@@ -155,7 +155,7 @@ static void invalid_is_not_a_conflict() {
   Input valid;
   valid.cc[0x11] = 2;
   valid.add(0x11, sdt());
-  feed(a.get(), valid, i.bytes.size() + bad.bytes.size());
+  feed(a.get(), valid, uint64_t(i.bytes.size()) + bad.bytes.size());
   CHECK_EQ(query(a.get()).services.state, KIRINO_ACQUISITION_AVAILABLE);
 }
 

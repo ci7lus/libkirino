@@ -177,7 +177,7 @@ static void hdr_payloads_survive_software_conversion(const HEVCFixture &fixture)
     CHECK_EQ(CFDataGetLength(bytes), static_cast<CFIndex>(size));
     CHECK_EQ(memcmp(CFDataGetBytePtr(bytes), data, size), 0);
   };
-  for (unsigned n = 0; n < 3; ++n) {
+  for (int64_t n = 0; n < 3; ++n) {
     auto *native = frames[n]->native;
     av_frame_remove_side_data(native, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
     av_frame_remove_side_data(native, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);

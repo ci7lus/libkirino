@@ -10,6 +10,7 @@ extern "C" {
 #undef AVMediaType
 }
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -107,18 +108,24 @@ static NSDictionary *layout_probe(bool &valid) {
 static NSDictionary *mix_probe(bool &complete, bool arib_defaults = false) {
   AVChannelLayout input = AV_CHANNEL_LAYOUT_22POINT2;
   AVChannelLayout output = AV_CHANNEL_LAYOUT_5POINT1;
-  std::array<double, 64 * 64> matrix{};
+  constexpr size_t stride = 64;
+  std::array<double, stride * stride> matrix{};
   int generated = swr_build_matrix2(&input, &output, M_SQRT1_2, M_SQRT1_2, 0, 1, 1, matrix.data(),
-                                    64, AV_MATRIX_ENCODING_NONE, nullptr);
+                                    stride, AV_MATRIX_ENCODING_NONE, nullptr);
   if (arib_defaults) {
     // ARIB STD-B32 v3.5, Part 2, 6.2.3(d), printed p.261.
     matrix.fill(0);
+    generated = 0;
     const double g1 = std::pow(10., -4.5 / 20), g2 = g1, g3 = 1, g4 = std::pow(10., -6. / 20),
                  g5 = std::pow(10., -3. / 20), g6 = g5;
     auto add = [&](AVChannel out, AVChannel in, double gain) {
       int o = av_channel_layout_index_from_channel(&output, out);
       int i = av_channel_layout_index_from_channel(&input, in);
-      matrix[o * 64 + i] += gain;
+      if (o < 0 || i < 0) {
+        generated = AVERROR(EINVAL);
+        return;
+      }
+      matrix[o * stride + i] += gain;
     };
     add(AV_CHAN_FRONT_CENTER, AV_CHAN_FRONT_CENTER, 1);
     add(AV_CHAN_FRONT_CENTER, AV_CHAN_FRONT_LEFT_OF_CENTER, g1);
@@ -145,12 +152,11 @@ static NSDictionary *mix_probe(bool &complete, bool arib_defaults = false) {
     }
     add(AV_CHAN_LOW_FREQUENCY, AV_CHAN_LOW_FREQUENCY, g6);
     add(AV_CHAN_LOW_FREQUENCY, AV_CHAN_LOW_FREQUENCY_2, g6);
-    generated = 0;
   }
   SwrContext *context = nullptr;
   int allocated = swr_alloc_set_opts2(&context, &output, AV_SAMPLE_FMT_FLT, 48000, &input,
                                       AV_SAMPLE_FMT_FLT, 48000, 0, nullptr);
-  int custom = allocated >= 0 && arib_defaults ? swr_set_matrix(context, matrix.data(), 64) : 0;
+  int custom = allocated >= 0 && arib_defaults ? swr_set_matrix(context, matrix.data(), stride) : 0;
   int initialized = allocated >= 0 && custom >= 0 ? swr_init(context)
                     : allocated < 0               ? allocated
                                                   : custom;
@@ -177,9 +183,10 @@ static NSDictionary *mix_probe(bool &complete, bool arib_defaults = false) {
       double actual = out[o];
       all_finite &= std::isfinite(actual);
       contribution |= std::abs(actual) > 1e-8;
-      matrix_matches &= std::abs(actual - matrix[o * 64 + channel]) < 1e-6;
+      const auto expected = matrix[o * stride + channel];
+      matrix_matches &= std::abs(actual - expected) < 1e-6;
       [gains addObject:@(actual)];
-      [declared addObject:@(matrix[o * 64 + channel])];
+      [declared addObject:@(expected)];
     }
     char name[32]{};
     av_channel_name(name, sizeof(name), av_channel_layout_channel_from_index(&input, channel));
@@ -223,7 +230,7 @@ static NSDictionary *mix_probe(bool &complete, bool arib_defaults = false) {
     int status = swr_alloc_set_opts2(&context, &output, AV_SAMPLE_FMT_S16, 48000, &input,
                                      AV_SAMPLE_FMT_FLT, 48000, 0, nullptr);
     if (status >= 0)
-      status = swr_set_matrix(context, matrix.data(), 64);
+      status = swr_set_matrix(context, matrix.data(), stride);
     if (status >= 0)
       status = swr_init(context);
     for (float amplitude : {0.125f, 1.0f, -1.0f}) {
@@ -313,7 +320,7 @@ static NSDictionary *renderer_probe(AudioChannelLayoutTag tag, int channels) {
                                                0, nullptr, nullptr, &format);
   CMBlockBufferRef block = nullptr;
   CMSampleBufferRef sample = nullptr;
-  constexpr int frames = 1024;
+  constexpr size_t frames = 1024;
   OSStatus bs = fs == noErr
                     ? CMBlockBufferCreateWithMemoryBlock(
                           kCFAllocatorDefault, nullptr, frames * asbd.mBytesPerFrame,

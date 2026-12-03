@@ -11,11 +11,17 @@ namespace {
 enum class Fault { None, Create, Send, Receive, Drain, DrainAgain, EarlyEnd };
 
 struct State {
+  ~State();
   Fault fault = Fault::None;
   int resources = 0, backends = 0;
 };
 
 State *active = nullptr;
+
+State::~State() {
+  if (active == this)
+    active = nullptr;
+}
 
 class Fake final : public kd::Backend {
   State &state;

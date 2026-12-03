@@ -134,7 +134,7 @@ void rejects_incomplete_short_long_warmup_and_mono_equivalent() {
     Detector d;
     d.warm();
     d.quiet();
-    d.feed(4 * d.rate, 0, 0);
+    d.quiet(4);
     CHECK_EQ(d.take().size(), 0u);
   }
   {
@@ -289,9 +289,9 @@ void selection_floor_rejects_old_pcm_and_results() {
   d.quiet();
   d.loud(4);
   CHECK_EQ(d.take().size(), 0u);
-  d.feed(31 * d.rate, .25, .1, 1024, next);
+  d.feed(31ULL * d.rate, .25, .1, 1024, next);
   d.feed(d.rate / 2, 0, 0, 1024, next);
-  d.feed(4 * d.rate, .25, .1, 1024, next);
+  d.feed(4ULL * d.rate, .25, .1, 1024, next);
   CHECK_EQ(d.take(INT64_MAX, next).size(), 1u);
 }
 
@@ -302,7 +302,7 @@ void cooldown_boundary_is_inclusive() {
     d.quiet();
     d.loud(3.5);
     CHECK_EQ(d.take().size(), 1u);
-    d.feed(119 * d.rate + offset, .25, .1);
+    d.feed(119LL * d.rate + offset, .25, .1);
     d.quiet();
     d.loud(4);
     CHECK_EQ(d.take().size(), offset == 0 ? 1u : 0u);
@@ -313,9 +313,9 @@ void stale_observer_does_not_consume_a_new_scope_notification() {
   Detector d;
   auto current = scope;
   ++current.audio_revision;
-  d.feed(31 * d.rate, .25, .1, 1024, current);
+  d.feed(31ULL * d.rate, .25, .1, 1024, current);
   d.feed(d.rate / 2, 0, 0, 1024, current);
-  d.feed(4 * d.rate, .25, .1, 1024, current);
+  d.feed(4ULL * d.rate, .25, .1, 1024, current);
   CHECK_EQ(d.take(INT64_MAX, scope).size(), 0u);
   CHECK_EQ(d.take(INT64_MAX, current).size(), 1u);
 }
@@ -375,7 +375,7 @@ void channels_thresholds_and_frame_median() {
   d.warm();
   d.quiet();
   // One-sample decoded frames overflow the finite median storage and fail closed.
-  d.feed(3 * d.rate, .25, .1, 1);
+  d.feed(3ULL * d.rate, .25, .1, 1);
   CHECK_EQ(d.take().size(), 0u);
 }
 
@@ -384,9 +384,9 @@ void formats_layouts_cooldown_and_bounded_queue() {
                    KIRINO_SAMPLE_U8})
     for (bool planar : {false, true}) {
       Detector d;
-      d.feed(31 * d.rate, .25, .1, 1024, scope, fmt, planar);
+      d.feed(31ULL * d.rate, .25, .1, 1024, scope, fmt, planar);
       d.feed(d.rate / 2, 0, 0, 1024, scope, fmt, planar);
-      d.feed(4 * d.rate, .25, .1, 1024, scope, fmt, planar);
+      d.feed(4ULL * d.rate, .25, .1, 1024, scope, fmt, planar);
       CHECK_EQ(d.take().size(), 1u);
       d.quiet();
       d.loud(4);
@@ -397,7 +397,7 @@ void formats_layouts_cooldown_and_bounded_queue() {
   d.warm();
   for (int n = 0; n < 100; ++n) {
     d.quiet(.5, 40);
-    d.feed(124 * d.rate, .25, .1, 40);
+    d.feed(124ULL * d.rate, .25, .1, 40);
   }
   auto out = d.take();
   CHECK_LE(out.size(), 64u);

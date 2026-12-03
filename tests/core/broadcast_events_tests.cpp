@@ -448,7 +448,7 @@ static void collector_events_and_atomic_baseline() {
   Input discontinuity;
   discontinuity.cc[0x150] = 7;
   discontinuity.add(0x150, converted);
-  feed(a.get(), discontinuity, headers.bytes.size() + data.bytes.size());
+  feed(a.get(), discontinuity, uint64_t(headers.bytes.size()) + data.bytes.size());
   CHECK_EQ(query(b.get()).events.state, KIRINO_ACQUISITION_STALE);
   KirinoBroadcastEventPage *pending = nullptr;
   CHECK_EQ(kirino_broadcast_events(b.get(), &cursor, 16, &pending), KIRINO_OK);

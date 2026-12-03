@@ -81,11 +81,13 @@ bool valid_pce(std::span<const uint8_t> frame) {
   auto matrix = r.read(1);
   if (!matrix || (*matrix && !r.read(3)))
     return false;
-  if (!r.skip((*front + *side + *back) * 5 + *lfe * 4 + *assoc * 4 + *cc * 5))
+  const size_t five_bit_elements = size_t(*front) + *side + *back + *cc;
+  const size_t four_bit_elements = size_t(*lfe) + *assoc;
+  if (!r.skip(five_bit_elements * 5 + four_bit_elements * 4))
     return false;
   r.align();
   auto comment = r.read(8);
-  return comment && r.skip(*comment * 8);
+  return comment && r.skip(size_t(*comment) * 8);
 }
 } // namespace
 

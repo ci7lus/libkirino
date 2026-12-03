@@ -513,7 +513,7 @@ static void ten_thousand_document_updates_keep_retained_pixels() {
     auto image = render(c.get());
     auto pixels = image_bytes(image.get());
     uint64_t serial = kirino_caption_snapshot_view(first)->document_serial;
-    for (int n = 1; n <= 10000; ++n) {
+    for (int64_t n = 1; n <= 10000; ++n) {
       const int64_t time = 1000 + n;
       CHECK_EQ(feed(c.get(), statement({0x0c, 0x0e, uint8_t(0x41 + n % 26)}), time), KIRINO_OK);
       CHECK_EQ(kirino_caption_advance(c.get(), {time, 1000, 0, true}), KIRINO_OK);
@@ -752,7 +752,7 @@ static void superimpose_late_anchor_remains_owned() {
   CHECK_EQ(kirino_caption_update_clock(c.get(), &clock), KIRINO_OK);
   clock_test::Stream continuation;
   continuation.cc = stream.cc;
-  for (unsigned n = 1; n <= 40; ++n)
+  for (uint64_t n = 1; n <= 40; ++n)
     continuation.pcr(909000 + n * 9000);
   si_test::feed(analysis.get(), continuation, stream.bytes.size());
   KirinoClockPublication *updated = nullptr;
@@ -1047,7 +1047,7 @@ static void non_destructive_selection_respects_document_byte_limits() {
     display(c.get());
     int64_t last = 1000;
     KirinoStatus status = KIRINO_OK;
-    for (int n = 1; n < 127 && status == KIRINO_OK; ++n) {
+    for (int64_t n = 1; n < 127 && status == KIRINO_OK; ++n) {
       status = feed(c.get(), statement({0x0c, 0x0e, 0x42}), 1000 + n);
       if (status == KIRINO_OK)
         last = 1000 + n;

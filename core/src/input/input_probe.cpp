@@ -58,7 +58,7 @@ bool mmtp(Bytes bytes) {
   auto type = bytes[1] & 0x3f;
   if (type != 0 && type != 2)
     return false;
-  size_t offset = 12 + ((bytes[0] & 0x20) ? 4 : 0);
+  size_t offset = (bytes[0] & 0x20) ? 16 : 12;
   if (offset > bytes.size())
     return false;
   if (bytes[0] & 2) {

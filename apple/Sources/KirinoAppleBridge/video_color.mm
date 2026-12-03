@@ -49,7 +49,7 @@ extern "C" KirinoStatus kirino_apple_video_color_read(CVPixelBufferRef pixel,
                 {@"matrix", KIRINO_VIDEO_COLOR_MATRIX},
                 {@"range", KIRINO_VIDEO_COLOR_RANGE}};
 
-  for (auto field : fields)
+  for (const auto &field : fields)
     if (declared[field.name])
       out->declared_fields |= field.bit;
   out->declared = {declared_code(declared[@"primaries"]), declared_code(declared[@"transfer"]),

@@ -19,7 +19,7 @@ void test_raw_cache_replays_original_wrappers_and_keeps_pin_on_receive() {
     KirinoRemoteCache *cache = nullptr;
     CHECK_EQ(kirino_remote_cache_create(nullptr, capacity, &limits, &cache, nullptr), KIRINO_OK);
     Stream stream;
-    for (unsigned n = 0; n < 40; ++n) {
+    for (uint64_t n = 0; n < 40; ++n) {
       stream.headers();
       stream.pcr(90000 + n * 9000);
       stream.pes(90000 + n * 9000, mpeg2());
@@ -90,7 +90,7 @@ void test_past_only_capacity_and_independent_reader_cancellation() {
     if (cache->ring)
       CHECK_EQ(cache->ring->capacity_bytes(), 188 * 64u);
     Stream s;
-    for (unsigned n = 0; n < 5; ++n) {
+    for (uint64_t n = 0; n < 5; ++n) {
       s.headers();
       s.pcr(90000 + n * 9000);
       s.pes(90000 + n * 9000, mpeg2());
@@ -136,10 +136,10 @@ void test_range_lookup_avoids_point_sized_scratch_and_obeys_total_budget() {
   KirinoRemoteCache *c = nullptr;
   CHECK_EQ(kirino_remote_cache_create(nullptr, 188 * 4096, &limits, &c, nullptr), KIRINO_OK);
   Stream s;
-  for (unsigned n = 0; n < 1000; ++n) {
+  for (uint64_t n = 0; n < 1000; ++n) {
     s.headers();
-    s.pcr(90000 + uint64_t(n) * 3003);
-    s.pes(90000 + uint64_t(n) * 3003, mpeg2());
+    s.pcr(90000 + n * 3003);
+    s.pes(90000 + n * 3003, mpeg2());
   }
   CHECK_EQ(kirino_remote_cache_feed(c, s.bytes.data(), s.bytes.size(), 0, nullptr), KIRINO_OK);
   CHECK_EQ(c->index->points().size(), 1000u);
@@ -177,7 +177,7 @@ void test_automatic_index_limit_survives_direct_cache_reset() {
   cache->reset(4096);
   CHECK_EQ(cache->limits.max_index_entries, 11915u);
   Stream stream;
-  for (unsigned n = 0; n < 8; ++n) {
+  for (uint64_t n = 0; n < 8; ++n) {
     stream.headers();
     stream.pcr(90000 + n * 9000);
     stream.pes(90000 + n * 9000, mpeg2());

@@ -76,6 +76,19 @@ ctest --test-dir .local/build/core --output-on-failure
 swift test --package-path apple --scratch-path .local/build/apple
 ```
 
+## 静的解析
+
+C、C++、Objective-C、Objective-C++の解析にはclang-tidy 21.1.6と、上記のCMake設定で生成する`compile_commands.json`を使います。
+
+```sh
+python3 -m venv .local/tools/clang-tidy-21.1.6
+.local/tools/clang-tidy-21.1.6/bin/python -m pip install 'clang-tidy==21.1.6'
+python3 scripts/clang_tidy.py -p .local/build/core \
+  --clang-tidy .local/tools/clang-tidy-21.1.6/bin/clang-tidy
+```
+
+単独ビルドするプローブを含めるには`--probe-prefix .local/prefix/video-owned/macos-arm64`を追加します。
+
 ## Finderで録画を開く
 
 Apple SiliconのMacでKirinoTestのMediaExtensionを使うには、フォーマットリーダー用のエンタイトルメントと、`io.github.ci7lus.libkirino.test.formatreader`用の開発プロファイルが必要です。`KIRINO_DEVELOPMENT_TEAM`にTeam ID、`KIRINO_FORMAT_READER_PROFILE`にインストール済みのプロファイル名を設定してください。

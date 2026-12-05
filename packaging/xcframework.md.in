@@ -1,0 +1,7 @@
+# KirinoPlayer {{tag}}
+
+このXCFrameworkの対応ソースは[ソースアーカイブ]({{source_url}})から取得できます。展開後の`libkirino-source/packaging/REBUILD.md`に再ビルド手順があります。
+
+- [libkirinoのライセンス](LICENSE)
+- [依存ライブラリのライセンス](Licenses/)
+- [ARIB追加記号テーブルの著作権表示](NOTICE-arib-tables.md)

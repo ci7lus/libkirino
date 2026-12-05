@@ -1,0 +1,3 @@
+# KirinoPlayer
+
+XcodeでこのディレクトリをローカルのSwiftパッケージとして追加し、アプリのターゲットに`KirinoPlayer`製品を追加してください。

@@ -354,6 +354,7 @@ def generate(args):
                    for folder in ['core', 'apple/Sources', 'dependencies', 'docs']
                    for file in (ROOT / folder).rglob('*')
                    if (file.is_file() or file.is_symlink()) and '__pycache__' not in file.parts}
+    input_paths.add('packaging/local-package.md')
     input_paths.update([SDK_VERSION_FILE, 'scripts/apple_package.py', 'scripts/apple_consumer.py',
                         'scripts/dependencies.py', 'scripts/source_archive.py'])
     missing = input_paths - state['files'].keys()
@@ -400,32 +401,7 @@ def generate(args):
         shutil.copy2(ROOT / 'LICENSE', stage / 'LICENSE')
         shutil.copytree(ROOT / 'dependencies', stage / 'Provenance/dependencies')
         shutil.copytree(ROOT / 'docs', stage / 'Provenance/docs')
-        (stage / 'README.md').write_text('''# KirinoPlayerのローカル開発用パッケージ
-
-このディレクトリをローカルのSwiftパッケージとして追加し、`KirinoPlayer` 製品を選択してください。
-Xcodeがブリッジとネイティブ依存ライブラリのフレームワークを自動で組み込みます。
-`KIRINO_*` 環境変数やリンカーの検索パスの設定、手動のコピーフェーズは不要です。
-`Provenance.json` に記載したビルド先だけを収録しています。
-
-パッケージ内のSwiftソースは編集できます。ネイティブコードやブリッジを変更したら、
-対応するソースツリーで `scripts/apple_package.py` を実行し、ネイティブ成果物を再生成してください。
-`Provenance.json` には、リビジョン、未コミットの変更の有無、ソースのハッシュ、
-依存ライブラリの元のインストール先にあるマニフェストのハッシュ、依存関係の固定情報を記録しています。
-対応するソースチェックアウトとツールチェーンを使ってください。
-`CorrespondingSource.tar.xz` には、Gitインデックスに基づくソース一式と、依存ライブラリのアーカイブ、
-ライセンス、ロックファイル、パッチ、再ビルド用スクリプトを収録しています。
-`SOURCE-MANIFEST.json` の一覧を使用するため、Gitなしで再ビルドできます。必要なツールは `REBUILD.md` を参照してください。
-ソースアーカイブのハッシュは `Provenance.json` に記録しています。
-`scripts/dependencies.py` で依存ライブラリをビルドし、ビルド先ごとに `--prefix DESTINATION=PATH` を1つ指定してください。
-`--output` には新しい出力先を指定し、ネイティブビルドの `--build-root` キャッシュを再利用してください。
-ソースURL、ライセンス、パッチ、依存ライブラリの再ビルド、検証範囲は
-`Provenance/docs/development.md` と `Provenance/dependencies/NOTICE.md` を参照してください。
-
-libkirinoには `LICENSE` が適用されます。
-`Licenses/` には、ビルド先ごとに依存ライブラリのライセンス本文とファイルの告知を収録しています。
-ネイティブライブラリは動的リンクです。
-この成果物は非公開の開発用です。一般配布やストアの要件への適合は、この成果物が示す範囲に含まれません。
-''')
+        shutil.copyfile(ROOT / 'packaging/local-package.md', stage / 'README.md')
         records = {}
         for destination, (prefix, manifest_hash, identity) in bindings.items():
             shutil.copytree(prefix / 'share/licenses', stage / 'Licenses' / destination)

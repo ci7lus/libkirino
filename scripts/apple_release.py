@@ -64,6 +64,12 @@ def zip_bundle(bundle, output, *, keep_parent=True):
     subprocess.run([*command, bundle, output], check=True)
 
 
+def release_readme(template_name, tag):
+    template = (ROOT / 'packaging' / template_name).read_text(encoding='utf-8')
+    source_url = f'{REPOSITORY}/releases/download/{tag}/KirinoPlayer-{tag}-Source.tar.xz'
+    return template.replace('{{tag}}', tag).replace('{{source_url}}', source_url)
+
+
 def artifact_name(target):
     return f'{target}.xcframework.zip'
 
@@ -103,13 +109,8 @@ def prepare(package, candidate):
         shutil.copytree(package / 'Licenses', payload / 'Licenses', symlinks=True)
         notice = 'NOTICE-arib-tables.md'
         shutil.copyfile(package / 'Provenance/dependencies' / notice, payload / notice)
-        (payload / 'README.md').write_text(f'''# KirinoPlayer {version.tag}
-
-`LICENSE`、`Licenses/`、`{notice}` にライセンス本文と告知を収録しています。
-依存ライブラリへのパッチと再ビルド手順を含む対応ソースは、次のURLから取得できます。
-
-{REPOSITORY}/releases/download/{version.tag}/KirinoPlayer-{version.tag}-Source.tar.xz
-''')
+        (payload / 'README.md').write_text(
+            release_readme('xcframework.md.in', version.tag), encoding='utf-8')
         checksums = {}
         for target in targets:
             framework = f'{target}.xcframework'
@@ -171,18 +172,8 @@ def finalize(package, candidate):
         shutil.copytree(package, sdk, symlinks=True, ignore=ignore_local_state)
         verify_inventory(sdk, provenance)
         shutil.copyfile(stage / source['path'], sdk / SOURCE_ARCHIVE)
-        (sdk / 'README.md').write_text(f'''# KirinoPlayer {version.tag}
-
-XcodeでこのディレクトリをローカルのSwiftパッケージとして追加し、`KirinoPlayer` 製品を選択してください。
-パッケージにはmacOS 15.4以降のarm64・x86_64、iOS 18.4以降の実機とApple Silicon上のSimulator向けのarm64スライスが入っています。
-
-`Provenance.json` にビルド時とリリース時のコミットを記録しています。
-`CorrespondingSource.tar.xz` にソースと再ビルド手順を収録しています。
-ライセンスと依存ライブラリへの変更は、`LICENSE`、`Licenses/`、`Provenance/dependencies/NOTICE.md` を参照してください。
-リリースのチェックサムは次のページで確認できます。
-
-{REPOSITORY}/releases/tag/{version.tag}.
-''')
+        (sdk / 'README.md').write_text(
+            release_readme('sdk.md.in', version.tag), encoding='utf-8')
         provenance.update(revision=state['revision'], buildRevision=built_from['revision'],
                           releaseTag=version.tag, privateDevelopmentOnly=False,
                           correspondingSource={**source, 'path': SOURCE_ARCHIVE},

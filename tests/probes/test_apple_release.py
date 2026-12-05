@@ -36,7 +36,12 @@ class AppleReleaseTests(unittest.TestCase):
         (self.root / 'SDKVersion.json').write_text('{"version":"0.1.0","build":1}\n')
         (self.root / 'dependencies').mkdir()
         (self.root / 'dependencies/lock.json').write_text('{"dependencies":{}}\n')
-        self.commit('source', '.gitignore', 'SDKVersion.json', 'dependencies/lock.json')
+        templates = self.root / 'packaging'
+        templates.mkdir()
+        for name in ('sdk', 'xcframework'):
+            (templates / f'{name}.md.in').write_text(
+                name + ' {{tag}}\n{{source_url}}\n', encoding='utf-8')
+        self.commit('source', '.gitignore', 'SDKVersion.json', 'dependencies/lock.json', 'packaging')
         root_patch = patch.object(apple_release, 'ROOT', self.root)
         root_patch.start()
         self.addCleanup(root_patch.stop)
@@ -94,7 +99,9 @@ class AppleReleaseTests(unittest.TestCase):
             saved = json.load(archive.extractfile('libkirino-source/SOURCE-MANIFEST.json'))
         self.assertEqual(saved['revision'], state['revision'])
         self.assertEqual(saved['files'], state['files'])
+        source_url = 'https://github.com/ci7lus/libkirino/releases/download/v0.1.0/KirinoPlayer-v0.1.0-Source.tar.xz'
         with zipfile.ZipFile(assets / 'KirinoPlayer-v0.1.0.zip') as archive:
+            self.assertEqual(archive.read('KirinoPlayer/README.md').decode(), f'sdk v0.1.0\n{source_url}\n')
             self.assertEqual(archive.read('KirinoPlayer/CorrespondingSource.tar.xz'), source.read_bytes())
             provenance = json.loads(archive.read('KirinoPlayer/Provenance.json'))
             self.assertEqual(provenance['revision'], state['revision'])
@@ -106,8 +113,7 @@ class AppleReleaseTests(unittest.TestCase):
             self.assertEqual(archive.read('LICENSE'), b'libkirino test license\n')
             self.assertEqual(archive.read('Licenses/example.txt'), b'dependency test license\n')
             self.assertEqual(archive.read('NOTICE-arib-tables.md'), b'ARIB table test notice\n')
-            self.assertIn(b'https://github.com/ci7lus/libkirino/releases/download/v0.1.0/'
-                          b'KirinoPlayer-v0.1.0-Source.tar.xz', archive.read('README.md'))
+            self.assertEqual(archive.read('README.md').decode(), f'xcframework v0.1.0\n{source_url}\n')
 
     def test_refuses_source_drift_beyond_manifest(self):
         apple_release.prepare(self.package, self.candidate)

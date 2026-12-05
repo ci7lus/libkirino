@@ -198,6 +198,11 @@ class SourceArchiveTests(unittest.TestCase):
             self.source_tree(root)
             (root / 'scripts').mkdir()
             manifest = json.loads((root / 'SOURCE-MANIFEST.json').read_text())
+            readme = root / 'packaging/local-package.md'
+            readme.parent.mkdir()
+            readme.write_text('# KirinoPlayer\n')
+            manifest['files']['packaging/local-package.md'] = {
+                'sha256': hashlib.sha256(readme.read_bytes()).hexdigest(), 'mode': 0o644}
             for name in ['apple_package.py', 'apple_consumer.py', 'dependencies.py', 'source_archive.py']:
                 path = root / 'scripts' / name
                 path.write_text('source input\n')

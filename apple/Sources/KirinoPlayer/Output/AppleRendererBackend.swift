@@ -51,8 +51,15 @@ struct VideoRendererHandle: @unchecked Sendable {
   @OutputActor var renderer: AVSampleBufferVideoRenderer { value }
 }
 
-private final class PresentationLayer: AVSampleBufferDisplayLayer {
-  let cover = AVSampleBufferDisplayLayer()
+// The immutable handle lets CALayer callbacks update inherited layer geometry.
+// AVSampleBufferDisplayLayer operations remain confined to MainActor.
+private struct PresentationCover: @unchecked Sendable {
+  let layer = AVSampleBufferDisplayLayer()
+}
+
+@MainActor private final class PresentationLayer: AVSampleBufferDisplayLayer {
+  private nonisolated let coverOwner = PresentationCover()
+  var cover: AVSampleBufferDisplayLayer { coverOwner.layer }
   override init() { super.init() }
   func installCover() {
     cover.isHidden = true
@@ -62,7 +69,7 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
   required init?(coder: NSCoder) { super.init(coder: coder) }
   override func layoutSublayers() {
     super.layoutSublayers()
-    cover.frame = bounds
+    coverOwner.layer.frame = bounds
   }
 }
 

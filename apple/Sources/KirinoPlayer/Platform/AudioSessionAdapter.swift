@@ -219,10 +219,8 @@ import Foundation
         else { return }
         switch type {
         case .began:
-          handler(
-            .began(
-              wasSuspended: (notification.userInfo?[
-                AVAudioSessionInterruptionWasSuspendedKey] as? Bool) ?? false))
+          // App suspension is no longer an interruption reason on iOS 16 and later.
+          handler(.began(wasSuspended: false))
         case .ended:
           let options =
             notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0

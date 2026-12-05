@@ -559,7 +559,7 @@ actor PiPVideoBranch {
       traceOffersRemaining -= 1
       traceHandover(
         "offer", pts: identity.pts.cmTime,
-        detail: "sample=\(identity.sampleID) epoch=\(scope.epoch) stationary=\(stationary)")
+        detail: "sample=\(sampleID) epoch=\(scope.epoch) stationary=\(stationary)")
     }
     let target: CaptionTarget
     do {

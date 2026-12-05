@@ -266,7 +266,7 @@ private final class CaptionDisplayLease: @unchecked Sendable {
       isUserInteractionEnabled = false
       isAccessibilityElement = false
       for name in [
-        UIScreen.didConnectNotification, UIScreen.didDisconnectNotification,
+        UIScene.willConnectNotification, UIScene.didDisconnectNotification,
         UIScreen.modeDidChangeNotification,
       ] {
         screenObservers.append(

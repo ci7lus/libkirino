@@ -4802,7 +4802,7 @@ public actor PlaybackSession {
     history.trim(at: position)
     replay = history.samples
     await applyRate()
-    await output.beginEpoch(at: position, epoch: resetEpoch, preservingFrozen: holdingFrozen)
+    _ = await output.beginEpoch(at: position, epoch: resetEpoch, preservingFrozen: holdingFrozen)
     guard token == generation, resetEpoch == epoch else { return false }
     outputRecovering = false
     refreshIntent()

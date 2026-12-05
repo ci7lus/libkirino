@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: MPL-2.0
 """Prepare the KirinoPlayer SDK and SwiftPM artifacts for a GitHub Release."""
 import argparse
-from dataclasses import asdict
 import hashlib
 import json
 from pathlib import Path
@@ -13,13 +12,12 @@ import sys
 import tarfile
 import tempfile
 
-from apple_package import (BRIDGE, PACKAGE_LOCAL_STATE, ROOT, package_inventory,
-                           package_manifest, read_sdk_version)
+from apple_package import BRIDGE, ROOT, package_manifest, read_sdk_version
+from sdk_inventory import PACKAGE_LOCAL_STATE, verify_inventory, write_inventory
+from sdk_sbom import REPOSITORY, SBOM, SOURCE_ARCHIVE, read_sbom, write_sbom
 from dependencies import DESTINATIONS, digest
 import source_archive
 
-REPOSITORY = 'https://github.com/ci7lus/libkirino'
-SOURCE_ARCHIVE = 'CorrespondingSource.tar.xz'
 MANIFEST = 'Package.swift'
 
 
@@ -32,29 +30,20 @@ def clean_snapshot():
     return state
 
 
-def verify_inventory(package, provenance):
-    recorded = {key: provenance[key] for key in ('files', 'symlinks')}
-    if package_inventory(package) != recorded:
-        raise ValueError('SDK package files or symlinks have changed')
-
-
 def built_package(package, version):
-    record = package / 'Provenance.json'
-    if record.is_symlink():
-        raise ValueError('SDK provenance must be a regular file')
-    provenance = json.loads(record.read_text())
-    if (provenance.get('packageVersion') != asdict(version)
-            or provenance['dirty'] or provenance['destinations'].keys() != DESTINATIONS.keys()):
+    sbom = read_sbom(package)
+    if (sbom.release_tag is not None or sbom.version != version.version or sbom.build != version.build
+            or sbom.dirty or sbom.destinations.keys() != DESTINATIONS.keys()):
         raise ValueError('build a clean SDK for macOS, iOS devices and iOS Simulator at the current SDK version')
-    verify_inventory(package, provenance)
-    source = provenance['correspondingSource']
-    if (source['path'] != SOURCE_ARCHIVE or source['sha256'] != provenance['files'][SOURCE_ARCHIVE]):
-        raise ValueError('SDK package source archive does not match its provenance')
-    with tarfile.open(package / SOURCE_ARCHIVE, 'r:xz') as archive:
+    verify_inventory(package, sbom.mtree_sha256)
+    archive_path = package / SOURCE_ARCHIVE
+    if archive_path.is_symlink() or digest(archive_path) != sbom.source_sha256:
+        raise ValueError('SDK package source archive does not match its SBOM')
+    with tarfile.open(archive_path, 'r:xz') as archive:
         state = json.load(archive.extractfile(f'{source_archive.PREFIX}/{source_archive.MANIFEST}'))
-    if state['dirty'] or state['revision'] != provenance['revision']:
+    if state['dirty'] or state['revision'] != sbom.revision or state['revision'] != sbom.build_revision:
         raise ValueError('SDK package source archive was built at a different revision')
-    return provenance, state
+    return sbom, state
 
 
 def zip_bundle(bundle, output, *, keep_parent=True):
@@ -84,14 +73,14 @@ def swiftpm_manifest(version, native_targets, checksums):
 def prepare(package, candidate):
     state = clean_snapshot()
     version = read_sdk_version(ROOT)
-    provenance, built_from = built_package(package, version)
+    sbom, built_from = built_package(package, version)
     if state != {key: built_from[key] for key in state}:
         raise ValueError('SDK package must be built from the current clean commit')
     if candidate.exists() or candidate.is_symlink():
         raise ValueError('candidate directory already exists')
     if candidate.is_relative_to(package):
         raise ValueError('candidate directory must be outside the SDK package')
-    targets = [BRIDGE, *sorted(provenance['nativeTargets'])]
+    targets = [BRIDGE, *sorted(sbom.native_targets)]
     if any(not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', target) for target in targets):
         raise ValueError('invalid SDK framework name')
     artifacts = package / 'Artifacts'
@@ -119,10 +108,12 @@ def prepare(package, candidate):
             zip_bundle(payload, output, keep_parent=False)
             checksums[target] = digest(output)
             shutil.rmtree(payload / framework)
-        verify_inventory(package, provenance)
+        verify_inventory(package, sbom.mtree_sha256)
+        if digest(package / SBOM) != sbom.document_sha256:
+            raise ValueError('SDK SBOM changed during release preparation')
         (stage / MANIFEST).write_text(swiftpm_manifest(version, targets[1:], checksums))
         (stage / 'Prepared.json').write_text(json.dumps({
-            'buildProvenanceSHA256': digest(package / 'Provenance.json'),
+            'buildSbomSHA256': sbom.document_sha256,
             'binaryChecksums': checksums,
         }, indent=2) + '\n')
         stage.rename(candidate)
@@ -136,13 +127,13 @@ def without_manifest(files):
 def finalize(package, candidate):
     state = clean_snapshot()
     version = read_sdk_version(ROOT)
-    provenance, built_from = built_package(package, version)
+    sbom, built_from = built_package(package, version)
     prepared = json.loads((candidate / 'Prepared.json').read_text())
-    if prepared['buildProvenanceSHA256'] != digest(package / 'Provenance.json'):
+    if prepared['buildSbomSHA256'] != sbom.document_sha256:
         raise ValueError('SDK package differs from the build used to prepare the manifest')
     if without_manifest(state['files']) != without_manifest(built_from['files']):
         raise ValueError('release commit differs from the SDK build outside Package.swift')
-    native_targets = sorted(provenance['nativeTargets'])
+    native_targets = sorted(sbom.native_targets)
     checksums = prepared['binaryChecksums']
     if set(checksums) != {BRIDGE, *native_targets}:
         raise ValueError('candidate checksum list does not match the SDK targets')
@@ -170,15 +161,16 @@ def finalize(package, candidate):
             return PACKAGE_LOCAL_STATE.intersection(names) if Path(directory) == package else ()
 
         shutil.copytree(package, sdk, symlinks=True, ignore=ignore_local_state)
-        verify_inventory(sdk, provenance)
+        verify_inventory(sdk, sbom.mtree_sha256)
+        if digest(sdk / SBOM) != sbom.document_sha256:
+            raise ValueError('SDK SBOM changed during release finalization')
         shutil.copyfile(stage / source['path'], sdk / SOURCE_ARCHIVE)
         (sdk / 'README.md').write_text(
             release_readme('sdk.md.in', version.tag), encoding='utf-8')
-        provenance.update(revision=state['revision'], buildRevision=built_from['revision'],
-                          releaseTag=version.tag, privateDevelopmentOnly=False,
-                          correspondingSource={**source, 'path': SOURCE_ARCHIVE},
-                          **package_inventory(sdk))
-        (sdk / 'Provenance.json').write_text(json.dumps(provenance, indent=2) + '\n')
+        write_inventory(sdk)
+        write_sbom(sdk, version, sbom.build_revision, source, sbom.destinations, sbom.native_targets,
+                   checksums=checksums)
+        shutil.copyfile(sdk / SBOM, stage / f'{name}.spdx.jsonld')
         zip_bundle(sdk, stage / f'{name}.zip')
         assets = sorted(stage.iterdir())
         (stage / 'SHA256SUMS').write_text(''.join(f'{digest(asset)}  {asset.name}\n' for asset in assets))

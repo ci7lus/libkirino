@@ -10,7 +10,9 @@ import subprocess
 import tarfile
 import tempfile
 
-from dependencies import DESTINATIONS, digest
+from dependencies import DESTINATIONS
+from sdk_inventory import verify_inventory
+from sdk_sbom import read_sbom
 import source_archive
 
 
@@ -42,18 +44,15 @@ def rebuild(root, report, xcode_build):
             subprocess.run(['sandbox-exec', '-p', profile, '/bin/sh', './scripts/build_package.sh'],
                            cwd=tree, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
         package = tree / '.local/packages/KirinoPlayer'
-        provenance = json.loads((package / 'Provenance.json').read_text())
-        if provenance['revision'] != state['revision'] or provenance['dirty']:
+        sbom = read_sbom(package)
+        if sbom.build_revision != state['revision'] or sbom.revision != state['revision'] or sbom.dirty:
             raise ValueError('rebuilt package does not identify the exported revision')
-        if provenance['destinations'].keys() != DESTINATIONS.keys():
+        if sbom.destinations.keys() != DESTINATIONS.keys():
             raise ValueError('rebuilt package has unexpected destinations')
-        for file, sha256 in provenance['files'].items():
-            if digest(package / file) != sha256:
-                raise ValueError(f'rebuilt package checksum mismatch: {file}')
+        files_verified = verify_inventory(package, sbom.mtree_sha256)
         result = {'revision': state['revision'], 'xcode': toolchain, 'source': source,
-                  'destinations': {name: value['sdkVersion']
-                                   for name, value in provenance['destinations'].items()},
-                  'filesVerified': len(provenance['files']),
+                  'destinations': {name: value['sdkVersion'] for name, value in sbom.destinations.items()},
+                  'filesVerified': files_verified,
                   'isolatedFromCheckout': True, 'networkDenied': True}
         (report / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
         print(f'PASS clean source rebuild {state["revision"]}: {result["filesVerified"]} files verified')

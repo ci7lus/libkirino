@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Generate a private, relocatable Swift package with shared native dependencies."""
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -16,10 +16,10 @@ import tempfile
 from apple_consumer import ROOT, build_native, linked, run, verify_prefix
 from dependencies import DESTINATIONS, architecture, digest, ensure_archive
 import source_archive
+from sdk_inventory import write_inventory
+from sdk_sbom import BRIDGE, SOURCE_ARCHIVE, write_sbom
 
-BRIDGE = 'KirinoAppleBridge'
 SDK_VERSION_FILE = 'SDKVersion.json'
-PACKAGE_LOCAL_STATE = frozenset({'.build', '.swiftpm'})
 
 
 @dataclass(frozen=True)
@@ -306,28 +306,6 @@ let package = Package(
 '''
 
 
-def package_inventory(root):
-    root = root.resolve()
-    files, symlinks = {}, {}
-    paths = []
-    for entry in root.iterdir():
-        if entry.name in PACKAGE_LOCAL_STATE:
-            continue
-        paths.append(entry)
-        if entry.is_dir() and not entry.is_symlink():
-            paths.extend(entry.rglob('*'))
-    for path in sorted(paths):
-        name = path.relative_to(root).as_posix()
-        if path.is_symlink():
-            link = os.readlink(path)
-            if Path(link).is_absolute() or not path.resolve(strict=True).is_relative_to(root):
-                raise ValueError(f'unsafe package symlink: {name}')
-            symlinks[name] = link
-        if path.is_file() and name != 'Provenance.json':
-            files[name] = digest(path)
-    return {'files': files, 'symlinks': symlinks}
-
-
 def generate(args):
     bindings = {}
     lock = json.loads((ROOT / 'dependencies/lock.json').read_text())
@@ -356,7 +334,8 @@ def generate(args):
                    if (file.is_file() or file.is_symlink()) and '__pycache__' not in file.parts}
     input_paths.add('packaging/local-package.md')
     input_paths.update([SDK_VERSION_FILE, 'scripts/apple_package.py', 'scripts/apple_consumer.py',
-                        'scripts/dependencies.py', 'scripts/source_archive.py'])
+                        'scripts/dependencies.py', 'scripts/source_archive.py',
+                        'scripts/sdk_inventory.py', 'scripts/sdk_sbom.py', 'scripts/verify_arib_gaiji_table.py'])
     missing = input_paths - state['files'].keys()
     if missing:
         raise ValueError(f'build source paths absent from snapshot; stage new inputs first: {sorted(missing)}')
@@ -407,22 +386,13 @@ def generate(args):
             shutil.copytree(prefix / 'share/licenses', stage / 'Licenses' / destination)
             records[destination] = {'prefixManifestSHA256': manifest_hash,
                                     'target': identity['target'], 'minimumOS': identity['minimum_os'],
-                                    'dependencyLock': identity['lock'], 'sdkVersion': identity['sdk_version']}
+                                    'sdkVersion': identity['sdk_version']}
             if verify_prefix(prefix, destination) != manifest_hash:
                 raise ValueError(f'dependency manifest changed during packaging: {destination}')
         corresponding_source = source_archive.write_archive(
-            ROOT, ROOT / '.local/cache', stage / 'CorrespondingSource.tar.xz', state)
-        record = {'schema': 1, 'privateDevelopmentOnly': True,
-                  'revision': state['revision'], 'dirty': state['dirty'],
-                  'packageVersion': asdict(sdk_version),
-                  'correspondingSource': corresponding_source,
-                  'generatorSHA256': digest(Path(__file__)), 'destinations': records,
-                  'nativeTargets': native_targets,
-                  'sourceHashes': {name: entry['sha256'] for name, entry in state['files'].items()
-                                   if name.startswith(('core/', 'apple/Sources/'))
-                                   and 'sha256' in entry},
-                  **package_inventory(stage)}
-        (stage / 'Provenance.json').write_text(json.dumps(record, indent=2) + '\n')
+            ROOT, ROOT / '.local/cache', stage / SOURCE_ARCHIVE, state)
+        write_inventory(stage)
+        write_sbom(stage, sdk_version, state['revision'], corresponding_source, records, native_targets)
         shutil.move(stage, output)
         (root / 'report.json').write_text(json.dumps(
             {'package': str(output), 'destinations': list(bindings), 'log': str(log)}, indent=2) + '\n')

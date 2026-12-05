@@ -27,5 +27,7 @@ SDKに同梱する`CorrespondingSource.tar.xz`は、リリースの`KirinoPlayer
    python3 scripts/apple_release.py finalize
    ```
 
+4. `.local/releases/<タグ>/Assets/`で`shasum -a 256 -c SHA256SUMS`を実行します。SDKのZIP、各XCFrameworkのZIP、対応ソース、SPDX部品表のチェックサムを照合できます。部品表にはバイナリのビルド元と対応ソースのコミットを記録します。
+
 ビルド対象のコードや依存を変更した場合はSDKから作り直してください。別のリリース候補を用意するには、`prepare`と`finalize`に同じ新しいディレクトリを`--candidate`で指定します。  
 公開時は`finalize`が示すコミットにタグを付け、リリースの下書きに`Assets/`の全ファイルを添付します。公開後は、そのタグを指定してXcodeからパッケージを解決し、ダウンロードした成果物のチェックサムを照合してください。

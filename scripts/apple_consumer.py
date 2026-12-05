@@ -16,6 +16,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from dependencies import APP_EXTENSION_FLAG, DESTINATIONS, FFMPEG_PREFIX, architecture, digest  # noqa: E402
+from sdk_sbom import SBOM, read_sbom  # noqa: E402
 
 FORMAT_READER = 'KirinoFormatReader'
 FORMAT_READER_ID = 'io.github.ci7lus.libkirino.test.formatreader'
@@ -329,7 +330,8 @@ def build(args):
     destination = args.destination
     prefix = args.deps_prefix.resolve() if args.deps_prefix else None
     package = args.package.resolve() if args.package else None
-    manifest_hash = (digest(package / 'Provenance.json') if package
+    package_sbom = read_sbom(package) if package else None
+    manifest_hash = (package_sbom.document_sha256 if package_sbom
                      else verify_prefix(prefix, destination, args.media_extension))
     root = args.build_root.resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -386,7 +388,7 @@ def build(args):
                                  and file.name == file.parent.stem)]
         identity_file.write_text(json.dumps(generate(ROOT, ROOT / 'examples/apple-player',
             package or ROOT / 'apple', native_files,
-            package / 'Provenance.json' if package else prefix / 'manifest.json', args.configuration,
+            package / SBOM if package else prefix / 'manifest.json', args.configuration,
             sample_inputs=consumer),
             sort_keys=True) + '\n')
     project = consumer / 'KirinoExample.xcodeproj'
@@ -450,8 +452,7 @@ def build(args):
     if package:
         if any(not file.name.startswith('libswift') for file in frameworks.glob('*.dylib')):
             raise ValueError('package consumer embeds raw native dylibs')
-        provenance = json.loads((package / 'Provenance.json').read_text())
-        for name in ['KirinoAppleBridge', *provenance['nativeTargets']]:
+        for name in ['KirinoAppleBridge', *package_sbom.native_targets]:
             if not (frameworks / f'{name}.framework' / name).is_file():
                 raise ValueError(f'missing framework: {name}')
     else:
@@ -469,7 +470,7 @@ def build(args):
     sign_app(app, frameworks, identity, signing_options)
     record = {'destination': destination, 'configuration': args.configuration, 'app': str(app), 'executable': str(executable),
               'inputMode': 'package' if package else 'source',
-              'packageProvenanceSHA256' if package else 'dependencyManifestSHA256': manifest_hash,
+              'packageSbomSHA256' if package else 'dependencyManifestSHA256': manifest_hash,
               'nativeSeconds': native_seconds,
               'xcodeSeconds': xcode_seconds, 'assemblySeconds': time.monotonic() - assembly_started,
               'elapsedSeconds': time.monotonic() - started,

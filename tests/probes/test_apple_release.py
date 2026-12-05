@@ -12,7 +12,9 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 import apple_release
-from apple_package import package_inventory
+from apple_package import read_sdk_version
+from sdk_inventory import write_inventory
+from sdk_sbom import SBOM, read_sbom, write_sbom
 from dependencies import digest
 import source_archive
 
@@ -60,18 +62,20 @@ class AppleReleaseTests(unittest.TestCase):
         notices = self.package / 'Provenance/dependencies'
         notices.mkdir(parents=True)
         (notices / 'NOTICE-arib-tables.md').write_text('ARIB table test notice\n')
+        (notices / 'lock.json').write_bytes((self.root / 'dependencies/lock.json').read_bytes())
         state = source_archive.snapshot(self.root)
         archive = source_archive.write_archive(
             self.root, self.root / '.local/cache', self.package / apple_release.SOURCE_ARCHIVE, state)
-        (self.package / 'Provenance.json').write_text(json.dumps({
-            'revision': state['revision'],
-            'dirty': False,
-            'packageVersion': {'version': '0.1.0', 'build': 1},
-            'destinations': {'macos-arm64': {}, 'macos-x86_64': {}, 'ios-arm64': {}, 'ios-simulator-arm64': {}},
-            'nativeTargets': {},
-            'correspondingSource': archive,
-            **package_inventory(self.package),
-        }))
+        self.destinations = {key: {'target': target, 'minimumOS': minimum, 'sdkVersion': '27.2',
+                                   'prefixManifestSHA256': 'a' * 64}
+                             for key, (_, target, minimum) in apple_release.DESTINATIONS.items()}
+        self.source = archive
+        write_inventory(self.package)
+        self.write_sbom()
+
+    def write_sbom(self):
+        write_sbom(self.package, read_sdk_version(self.root), self.source['revision'], self.source,
+                   self.destinations, {})
 
     def commit_manifest(self):
         manifest = self.root / 'Package.swift'
@@ -103,9 +107,18 @@ class AppleReleaseTests(unittest.TestCase):
         with zipfile.ZipFile(assets / 'KirinoPlayer-v0.1.0.zip') as archive:
             self.assertEqual(archive.read('KirinoPlayer/README.md').decode(), f'sdk v0.1.0\n{source_url}\n')
             self.assertEqual(archive.read('KirinoPlayer/CorrespondingSource.tar.xz'), source.read_bytes())
-            provenance = json.loads(archive.read('KirinoPlayer/Provenance.json'))
-            self.assertEqual(provenance['revision'], state['revision'])
-            self.assertNotEqual(provenance['buildRevision'], provenance['revision'])
+            embedded = archive.read(f'KirinoPlayer/{SBOM}')
+            self.assertEqual(embedded, (assets / 'KirinoPlayer-v0.1.0.spdx.jsonld').read_bytes())
+            published = self.root / '.local/published'
+            published.mkdir()
+            (published / SBOM).write_bytes(embedded)
+            sbom = read_sbom(published)
+            self.assertEqual(sbom.revision, state['revision'])
+            self.assertEqual(sbom.build_revision, self.source['revision'])
+            self.assertEqual(sbom.release_tag, 'v0.1.0')
+            self.assertEqual(sbom.source_sha256, digest(source))
+            self.assertNotEqual(sbom.build_revision, sbom.revision)
+            self.assertIn(binary_sha.encode(), embedded)
         with zipfile.ZipFile(self.binary) as archive:
             link = 'KirinoAppleBridge.xcframework/KirinoAppleBridge.framework/KirinoAppleBridge'
             self.assertTrue(stat.S_ISLNK(archive.getinfo(link).external_attr >> 16))
@@ -125,10 +138,8 @@ class AppleReleaseTests(unittest.TestCase):
         self.assertFalse((self.candidate / 'Assets').exists())
 
     def test_refuses_package_without_simulator(self):
-        record = self.package / 'Provenance.json'
-        provenance = json.loads(record.read_text())
-        del provenance['destinations']['ios-simulator-arm64']
-        record.write_text(json.dumps(provenance))
+        del self.destinations['ios-simulator-arm64']
+        self.write_sbom()
         with self.assertRaisesRegex(ValueError, 'iOS Simulator'):
             apple_release.prepare(self.package, self.candidate)
         self.assertFalse(self.candidate.exists())
@@ -155,6 +166,15 @@ class AppleReleaseTests(unittest.TestCase):
         with zipfile.ZipFile(self.binary, 'a') as archive:
             archive.writestr('unexpected', 'changed release ZIP')
         with self.assertRaisesRegex(ValueError, 'binary ZIP changed'):
+            apple_release.finalize(self.package, self.candidate)
+        self.assertFalse((self.candidate / 'Assets').exists())
+
+    def test_finalize_rejects_replacement_build_sbom(self):
+        apple_release.prepare(self.package, self.candidate)
+        self.commit_manifest()
+        with (self.package / SBOM).open('a') as stream:
+            stream.write(' ')
+        with self.assertRaisesRegex(ValueError, 'differs from the build'):
             apple_release.finalize(self.package, self.candidate)
         self.assertFalse((self.candidate / 'Assets').exists())
 

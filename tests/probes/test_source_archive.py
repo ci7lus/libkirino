@@ -203,7 +203,8 @@ class SourceArchiveTests(unittest.TestCase):
             readme.write_text('# KirinoPlayer\n')
             manifest['files']['packaging/local-package.md'] = {
                 'sha256': hashlib.sha256(readme.read_bytes()).hexdigest(), 'mode': 0o644}
-            for name in ['apple_package.py', 'apple_consumer.py', 'dependencies.py', 'source_archive.py']:
+            for name in ['apple_package.py', 'apple_consumer.py', 'dependencies.py', 'source_archive.py',
+                         'sdk_inventory.py', 'sdk_sbom.py', 'verify_arib_gaiji_table.py']:
                 path = root / 'scripts' / name
                 path.write_text('source input\n')
                 manifest['files']['scripts/' + name] = {'sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'mode': 0o644}

@@ -155,7 +155,6 @@ struct EndpointPhase {
   bool media_ended = false;
   RosterEvidence roster_evidence = RosterEvidence::missing;
   EndpointFailure failure = EndpointFailure::none;
-  std::optional<int64_t> timestamp_offset90k;
   std::array<std::optional<ObservedRange>, 256> observations{};
 
   std::span<const Member> roster() const { return std::span(members).first(member_count); }
@@ -609,7 +608,7 @@ extern "C" KirinoStatus kirino_recording_time_probe(const KirinoSource *source,
     ProbeSource budget(*source, bytes, reads, ms - uint32_t(setup));
     auto callbacks = budget.source();
     auto phase = [&](uint64_t cap, uint64_t read_end, bool stop_at_head, EndpointPhase &endpoint,
-                     uint64_t window_end, std::optional<int64_t> timestamp_offset90k) {
+                     uint64_t window_end) {
       budget.phase_begin = budget.reader.byte_count();
       budget.phase_limit = cap;
       budget.phase_read_end = read_end;
@@ -628,7 +627,10 @@ extern "C" KirinoStatus kirino_recording_time_probe(const KirinoSource *source,
       config.max_prepare_bytes = cap;
       config.max_prepare_milliseconds = ms - uint32_t(elapsed) + 50;
       auto demux = std::make_unique<KirinoDemux>(callbacks, &config);
-      demux->timestamp_offset90k = timestamp_offset90k;
+      // A window starting inside the recording uses raw transport timestamps.
+      // continuing_end aligns each observed track with the head.
+      if (budget.window_begin != 0)
+        demux->timestamp_offset90k = 0;
       demux->timing_inspection = true;
       demux->header_initial_packets = 65536;
       demux->catalog_inspection = false;
@@ -653,7 +655,6 @@ extern "C" KirinoStatus kirino_recording_time_probe(const KirinoSource *source,
       if (demux->header_packets_read >= 65536 && status != KIRINO_END &&
           (status == KIRINO_OK || status == KIRINO_INVALID_DATA))
         status = KIRINO_LIMIT;
-      endpoint.timestamp_offset90k = demux->timestamp_offset90k;
       endpoint.failure = demux->endpoint_failure;
       auto &value = endpoint.time;
       value = demux->recording_time_info();
@@ -701,9 +702,9 @@ extern "C" KirinoStatus kirino_recording_time_probe(const KirinoSource *source,
     auto &head = head_phase.time;
     const bool small = source_info.length <= KIRINO_RECORDING_COMPLETE_BYTES;
     const auto head_cap = small ? bytes : std::max<uint64_t>(1, bytes / 2);
-    auto status = phase(
-        head_cap, small ? reads : std::max<uint64_t>(1, reads / 2), !small, head_phase,
-        std::min<uint64_t>(source_info.length, KIRINO_RECORDING_ENDPOINT_BYTES), std::nullopt);
+    auto status =
+        phase(head_cap, small ? reads : std::max<uint64_t>(1, reads / 2), !small, head_phase,
+              std::min<uint64_t>(source_info.length, KIRINO_RECORDING_ENDPOINT_BYTES));
     *out = head;
     bool endpoints = false;
     bool tail_missing_timestamps = false;
@@ -734,8 +735,8 @@ extern "C" KirinoStatus kirino_recording_time_probe(const KirinoSource *source,
         }
         budget.cursor = offset;
         tail_phase = {};
-        status = phase(bytes - budget.reader.byte_count(), reads, false, tail_phase,
-                       source_info.length, head_phase.timestamp_offset90k);
+        status =
+            phase(bytes - budget.reader.byte_count(), reads, false, tail_phase, source_info.length);
         const auto &tail = tail_phase.time;
         const auto source_status = budget.reader.status();
         if (source_status != KIRINO_OK && source_status != KIRINO_END) {

@@ -566,6 +566,45 @@ static void secondary_audio_changes_preserve_estimated_duration() {
   }
 }
 
+static void tail_starting_with_shifted_secondary_audio_preserves_duration() {
+  auto data = changing_audio(true, true);
+  CHECK_GT(data.size(), size_t(KIRINO_RECORDING_INITIAL_TAIL_BYTES));
+  const auto tail = ((data.size() - KIRINO_RECORDING_INITIAL_TAIL_BYTES + 187) / 188) * 188;
+  si_test::Input prefix;
+  prefix.add(0, fixture::section(0, 1, 0, {0, 1, 0xf0, 0}));
+  prefix.add(0x1000, fixture::pmt_tracks(
+                         1, 0x100, 1, {{0x02, 0x100, {}}, {0x0f, 0x101, {}}, {0x0f, 0x102, {}}}));
+  // Start the tail probe with tables and one complete secondary audio PES.
+  size_t next_pes = tail;
+  bool started = false;
+  for (size_t n = tail; n + 188 <= data.size(); n += 188) {
+    const auto pid = ((data[n + 1] & 31) << 8) | data[n + 2];
+    if (pid != 0x102)
+      continue;
+    if (data[n + 1] & 0x40) {
+      if (started) {
+        next_pes = n;
+        break;
+      }
+      started = true;
+    }
+    if (started)
+      prefix.bytes.insert(prefix.bytes.end(), data.begin() + n, data.begin() + n + 188);
+  }
+  CHECK_LE(prefix.bytes.size(), next_pes - tail);
+  std::copy(prefix.bytes.begin(), prefix.bytes.end(), data.begin() + tail);
+  const auto padding = si_test::packet(0x1fff, 0, false, {});
+  for (size_t n = tail + prefix.bytes.size(); n < next_pes; n += 188)
+    std::copy(padding.begin(), padding.end(), data.begin() + n);
+
+  const auto result = probe_bytes(std::move(data));
+  CHECK_EQ(result.confidence, KIRINO_DURATION_ESTIMATED);
+  CHECK(result.known_seek_range);
+  CHECK(result.duration.valid);
+  const auto seconds = double(result.duration.value) / result.duration.timescale;
+  CHECK(seconds > 19.8 && seconds < 20.2);
+}
+
 static void tail_pmt_before_pat_needs_no_playback_catalog() {
   auto data = bytes("duration-vbr.ts");
   const auto tail = ((data.size() - 256 * 1024 + 187) / 188) * 188;
@@ -943,6 +982,30 @@ static void shift_timestamps(fixture::Bytes &data, uint64_t ticks) {
   }
 }
 
+static void probes_preserve_duration_near_pts_wrap() {
+  struct Case {
+    const char *fixture;
+    uint64_t ticks_before_wrap;
+    KirinoDurationConfidence confidence;
+    int64_t duration_us;
+  };
+
+  const Case cases[] = {
+      {"steady.ts", 2'000, KIRINO_DURATION_CONFIRMED, 4'032'000},
+      {"duration-vbr.ts", 2'000, KIRINO_DURATION_ESTIMATED, 20'032'000},
+      {"duration-vbr.ts", 19 * 90'000, KIRINO_DURATION_ESTIMATED, 20'032'000},
+      {"duration-vbr.ts", 30 * 90'000, KIRINO_DURATION_ESTIMATED, 20'032'000},
+  };
+  for (const auto &test : cases) {
+    auto data = bytes(test.fixture);
+    shift_timestamps(data, (UINT64_C(1) << 33) - test.ticks_before_wrap);
+    const auto result = probe_bytes(std::move(data));
+    CHECK_EQ(result.confidence, test.confidence);
+    CHECK(result.duration.valid);
+    CHECK_LE(std::llabs(result.duration.value - test.duration_us), 100'000);
+  }
+}
+
 static void disjoint_endpoints_reject_a_monotonic_earlier_tail(bool descriptor_conflict = false) {
   auto head = bytes("steady.ts");
   auto tail = head;
@@ -1248,6 +1311,7 @@ int main() {
     declared_unobserved_media_does_not_confirm_complete_time();
     endpoints_are_estimated_for_vbr();
     secondary_audio_changes_preserve_estimated_duration();
+    tail_starting_with_shifted_secondary_audio_preserves_duration();
     tail_pmt_before_pat_needs_no_playback_catalog();
     sparse_tail_tables_need_the_larger_bounded_window();
     dense_tail_reaches_parsed_eof_with_all_packet_framings();
@@ -1258,6 +1322,7 @@ int main() {
     complete_roster_requires_one_observed_survivor();
     incompatible_or_unobserved_endpoints_stay_unknown();
     continuing_member_regression_is_not_hidden_by_other_tracks();
+    probes_preserve_duration_near_pts_wrap();
     endpoints_spanning_a_wrap_keep_their_duration();
     disjoint_endpoints_reject_a_monotonic_earlier_tail();
     disjoint_endpoints_reject_a_monotonic_earlier_tail(true);

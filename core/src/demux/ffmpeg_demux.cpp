@@ -367,8 +367,13 @@ KirinoStatus KirinoDemux::initialize(std::optional<kirino::demux::TsHevcProbeTar
   format->skip_estimate_duration_from_pts = 1;
   // Timing inspection consumes PES timestamps without waiting for codec guesses
   // on PIDs encountered before their PAT/PMT in an endpoint window.
-  if (timing_inspection)
+  if (timing_inspection) {
     format->max_probe_packets = 1;
+    // The tail probe preselects an offset. Its first packet may belong to a
+    // late track with an unrelated timestamp.
+    if (timestamp_offset90k)
+      format->correct_ts_overflow = 0;
+  }
   auto result = avformat_open_input(&format, nullptr, av_find_input_format("mpegts"), nullptr);
   if (result < 0)
     return io.status() == KIRINO_END ? KIRINO_END : error(result);

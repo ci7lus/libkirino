@@ -63,7 +63,7 @@ jobs:
           python3 -m venv .local/tools/ci-lint
           .local/tools/ci-lint/bin/python -m pip install 'clang-tidy==21.1.6'
           swift build --package-path apple --scratch-path .local/build/clang-tidy-bridge \
-            --build-system native --print-manifest-job-graph > /dev/null
+            --build-system native --disable-index-store --print-manifest-job-graph > /dev/null
           SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
           export SDKROOT
           python3 scripts/clang_tidy.py --clang-tidy .local/tools/ci-lint/bin/clang-tidy \

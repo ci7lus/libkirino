@@ -95,7 +95,7 @@ clang-tidy 21.1.6には上記の手順で用意したmacOS用の依存ライブ�
 
 ```sh
 swift build --package-path apple --scratch-path .local/build/clang-tidy-bridge \
-  --build-system native --print-manifest-job-graph > /dev/null
+  --build-system native --disable-index-store --print-manifest-job-graph > /dev/null
 SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" \
   python3 scripts/clang_tidy.py --clang-tidy .local/tools/ci-lint/bin/clang-tidy \
     --swift-manifest .local/build/clang-tidy-bridge/debug.yaml \

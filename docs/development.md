@@ -36,6 +36,8 @@ Apple SiliconのMacでは次のコマンドで、依存の準備、入力の生�
 python3 scripts/check_public.py
 ```
 
+GitHub Actionsでも`macos-latest`の既定のXcodeで同じコマンドを実行し、`xcodebuild -version`と`swift --version`の結果をログに記録します。  
+試験が失敗すると、失敗したコマンドのログ全文を表示します。生成された試験ログとCTestのXMLは、ワークフローの実行画面から`public-test-reports`としてダウンロードできます。  
 このコマンドはCTestの`acceptance`ラベルを除外します。実録画、GPU、実表示・実音、iOS実機が必要な試験は、それぞれ必要な入力やデバイスを用意して実行してください。  
 個別に実行する場合は、macOS用の依存とコアを先にビルドします。下記はApple Silicon向けです。
 
@@ -78,16 +80,27 @@ swift test --package-path apple --scratch-path .local/build/apple
 
 ## 静的解析
 
-C、C++、Objective-C、Objective-C++の解析にはclang-tidy 21.1.6と、上記のCMake設定で生成する`compile_commands.json`を使います。
+[GitHub ActionsのCI](../.github/workflows/ci.yml)はビルドと並行してGit管理下のファイルの書式を検査し、違反があれば失敗します。C、C++、Objective-C、Objective-C++のソースとヘッダーにはclang-format 21.1.6を、SwiftにはXcode付属のswift-formatを使います。`.clang-format-ignore`に指定した生成済みの外字表は検査対象外です。
 
 ```sh
-python3 -m venv .local/tools/clang-tidy-21.1.6
-.local/tools/clang-tidy-21.1.6/bin/python -m pip install 'clang-tidy==21.1.6'
-python3 scripts/clang_tidy.py -p .local/build/core \
-  --clang-tidy .local/tools/clang-tidy-21.1.6/bin/clang-tidy
+python3 -m venv .local/tools/ci-lint
+.local/tools/ci-lint/bin/python -m pip install 'clang-format==21.1.6' 'clang-tidy==21.1.6'
+git ls-files -z -- '*.c' '*.cpp' '*.h' '*.hpp' '*.m' '*.mm' |
+  xargs -0 .local/tools/ci-lint/bin/clang-format --dry-run --Werror
+git ls-files -z -- '*.swift' |
+  xargs -0 xcrun swift-format lint --strict --parallel --configuration .swift-format
 ```
 
-単独ビルドするプローブを含めるには`--probe-prefix .local/prefix/video-owned/macos-arm64`を追加します。
+clang-tidy 21.1.6には上記の手順で用意したmacOS用の依存ライブラリとCMakeの`compile_commands.json`が必要です。CIではSwiftPMのビルド計画から`KirinoAppleBridge`のコンパイル条件を取得し、単独でビルドするプローブも解析します。
+
+```sh
+swift build --package-path apple --scratch-path .local/build/clang-tidy-bridge \
+  --build-system native --print-manifest-job-graph > /dev/null
+SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" \
+  python3 scripts/clang_tidy.py --clang-tidy .local/tools/ci-lint/bin/clang-tidy \
+    --swift-manifest .local/build/clang-tidy-bridge/debug.yaml \
+    --probe-prefix .local/prefix/video-owned/macos-arm64
+```
 
 ## Finderで録画を開く
 

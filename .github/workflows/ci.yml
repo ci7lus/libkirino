@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  format:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: clang-format
+        shell: bash
+        run: |
+          python3 -m venv .local/tools/ci-lint
+          .local/tools/ci-lint/bin/python -m pip install 'clang-format==21.1.6'
+          git ls-files -z -- '*.c' '*.cpp' '*.h' '*.hpp' '*.m' '*.mm' |
+            xargs -0 .local/tools/ci-lint/bin/clang-format --dry-run --Werror
+      - name: swift-format
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          xcrun swift-format --version
+          git ls-files -z -- '*.swift' |
+            xargs -0 xcrun swift-format lint --strict --parallel --configuration .swift-format
+
+  ci:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install build and fixture tools
+        run: |
+          xcodebuild -version
+          swift --version
+          brew install cmake ninja ffmpeg python@3.13
+          echo "$(brew --prefix python@3.13)/libexec/bin" >> "$GITHUB_PATH"
+          xcrun --sdk macosx metal -v || xcodebuild -downloadComponent MetalToolchain
+      - name: Build and test with generated inputs
+        env:
+          CMAKE_EXPORT_COMPILE_COMMANDS: "ON"
+        run: python3 scripts/check_public.py
+      - name: Preserve test reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: public-test-reports
+          path: .local/reports/public-tests/
+          if-no-files-found: ignore
+      - name: clang-tidy
+        if: ${{ !cancelled() && (success() || hashFiles('.local/build/core/compile_commands.json') != '') }}
+        run: |
+          python3 -m venv .local/tools/ci-lint
+          .local/tools/ci-lint/bin/python -m pip install 'clang-tidy==21.1.6'
+          swift build --package-path apple --scratch-path .local/build/clang-tidy-bridge \
+            --build-system native --print-manifest-job-graph > /dev/null
+          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          export SDKROOT
+          python3 scripts/clang_tidy.py --clang-tidy .local/tools/ci-lint/bin/clang-tidy \
+            --swift-manifest .local/build/clang-tidy-bridge/debug.yaml \
+            --probe-prefix .local/prefix/video-owned/macos-arm64

@@ -22,14 +22,21 @@ final class CommercialProbeReaderTests: XCTestCase {
     KirinoStatus, Data
   ) {
     await withCheckedContinuation { continuation in
-      DispatchQueue.global(qos: .userInitiated).async {
-        var bytes = [UInt8](repeating: 0, count: 16)
-        var received = 0
-        let status = bytes.withUnsafeMutableBufferPointer {
-          reader.read(offset: offset, count: $0.count, out: $0.baseAddress!, received: &received)
-        }
-        continuation.resume(returning: (status, Data(bytes.prefix(received))))
+      read(reader, offset: offset) { continuation.resume(returning: ($0, $1)) }
+    }
+  }
+
+  private static func read(
+    _ reader: CommercialProbeReader, offset: UInt64 = 0,
+    completion: @escaping @Sendable (KirinoStatus, Data) -> Void
+  ) {
+    DispatchQueue.global(qos: .userInitiated).async {
+      var bytes = [UInt8](repeating: 0, count: 16)
+      var received = 0
+      let status = bytes.withUnsafeMutableBufferPointer {
+        reader.read(offset: offset, count: $0.count, out: $0.baseAddress!, received: &received)
       }
+      completion(status, Data(bytes.prefix(received)))
     }
   }
 
@@ -69,8 +76,7 @@ final class CommercialProbeReaderTests: XCTestCase {
     }
     let reader = try XCTUnwrap(CommercialProbeReader(source: .http(request), length: 64))
     defer { reader.close() }
-    let task = Task {
-      let (status, _) = await Self.read(reader)
+    Self.read(reader) { status, _ in
       XCTAssertEqual(status, KIRINO_CANCELLED)
       finished.fulfill()
     }
@@ -79,7 +85,6 @@ final class CommercialProbeReaderTests: XCTestCase {
     await fulfillment(of: [finished], timeout: 2)
     gate.continuation.yield(())
     await fulfillment(of: [refreshed], timeout: 5)
-    await task.value
     XCTAssertTrue(server.requests.isEmpty)
   }
 }

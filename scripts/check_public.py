@@ -16,7 +16,7 @@ from apple_consumer import verify_prefix
 ROOT = Path(__file__).resolve().parents[1]
 ACCEPTANCE = '^acceptance$'
 SWIFT_SUITES = (
-    'HTTPInputTests', 'InformationTests', 'InputTests', 'PlaybackControlsTests',
+    'CommercialProbeReaderTests', 'HTTPInputTests', 'InformationTests', 'InputTests', 'PlaybackControlsTests',
     'PlaybackDiagnosticTests', 'PublicDVRConsumerTests',
 )
 
@@ -30,7 +30,7 @@ def run(command, log, env=None):
 
 def require(command, log, env=None):
     if run(command, log, env):
-        print(log.read_text(errors='replace')[-8000:], file=sys.stderr)
+        print(log.read_text(errors='replace'), end='', file=sys.stderr)
         raise RuntimeError(f'command failed: {log}')
 
 
@@ -72,7 +72,7 @@ def native(build, report, jobs):
     if excluded:
         print(f'{build.name} acceptance only: {", ".join(sorted(excluded))}')
     if status != 0 or skipped or failed or not passed or {c.get('name') for c in cases} != selected:
-        print(log.read_text(errors='replace')[-8000:], file=sys.stderr)
+        print(log.read_text(errors='replace'), end='', file=sys.stderr)
         return False
     return True
 
@@ -100,7 +100,7 @@ def swift(build, report, prefix, jobs):
     if missing:
         print(f'swift suites with no executed tests: {", ".join(sorted(missing))}', file=sys.stderr)
     if status != 0 or skipped or failed or not total or missing or 'SWIFT TASK CONTINUATION MISUSE:' in output:
-        print(output[-8000:], file=sys.stderr)
+        print(output, end='', file=sys.stderr)
         return False
     return True
 

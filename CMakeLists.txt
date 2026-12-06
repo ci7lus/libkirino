@@ -829,6 +829,7 @@ if(BUILD_TESTING)
   add_test(NAME input COMMAND input_tests)
   set_tests_properties(input PROPERTIES TIMEOUT 15)
   add_test(NAME probe_driver COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/probes/test_check_driver.py")
+  add_test(NAME public_test_driver COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/probes/test_check_public.py")
   add_test(NAME probe_decode COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/check.py" probe --case decode --build-dir "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(decode mmt_decode probe_decode tlv_dvr_local tlv_dvr_first_access_local
     tlv_dvr_first_access_trimmed_local tlv_recording_local

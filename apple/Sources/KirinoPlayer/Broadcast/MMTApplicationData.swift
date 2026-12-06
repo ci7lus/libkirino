@@ -373,6 +373,10 @@ final class MMTApplicationReception: AsyncSequence, @unchecked Sendable {
     private var updates: AsyncStream<Void>.Iterator?
     private var cursor: KirinoMMTApplicationCursor?
 
+    init(observation: MMTApplicationReception) {
+      self.observation = observation
+    }
+
     public mutating func next() async throws -> Element? {
       if updates == nil {
         let subscription = try observation.subscribe()

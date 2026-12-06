@@ -315,7 +315,7 @@ public final class MMTApplicationPresentationObservation: AsyncSequence, @unchec
   }
   func endPresentation() {
     let epoch = lifetime.presentationEpoch
-    let transition = receptionLock.withLock { transition }
+    let transition = receptionLock.withLock { self.transition }
     Task { [coordinator] in
       await transition?.value
       await coordinator.endPresentation(expectedEpoch: epoch)

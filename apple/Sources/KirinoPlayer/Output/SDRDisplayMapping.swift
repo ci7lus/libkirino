@@ -150,7 +150,7 @@ final class SDRDisplayConverter: @unchecked Sendable {
     -> CMSampleBuffer
   {
     let description = try lock.withLock { () throws -> CMVideoFormatDescription in
-      if let description,
+      if let description = self.description,
         CMVideoFormatDescriptionMatchesImageBuffer(description, imageBuffer: pixel)
       {
         return description
@@ -161,7 +161,7 @@ final class SDRDisplayConverter: @unchecked Sendable {
           allocator: nil, imageBuffer: pixel, formatDescriptionOut: &made) == noErr,
         let made
       else { throw Failure.unavailable(.gpuFailure) }
-      description = made
+      self.description = made
       return made
     }
     var timing = CMSampleTimingInfo()

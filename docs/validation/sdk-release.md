@@ -8,6 +8,16 @@ Xcodeで`https://github.com/ci7lus/libkirino.git`をパッケージ依存関係�
 手動で導入する場合は、同じリリースから`KirinoPlayer-<タグ>.zip`と`SHA256SUMS`を取得します。`shasum -a 256`でZIPのSHA-256を求め、対応する行と照合してください。ZIPを展開し、`KirinoPlayer`ディレクトリをXcodeのローカルパッケージとして追加します。  
 SDKに同梱する`CorrespondingSource.tar.xz`は、リリースの`KirinoPlayer-<タグ>-Source.tar.xz`からも取得できます。展開した`libkirino-source/packaging/REBUILD.md`に、SDKの再ビルド手順と、変更した依存ライブラリをアプリに組み込む方法があります。
 
+## GitHub Actionsで公開する
+
+PRを自動作成するには、リポジトリの**Settings → Actions → General**で**Allow GitHub Actions to create and approve pull requests**を有効にします。
+
+1. `SDKVersion.json`のバージョンとビルド番号を確認し、`main`で`release_prepare`を実行します。ワークフローはSDKをビルドして配布候補を保存し、ルートの`Package.swift`を更新するPRを作成します。PR本文でビルド元のコミットと配布候補を確認できます。
+2. PRでCIの実行承認を求められたら、書き込み権限を持つ人が**Approve workflows to run**を選びます。PRの差分とCIの結果を確認し、`main`にマージします。
+3. `main`で`release_finalize`を実行するときは、`pull_request`にマージしたPRの番号を入力します。ワークフローはSDKの部品表にあるビルド元のコミットを準備時のコミットと照合し、各XCFrameworkのZIPをマージ後の`Package.swift`にあるチェックサムと照合します。配布ファイルをGitHub Releaseの下書きに添付してから公開します。
+
+配布候補の保存期限が過ぎた場合や、ビルド元とマージ結果の間でルートの`Package.swift`以外に差分がある場合は、最新の`main`で準備からやり直してください。
+
 ## 配布ファイルを作成する
 
 リリース担当者は、ビルド前に`SDKVersion.json`のバージョンとビルド番号を設定します。タグはバージョンの先頭に`v`を付けたものです。配布済みの成果物を変更するときは新しいバージョンを使います。

@@ -1,0 +1,86 @@
+name: Prepare release
+
+on: workflow_dispatch
+
+permissions:
+  contents: write
+  pull-requests: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: ビルド元がmainであることを確認する
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::配布準備はmainブランチで実行してください。"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: SDKのビルド環境を用意する
+        run: |
+          xcodebuild -version
+          brew install cmake ninja python@3.13
+          echo "$(brew --prefix python@3.13)/libexec/bin" >> "$GITHUB_PATH"
+          xcrun --sdk macosx metal -v || xcodebuild -downloadComponent MetalToolchain
+
+      - name: SDKとSwiftPMの配布候補を生成する
+        run: |
+          ./scripts/build_package.sh
+          python3 scripts/apple_release.py prepare --candidate .local/release-candidate
+
+      - name: SDKと依存ソースをtarにまとめる
+        id: archive
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-candidate"
+          COPYFILE_DISABLE=1 tar -cf "$RUNNER_TEMP/release-candidate/sdk-candidate.tar" \
+            -C .local cache packages/KirinoPlayer release-candidate
+
+      - name: 配布候補を保管する
+        id: candidate
+        uses: actions/upload-artifact@v7
+        with:
+          name: kirino-sdk-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-candidate/sdk-candidate.tar
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Package.swiftの更新PRを作る
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.candidate.outputs.artifact-id }}
+          ARTIFACT_URL: ${{ steps.candidate.outputs.artifact-url }}
+        run: |
+          tag=$(jq -er '"v" + .version' SDKVersion.json)
+          branch="chore/release-$tag-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          title="chore(release): ${tag}の配布用マニフェストを更新する"
+
+          cp .local/release-candidate/Package.swift Package.swift
+          git add -- Package.swift
+          git -c 'user.name=github-actions[bot]' \
+            -c 'user.email=41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "$title"
+
+          {
+            printf '%s のSwiftPMマニフェストを更新します。\n\n' "$tag"
+            printf -- '- ビルド元のコミット %s\n' "$GITHUB_SHA"
+            printf -- '- [準備ワークフロー %s（%s回目）](%s/%s/actions/runs/%s)\n' \
+              "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            printf -- '- [配布候補 %s](%s)\n' "$ARTIFACT_ID" "$ARTIFACT_URL"
+            printf '\n<!-- kirino-sdk-candidate: %s %s %s %s -->\n' \
+              "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$ARTIFACT_ID"
+          } > "$RUNNER_TEMP/release-pr.md"
+
+          gh auth setup-git --hostname github.com
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+            --title "$title" --body-file "$RUNNER_TEMP/release-pr.md"

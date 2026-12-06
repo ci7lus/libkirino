@@ -124,10 +124,12 @@ def without_manifest(files):
     return {path: entry for path, entry in files.items() if path != MANIFEST}
 
 
-def finalize(package, candidate):
+def finalize(package, candidate, *, expected_build_revision=None):
     state = clean_snapshot()
     version = read_sdk_version(ROOT)
     sbom, built_from = built_package(package, version)
+    if expected_build_revision is not None and sbom.build_revision != expected_build_revision:
+        raise ValueError('SDK SBOM build revision does not match the expected build revision')
     prepared = json.loads((candidate / 'Prepared.json').read_text())
     if prepared['buildSbomSHA256'] != sbom.document_sha256:
         raise ValueError('SDK package differs from the build used to prepare the manifest')
@@ -178,16 +180,23 @@ def finalize(package, candidate):
     print(f'FINALIZED {version.tag} from {state["revision"]}: {len(assets)} assets and SHA256SUMS')
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=['prepare', 'finalize'])
     parser.add_argument('--package', type=Path, default=ROOT / '.local/packages/KirinoPlayer')
     parser.add_argument('--candidate', type=Path, help='defaults to .local/releases/<SDK tag>')
-    args = parser.parse_args()
+    parser.add_argument('--expected-build-revision', help='require this SDK build commit when finalizing')
+    args = parser.parse_args(argv)
+    if args.command == 'prepare' and args.expected_build_revision is not None:
+        parser.error('--expected-build-revision requires finalize')
     try:
         candidate = args.candidate or ROOT / '.local/releases' / read_sdk_version(ROOT).tag
-        command = prepare if args.command == 'prepare' else finalize
-        command(args.package.resolve(), candidate.parent.resolve() / candidate.name)
+        package = args.package.resolve()
+        candidate = candidate.parent.resolve() / candidate.name
+        if args.command == 'prepare':
+            prepare(package, candidate)
+        else:
+            finalize(package, candidate, expected_build_revision=args.expected_build_revision)
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as error:
         print(f'FAIL release: {error}', file=sys.stderr)
         return 1

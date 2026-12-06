@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
+import io
 import json
 from pathlib import Path
 import stat
@@ -92,7 +93,7 @@ class AppleReleaseTests(unittest.TestCase):
         self.assertIn('https://github.com/ci7lus/libkirino/releases/download/v0.1.0/'
                       'KirinoAppleBridge.xcframework.zip', manifest.read_text())
         self.assertIn(f'checksum: "{binary_sha}"', manifest.read_text())
-        apple_release.finalize(self.package, self.candidate)
+        apple_release.finalize(self.package, self.candidate, expected_build_revision=self.source['revision'])
         assets = self.candidate / 'Assets'
         self.assertEqual(digest(assets / self.binary.name), binary_sha)
         subprocess.run(['shasum', '-a', '256', '-c', 'SHA256SUMS'], cwd=assets,
@@ -167,6 +168,18 @@ class AppleReleaseTests(unittest.TestCase):
             archive.writestr('unexpected', 'changed release ZIP')
         with self.assertRaisesRegex(ValueError, 'binary ZIP changed'):
             apple_release.finalize(self.package, self.candidate)
+        self.assertFalse((self.candidate / 'Assets').exists())
+
+    def test_finalize_rejects_release_commit_as_expected_build_revision(self):
+        apple_release.prepare(self.package, self.candidate)
+        self.commit_manifest()
+        release_revision = source_archive.snapshot(self.root)['revision']
+        with patch.object(sys, 'stderr', new_callable=io.StringIO) as errors:
+            status = apple_release.main(['finalize', '--package', str(self.package),
+                                         '--candidate', str(self.candidate),
+                                         '--expected-build-revision', release_revision])
+        self.assertEqual(status, 1)
+        self.assertIn('expected build revision', errors.getvalue())
         self.assertFalse((self.candidate / 'Assets').exists())
 
     def test_finalize_rejects_replacement_build_sbom(self):

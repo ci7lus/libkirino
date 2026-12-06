@@ -10,6 +10,7 @@
 #include <array>
 #include <future>
 #include <iostream>
+#include <mutex>
 #include <set>
 #include <thread>
 
@@ -657,7 +658,42 @@ static void public_dispatch_rejects_ts_dvr_binding() {
   CHECK(!raw);
 }
 
-static void public_preparation_deadline_includes_classification() {
+static void preparation_budget_includes_classification() {
+  using kirino::demux::remaining_prepare_milliseconds;
+  using namespace std::chrono_literals;
+
+  CHECK_EQ(remaining_prepare_milliseconds(250, 0ms), 250u);
+  CHECK_EQ(remaining_prepare_milliseconds(250, 150ms), 100u);
+  CHECK_EQ(remaining_prepare_milliseconds(250, 249ms), 1u);
+  CHECK(!remaining_prepare_milliseconds(250, 250ms));
+  CHECK(!remaining_prepare_milliseconds(250, 251ms));
+}
+
+static void public_open_passes_remaining_budget_to_mmt() {
+  static constexpr uint32_t classification_ms = 10;
+  input_test::Source state(classified_wire(true));
+  auto source = state.callbacks();
+  source.read = [](void *context, uint8_t *bytes, size_t size) {
+    auto &state = *static_cast<input_test::Source *>(context);
+    if (state.reads.load() == 0)
+      std::this_thread::sleep_for(std::chrono::milliseconds(classification_ms));
+    return state.callbacks().read(context, bytes, size);
+  };
+  KirinoDemuxConfig config{};
+  config.max_prepare_milliseconds = 60000;
+  KirinoDemux *raw = nullptr;
+  const auto start = std::chrono::steady_clock::now();
+  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  CHECK(demux && demux->mmt);
+  const auto remaining = demux->mmt->prepare_milliseconds();
+  CHECK_LE(remaining, config.max_prepare_milliseconds - classification_ms);
+  CHECK_LE(std::chrono::milliseconds(config.max_prepare_milliseconds),
+           std::chrono::milliseconds(remaining) + elapsed);
+}
+
+static void public_preparation_deadline_cancels_read() {
   auto wire = input_test::tlv(3, input_test::compressed(1, 0x60, input_test::signalling(1)));
   input_test::append(
       wire, input_test::tlv(3, input_test::compressed(1, 0x61, input_test::signalling(2))));
@@ -667,24 +703,23 @@ static void public_preparation_deadline_includes_classification() {
   auto source = state.callbacks();
   source.read = [](void *context, uint8_t *bytes, size_t size) {
     auto &state = *static_cast<input_test::Source *>(context);
-    if (!state.reads.load())
-      std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    auto callbacks = state.callbacks();
-    auto result = callbacks.read(context, bytes, size);
+    auto result = state.callbacks().read(context, bytes, size);
     if (result.status == KIRINO_OK)
       state.blocked = true;
     return result;
   };
+  source.cancel = [](void *context) {
+    auto &state = *static_cast<input_test::Source *>(context);
+    std::lock_guard lock(state.mutex);
+    state.callbacks().cancel(context);
+  };
   KirinoDemuxConfig config{};
   config.max_prepare_milliseconds = 250;
   KirinoDemux *raw = nullptr;
-  const auto start = std::chrono::steady_clock::now();
   const auto status = kirino_demux_open(&source, &config, &raw);
-  const auto elapsed = std::chrono::steady_clock::now() - start;
   std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> cleanup(raw, kirino_demux_destroy);
   CHECK_EQ(status, KIRINO_LIMIT);
   CHECK(!raw);
-  CHECK(elapsed < std::chrono::milliseconds(350));
 }
 
 static void complete_bitrate_survives_mmt_end_of_input() {
@@ -754,10 +789,13 @@ static void complete_bitrate_survives_mmt_end_of_input() {
 int main(int argc, char **argv) {
   try {
     if (argc > 1) {
-      if (std::string_view(argv[1]) == "--deadline")
-        public_preparation_deadline_includes_classification();
-      else
+      if (std::string_view(argv[1]) == "--deadline") {
+        preparation_budget_includes_classification();
+        public_open_passes_remaining_budget_to_mmt();
+        public_preparation_deadline_cancels_read();
+      } else {
         public_dispatch_rejects_ts_dvr_binding();
+      }
       return 0;
     }
     complete_bitrate_survives_mmt_end_of_input();

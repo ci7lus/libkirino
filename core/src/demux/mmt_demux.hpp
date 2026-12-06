@@ -18,6 +18,7 @@ public:
            timing::TrackBitrates * = nullptr);
   ~MMTDemux();
   KirinoStatus initialize();
+  uint32_t prepare_milliseconds() const noexcept;
   KirinoStatus next(KirinoPacket **, uint32_t milliseconds = 0);
   void cancel() noexcept;
   void suspend_deadline(bool);

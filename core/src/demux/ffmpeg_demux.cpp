@@ -262,13 +262,12 @@ KirinoStatus KirinoDemux::initialize(std::optional<kirino::demux::TsHevcProbeTar
     if (dvr_binding && (dvr_binding->transport != KIRINO_DVR_TRANSPORT_TLV ||
                         start_offset != dvr_binding->bootstrap_begin))
       return KIRINO_UNSUPPORTED;
-    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::steady_clock::now() - started)
-                             .count();
-    if (elapsed >= config.max_prepare_milliseconds)
+    const auto milliseconds = kirino::demux::remaining_prepare_milliseconds(
+        config.max_prepare_milliseconds, std::chrono::steady_clock::now() - started);
+    if (!milliseconds)
       return KIRINO_LIMIT;
     auto remaining = config;
-    remaining.max_prepare_milliseconds -= static_cast<uint32_t>(elapsed);
+    remaining.max_prepare_milliseconds = *milliseconds;
     remaining.dvr_clock = dvr_binding ? &*dvr_binding : nullptr;
     auto retention = share_analysis_budget && catalog_budget ? catalog_budget->retained : nullptr;
     mmt = std::make_unique<kirino::demux::MMTDemux>(
@@ -317,13 +316,11 @@ KirinoStatus KirinoDemux::initialize(std::optional<kirino::demux::TsHevcProbeTar
     return KIRINO_INVALID_DATA;
   io.attach(kirino_input_source(input.get()), analysis.get(), start_offset, share_analysis_budget,
             config.selection);
-  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                           std::chrono::steady_clock::now() - started)
-                           .count();
-  if (elapsed >= config.max_prepare_milliseconds)
+  const auto milliseconds = kirino::demux::remaining_prepare_milliseconds(
+      config.max_prepare_milliseconds, std::chrono::steady_clock::now() - started);
+  if (!milliseconds)
     return KIRINO_LIMIT;
-  Operation operation(io, config.max_prepare_bytes,
-                      config.max_prepare_milliseconds - uint32_t(elapsed));
+  Operation operation(io, config.max_prepare_bytes, *milliseconds);
   auto *buffer = static_cast<unsigned char *>(av_malloc(32768));
   if (!buffer)
     return KIRINO_NO_MEMORY;

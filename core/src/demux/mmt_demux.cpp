@@ -405,6 +405,10 @@ MMTDemux::MMTDemux(KirinoInput &input, const KirinoDemuxConfig &config, mmt::Bud
 
 MMTDemux::~MMTDemux() = default;
 
+uint32_t MMTDemux::prepare_milliseconds() const noexcept {
+  return impl_->config.max_prepare_milliseconds;
+}
+
 KirinoStatus MMTDemux::initialize() {
   return impl_->operation(true, [&] {
     if (impl_->parser)

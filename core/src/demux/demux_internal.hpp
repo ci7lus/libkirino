@@ -37,6 +37,14 @@ KirinoStatus open_ts_window(KirinoInput &, const KirinoDemuxConfig &, TsHevcProb
 inline constexpr uint64_t default_prepare_bytes = 16 * 1024 * 1024;
 inline constexpr uint32_t default_prepare_milliseconds = 5000;
 
+inline constexpr std::optional<uint32_t>
+remaining_prepare_milliseconds(uint32_t limit, std::chrono::steady_clock::duration elapsed) {
+  const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+  if (spent >= limit)
+    return std::nullopt;
+  return limit - static_cast<uint32_t>(spent);
+}
+
 inline uint64_t byte_seek_preroll(uint64_t recovery_bytes) {
   return std::min<uint64_t>(4 * 1024 * 1024, recovery_bytes / 2);
 }

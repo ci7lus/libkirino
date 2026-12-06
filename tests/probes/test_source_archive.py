@@ -20,7 +20,8 @@ class SourceArchiveTests(unittest.TestCase):
         (root / 'value.cpp').write_text('int value() { return 42; }\n')
         upstream = root / 'cache/ffmpeg-test.tar.xz'
         upstream.write_bytes(b'pinned upstream archive')
-        lock = {'dependencies': {'ffmpeg': {'version': 'test',
+        lock = {'dependencies': {'ffmpeg': {'version': 'test', 'revision': 'b' * 40,
+                'url': 'https://example.org/ffmpeg-test.tar.xz', 'license': 'LGPL-2.1-or-later',
                 'sha256': hashlib.sha256(upstream.read_bytes()).hexdigest(), 'patches': []}}}
         (root / 'dependencies/lock.json').write_text(json.dumps(lock))
         files = {name: {'sha256': hashlib.sha256((root / name).read_bytes()).hexdigest(), 'mode': 0o644}
@@ -216,8 +217,12 @@ class SourceArchiveTests(unittest.TestCase):
             lock = json.loads((root / 'dependencies/lock.json').read_text())
             (prefix / 'manifest.json').write_text(json.dumps({
                 'identity': {'destination': 'macos-arm64', 'lock': lock}, 'files': []}))
-            def stop_build(*args):
+            (root / 'value.cpp').write_text('int value() { return 43; }\n')
+            def stop_build(*args, sbom):
                 self.assertTrue((root / '.local/cache/ffmpeg-test.tar.xz').is_file(), 'Retrieve corresponding sources before native build')
+                source = next(node for node in json.loads(sbom)['@graph']
+                              if node.get('name') == 'libkirino build source revision')
+                self.assertTrue(source['software_packageVersion'].startswith(manifest['revision'] + '-dirty.'))
                 raise BuildReached()
             args = argparse.Namespace(prefix=[f'macos-arm64={prefix}'], output=root / 'package',
                                       build_root=root / 'build', jobs=1)

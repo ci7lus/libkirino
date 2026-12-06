@@ -83,36 +83,19 @@ class _Graph:
         self.relationship('hasDeclaredLicense', element, [license_id])
 
 
-def write_sbom(package, version, build_revision, source, destinations, native_targets, *, checksums=None):
-    package = Path(package)
-    if type(source['dirty']) is not bool:
-        raise ValueError('source dirty state must be boolean')
-    if BRIDGE in native_targets:
-        raise ValueError('bridge must not be listed as a native target')
-    if (Path(source['path']).name != source['path'] or
-            (checksums is None and source['path'] != SOURCE_ARCHIVE) or
-            digest(package / SOURCE_ARCHIVE) != source['sha256']):
-        raise ValueError('corresponding source archive checksum mismatch')
-    if checksums is not None and (source['dirty'] or set(checksums) != {BRIDGE, *native_targets}):
-        raise ValueError('release requires clean source and complete framework checksums')
+def _new_graph():
     graph = _Graph()
+    agent = graph.add('agent', 'Organization', 'libkirino SDK build')
+    graph.nodes.insert(0, {'type': 'CreationInfo', '@id': '_:creationInfo', 'specVersion': '3.0.1',
+                          'created': datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z'),
+                          'createdBy': [agent]})
+    return graph, agent
+
+
+def _dependencies(graph, lock_path, source_revision, source_node, solar_path):
     nodes, add = graph.nodes, graph.add
     relationship, file, license_for = graph.relationship, graph.file, graph.license_for
-
-    agent = add('agent', 'Organization', 'libkirino SDK build')
-    nodes.insert(0, {'type': 'CreationInfo', '@id': '_:creationInfo', 'specVersion': '3.0.1',
-                     'created': datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z'),
-                     'createdBy': [agent]})
-    product = add('sdk', 'software_Package', 'KirinoPlayer', software_packageVersion=version.version)
-    license_for(product, 'MPL-2.0')
-    source_node = file('source', SOURCE_ARCHIVE, source['sha256'])
-    source_revision = add('source-revision', 'software_Package', 'libkirino corresponding source revision',
-                          software_packageVersion=source['revision'], software_downloadLocation=f'{REPOSITORY}/tree/{source["revision"]}')
-    build_source = add('build-revision', 'software_Package', 'libkirino build source revision',
-                       software_packageVersion=build_revision, software_downloadLocation=f'{REPOSITORY}/tree/{build_revision}')
-    relationship('contains', source_node, [source_revision])
-    mtree = file('mtree', MTREE, digest(package / MTREE))
-    lock_path = package / 'Provenance/dependencies/lock.json'
+    lock_path = Path(lock_path)
     lock_node = file('lock', 'Provenance/dependencies/lock.json', digest(lock_path))
     lock = json.loads(lock_path.read_text())
     upstream = {}
@@ -129,13 +112,13 @@ def write_sbom(package, version, build_revision, source, destinations, native_ta
                    for index, patch in enumerate(dependency['patches'])]
         relationship('hasPrerequisite', origin, [original, lock_node])
         relationship('patchedBy', origin, patches)
-        relationship('contains', source_node, [archive, *patches])
+        if source_node is not None:
+            relationship('contains', source_node, [archive, *patches])
         upstream[name] = origin
-    solar = sorted(package.glob('Licenses/*/libaribcaption/md5.c'))
     if 'libaribcaption' in upstream:
-        if not solar:
+        if solar_path is None or not solar_path.is_file():
             raise ValueError('missing Solar-MD5 license source')
-        text = solar[0].read_text()
+        text = solar_path.read_text()
         notice = text[:text.index('*/') + 2] if '*/' in text else text
         custom = add('license/Solar-MD5', 'expandedlicensing_CustomLicense', 'LicenseRef-Solar-MD5',
                      simplelicensing_licenseText=notice)
@@ -150,6 +133,68 @@ def write_sbom(package, version, build_revision, source, destinations, native_ta
     license_for(table, 'MIT')
     relationship('hasPrerequisite', table, [arib_source])
     relationship('contains', source_revision, [table])
+    return upstream, lock_node, table
+
+
+def _document_bytes(graph, product, title):
+    nodes = graph.nodes
+    profiles = ['core', 'software', 'simpleLicensing', 'expandedLicensing']
+    if any(node['type'] == 'build_Build' for node in nodes):
+        profiles.insert(2, 'build')
+    bom = graph.add('sbom', 'software_Sbom', 'KirinoPlayer SBOM', rootElement=[product],
+                    element=[node['spdxId'] for node in nodes if 'spdxId' in node],
+                    profileConformance=profiles)
+    graph.relationship('describes', bom, [product])
+    graph.add('document', 'SpdxDocument', title, profileConformance=profiles,
+              rootElement=[bom], element=[node['spdxId'] for node in nodes if 'spdxId' in node])
+    return (json.dumps({'@context': CONTEXT, '@graph': nodes}, indent=2) + '\n').encode('utf-8')
+
+
+def runtime_sbom(version, snapshot, lock_path, solar_path=None):
+    graph, _ = _new_graph()
+    product = graph.add('sdk', 'software_Package', 'KirinoPlayer', software_packageVersion=version.version)
+    graph.license_for(product, 'MPL-2.0')
+    revision = snapshot['revision']
+    if snapshot['dirty']:
+        files = json.dumps(snapshot['files'], sort_keys=True, separators=(',', ':')).encode('utf-8')
+        source = {'software_packageVersion': f'{revision}-dirty.{hashlib.sha256(files).hexdigest()}'}
+    else:
+        source = {'software_packageVersion': revision, 'software_downloadLocation': f'{REPOSITORY}/tree/{revision}'}
+    build_source = graph.add('build-revision', 'software_Package', 'libkirino build source revision', **source)
+    graph.relationship('hasPrerequisite', product, [build_source])
+    upstream, _, table = _dependencies(graph, lock_path, build_source, None, solar_path)
+    graph.relationship('dependsOn', product, [*upstream.values(), table])
+    return _document_bytes(graph, product, 'KirinoPlayer runtime SBOM')
+
+
+def write_sbom(package, version, build_revision, source, destinations, native_targets, *, checksums=None):
+    package = Path(package)
+    if type(source['dirty']) is not bool:
+        raise ValueError('source dirty state must be boolean')
+    if BRIDGE in native_targets:
+        raise ValueError('bridge must not be listed as a native target')
+    if (Path(source['path']).name != source['path'] or
+            (checksums is None and source['path'] != SOURCE_ARCHIVE) or
+            digest(package / SOURCE_ARCHIVE) != source['sha256']):
+        raise ValueError('corresponding source archive checksum mismatch')
+    if checksums is not None and (source['dirty'] or set(checksums) != {BRIDGE, *native_targets}):
+        raise ValueError('release requires clean source and complete framework checksums')
+    graph, agent = _new_graph()
+    nodes, add = graph.nodes, graph.add
+    relationship, file, license_for = graph.relationship, graph.file, graph.license_for
+    product = add('sdk', 'software_Package', 'KirinoPlayer', software_packageVersion=version.version)
+    license_for(product, 'MPL-2.0')
+    source_node = file('source', SOURCE_ARCHIVE, source['sha256'])
+    source_revision = add('source-revision', 'software_Package', 'libkirino corresponding source revision',
+                          software_packageVersion=source['revision'], software_downloadLocation=f'{REPOSITORY}/tree/{source["revision"]}')
+    build_source = add('build-revision', 'software_Package', 'libkirino build source revision',
+                       software_packageVersion=build_revision, software_downloadLocation=f'{REPOSITORY}/tree/{build_revision}')
+    relationship('contains', source_node, [source_revision])
+    mtree = file('mtree', MTREE, digest(package / MTREE))
+    solar = sorted(package.glob('Licenses/*/libaribcaption/md5.c'))
+    upstream, lock_node, table = _dependencies(
+        graph, package / 'Provenance/dependencies/lock.json', source_revision, source_node,
+        solar[0] if solar else None)
     frameworks = {}
     for target in [BRIDGE, *sorted(native_targets)]:
         node = add(f'framework/{target}', 'software_Package', target,
@@ -213,14 +258,7 @@ def write_sbom(package, version, build_revision, source, destinations, native_ta
                              software_downloadLocation=f'{REPOSITORY}/releases/download/{version.tag}/{source["path"]}')
         relationship('contains', remote_source, [source_revision])
         relationship('hasOutput', release, [*outputs, remote_source])
-    bom = add('sbom', 'software_Sbom', 'KirinoPlayer SBOM', rootElement=[product],
-              element=[node['spdxId'] for node in nodes if 'spdxId' in node],
-              profileConformance=['core', 'software', 'build', 'simpleLicensing', 'expandedLicensing'])
-    relationship('describes', bom, [product])
-    add('document', 'SpdxDocument', 'KirinoPlayer SDK SBOM',
-                   profileConformance=['core', 'software', 'build', 'simpleLicensing', 'expandedLicensing'],
-                   rootElement=[bom], element=[node['spdxId'] for node in nodes if 'spdxId' in node])
-    (package / SBOM).write_text(json.dumps({'@context': CONTEXT, '@graph': nodes}, indent=2) + '\n')
+    (package / SBOM).write_bytes(_document_bytes(graph, product, 'KirinoPlayer SDK SBOM'))
     return read_sbom(package)
 
 

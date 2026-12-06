@@ -17,7 +17,7 @@ from apple_consumer import ROOT, build_native, linked, run, verify_prefix
 from dependencies import DESTINATIONS, architecture, digest, ensure_archive
 import source_archive
 from sdk_inventory import write_inventory
-from sdk_sbom import BRIDGE, SOURCE_ARCHIVE, write_sbom
+from sdk_sbom import BRIDGE, SBOM, SOURCE_ARCHIVE, runtime_sbom, write_sbom
 
 SDK_VERSION_FILE = 'SDKVersion.json'
 
@@ -136,7 +136,7 @@ def framework_install_name(name, destination):
     return f'@rpath/{name}.framework/{version}{name}'
 
 
-def finish_framework(framework, destination, install_names, log, sdk_version):
+def finish_framework(framework, destination, install_names, log, sdk_version, *, sbom=None):
     name = framework.stem
     binary = framework / name
     install_name = framework_install_name(name, destination)
@@ -172,6 +172,8 @@ def finish_framework(framework, destination, install_names, log, sdk_version):
         metadata['CFBundleSupportedPlatforms'] = ['iPhoneOS' if destination == 'ios-arm64' else 'iPhoneSimulator']
         info = framework / 'Info.plist'
     info.write_bytes(plistlib.dumps(metadata))
+    if sbom is not None:
+        (info.parent / SBOM).write_bytes(sbom)
     symbols = {line.split()[-1].split('$')[0]
                for line in subprocess.check_output(['xcrun', 'nm', '-u', binary], text=True).splitlines()
                if line.split()}
@@ -203,7 +205,7 @@ def native_frameworks(closure, destination, root, log, sdk_version):
     return frameworks
 
 
-def build_slice(destination, prefix, root, log, jobs, sdk_version):
+def build_slice(destination, prefix, root, log, jobs, sdk_version, *, sbom=None):
     root.mkdir(parents=True, exist_ok=True)
     build_native(destination, prefix, root, log, jobs, 'Release', package_archives=True)
     sdk, triple, _ = DESTINATIONS[destination]
@@ -239,7 +241,7 @@ def build_slice(destination, prefix, root, log, jobs, sdk_version):
         framework_install_name(frameworks[name].stem, destination)
         for name, source in closure.items()
     }
-    finish_framework(framework, destination, install_names, log, sdk_version)
+    finish_framework(framework, destination, install_names, log, sdk_version, sbom=sbom)
     return framework, frameworks
 
 
@@ -340,6 +342,9 @@ def generate(args):
     if missing:
         raise ValueError(f'build source paths absent from snapshot; stage new inputs first: {sorted(missing)}')
     sdk_version = read_sdk_version(ROOT)
+    license_prefix = next(iter(bindings.values()))[0]
+    sbom = runtime_sbom(sdk_version, state, ROOT / 'dependencies/lock.json',
+                        license_prefix / 'share/licenses/libaribcaption/md5.c')
     for name, dependency in lock['dependencies'].items():
         ensure_archive(name, dependency)
     root.mkdir(parents=True, exist_ok=True)
@@ -353,7 +358,7 @@ def generate(args):
     try:
         for destination, (prefix, _, _) in bindings.items():
             framework, libraries = build_slice(destination, prefix, root / destination, log,
-                                               args.jobs, sdk_version)
+                                               args.jobs, sdk_version, sbom=sbom)
             names = sorted(libraries)
             if library_names is not None and names != library_names:
                 raise ValueError('destinations have different native runtime closures')

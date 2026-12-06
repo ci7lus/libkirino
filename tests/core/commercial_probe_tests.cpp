@@ -180,21 +180,26 @@ void window_without_audio_is_empty() {
 }
 
 void drain_recovers_the_last_decoded_silence() {
-  // The silence at the end of the window closes in the last decoded audio.
+  // The generated AAC can shift the silence relative to the fixture's nominal time.
   const auto &f = base();
   const auto center = f.silences[2];
-  std::optional<int64_t> tightest;
+  std::optional<int64_t> shortest_tail;
   for (double end = 89.6; end < 90.8; end += 0.005) {
     auto bytes = slice(f, 88, end - 88);
     auto window = decode_window(bytes, kSid, kAudio, f.at(90));
-    if (!window || !has_near(window->silences, center, 50'000))
+    if (!window)
       continue;
-    auto after = window->last_us - (center + S / 2);
-    if (!tightest || after < *tightest)
-      tightest = after;
+    for (const auto &silence : window->silences) {
+      if (std::llabs(silence.center_us - center) > 50'000)
+        continue;
+      const auto silence_end = silence.center_us + silence.duration_us / 2;
+      const auto tail = window->last_us - silence_end;
+      if (!shortest_tail || tail < *shortest_tail)
+        shortest_tail = tail;
+    }
   }
-  CHECK(tightest.has_value());
-  CHECK(*tightest < 80'000);
+  CHECK(shortest_tail.has_value());
+  CHECK(*shortest_tail >= 0 && *shortest_tail < 80'000);
 }
 
 void window_decodes_only_the_requested_pid() {

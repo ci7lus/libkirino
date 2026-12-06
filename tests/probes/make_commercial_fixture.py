@@ -114,13 +114,15 @@ def main():
         filters.append(f"aevalsrc='0.25*sin(2*PI*1000*t)|0.25*sin(2*PI*1000*t)':s=48000:d={duration}[b]")
         maps += ["-map", "[b]"]
     mux_rate = int(args.video_bitrate * 1.1) + 1_000_000
+    # Keep AAC packet sizes and PES grouping stable for byte-window tests;
+    # FFmpeg 9.1 changed the default AAC coder from twoloop to nmr.
     command = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                "-f", "lavfi", "-i", f"{video}=s=320x240:r=30000/1001:d={duration}",
                "-filter_complex", ";".join(filters), *maps,
                "-c:v", "mpeg2video", "-b:v", str(args.video_bitrate),
                "-maxrate", str(args.video_bitrate), "-bufsize", str(args.video_bitrate // 2),
                "-g", "60" if args.scene else "15",
-               "-c:a", "aac", "-b:a", "192k",
+               "-c:a", "aac", "-aac_coder", "twoloop", "-b:a", "192k",
                "-f", "mpegts", "-muxrate", str(mux_rate),
                "-mpegts_service_id", str(SERVICE_ID), "-mpegts_pmt_start_pid", str(PMT_PID),
                "-mpegts_start_pid", str(VIDEO_PID)]

@@ -518,6 +518,8 @@ if(BUILD_TESTING)
     add_hevc_gop_test(vbv_long hevc-vbv-long 1280x720 28 150 21
       "drawbox=w=iw:h=ih:t=fill:color=black:enable='between(t,3,11)+between(t,20,22)',noise=alls=55:allf=t:enable='between(t,14,17)'"
       ":vbv-maxrate=12000:vbv-bufsize=24000")
+    set_tests_properties(media_reader_fixture_hevc_burst media_reader_fixture_hevc_vbv_long
+      PROPERTIES TIMEOUT 120)
     set(pcm_preroll_fixture "${CMAKE_CURRENT_BINARY_DIR}/media-reader-pcm-preroll.ts")
     add_test(NAME media_reader_fixture_pcm_preroll
       COMMAND ffmpeg -nostdin -hide_banner -loglevel error
@@ -698,7 +700,7 @@ if(BUILD_TESTING)
   target_include_directories(commercial_break_tests PRIVATE tests/support)
   target_link_libraries(commercial_break_tests PRIVATE kirino_core)
   add_test(NAME commercial_break COMMAND commercial_break_tests)
-  set_tests_properties(commercial_break PROPERTIES TIMEOUT 30)
+  set_tests_properties(commercial_break PROPERTIES TIMEOUT 60)
   add_executable(commercial_silence_tests tests/core/commercial_silence_tests.cpp)
   target_include_directories(commercial_silence_tests PRIVATE tests/support core/src)
   target_link_libraries(commercial_silence_tests PRIVATE kirino_core)

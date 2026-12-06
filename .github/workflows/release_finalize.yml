@@ -1,0 +1,118 @@
+name: Finalize release
+
+on:
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: mainにマージ済みの配布PR番号
+        type: string
+        required: true
+
+permissions:
+  actions: read
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: release_finalize
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  finalize:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: マージ済みPRと配布候補を確認する
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pull_request }}
+        run: |
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::配布PRの番号を入力してください。"
+            exit 1
+          fi
+
+          pr=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --json baseRefName,body,isCrossRepository,mergeCommit,state)
+          if ! jq -e '.state == "MERGED" and .baseRefName == "main" and .isCrossRepository == false
+              and (.mergeCommit.oid | test("^[0-9a-f]{40}$"))' <<< "$pr" >/dev/null; then
+            echo "::error::このリポジトリのmainにマージ済みの配布PRを指定してください。"
+            exit 1
+          fi
+          release_sha=$(jq -r '.mergeCommit.oid' <<< "$pr")
+          record=$(jq -r '.body' <<< "$pr" | tr -d '\r' |
+            sed -nE 's/^<!-- kirino-sdk-candidate: (.*) -->$/\1/p')
+          record_pattern='^[0-9a-f]{40} [1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$'
+          if [[ ! "$record" =~ $record_pattern ]]; then
+            echo "::error::PR本文から配布候補を特定できませんでした。"
+            exit 1
+          fi
+          read -r build_sha run_id run_attempt artifact_id <<< "$record"
+
+          if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/attempts/$run_attempt" |
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$build_sha" '
+              (.path | split("@")[0]) == ".github/workflows/release_prepare.yml"
+              and .event == "workflow_dispatch" and .conclusion == "success"
+              and .head_repository.full_name == $repo and .head_branch == "main"
+              and .head_sha == $sha' >/dev/null; then
+            echo "::error::指定したrelease_prepareの実行で対象コミットをビルドしたことを確認できませんでした。"
+            exit 1
+          fi
+          if ! gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" |
+            jq -e --arg run_id "$run_id" --arg name "kirino-sdk-candidate-$run_attempt" '
+              .expired == false and .name == $name
+              and (.workflow_run.id | tostring) == $run_id' >/dev/null; then
+            echo "::error::準備ワークフローに対応する有効なartifactを確認できませんでした。"
+            exit 1
+          fi
+          printf 'release_sha=%s\nbuild_sha=%s\nrun_id=%s\nartifact_id=%s\n' \
+            "$release_sha" "$build_sha" "$run_id" "$artifact_id" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.source.outputs.release_sha }}
+          persist-credentials: false
+
+      - name: 準備時の配布候補を取得する
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.source.outputs.run_id }}
+          artifact-ids: ${{ steps.source.outputs.artifact_id }}
+          path: ${{ runner.temp }}/release-candidate
+          digest-mismatch: error
+
+      - name: SDKと依存ソースを展開する
+        run: |
+          mkdir -p .local
+          COPYFILE_DISABLE=1 tar -xpf "$RUNNER_TEMP/release-candidate/sdk-candidate.tar" -C .local
+
+      - name: 配布ファイルを確定して照合する
+        env:
+          BUILD_SHA: ${{ steps.source.outputs.build_sha }}
+        run: |
+          brew install python@3.13
+          python3.13 scripts/apple_release.py finalize --candidate .local/release-candidate \
+            --expected-build-revision "$BUILD_SHA"
+          cd .local/release-candidate/Assets
+          shasum -a 256 -c SHA256SUMS
+
+      - name: GitHub Releaseに配布する
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ steps.source.outputs.release_sha }}
+        run: |
+          tag=$(jq -er '"v" + .version' SDKVersion.json)
+          if ! gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" |
+            jq -e --arg ref "refs/tags/$tag" 'type == "array" and all(.[]; .ref != $ref)' >/dev/null; then
+            echo "::error::タグ $tag が未使用であることを確認できませんでした。"
+            exit 1
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$RELEASE_SHA" --generate-notes \
+            .local/release-candidate/Assets/*

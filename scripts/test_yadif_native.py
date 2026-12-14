@@ -15,8 +15,11 @@ import shlex
 import subprocess
 import sys
 
+from apple_consumer import verify_prefix
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "dependencies/tests/yadif_native_errors.c"
+BACKING_HEADER = ROOT / "dependencies/tests/yadif_test_backing.h"
 AUTORELEASE_SOURCE = ROOT / "dependencies/tests/yadif_autorelease.m"
 SHIPPING_SOURCE = ROOT / "dependencies/tests/yadif_shipping_surface.c"
 LOG_LINES: list[str] = []
@@ -83,8 +86,12 @@ def make_filter_compile_command(build: Path, test_object: Path) -> list[str]:
         ):
             continue
         command = shlex.split(line)
-        # This macro and output path are confined to the nested test object.
-        command.insert(1, "-DKIRINO_YADIF_VIDEOTOOLBOX_TEST_INJECTION=1")
+        # Confine the failure and pixel buffer hooks to the isolated filter.
+        command[1:1] = [
+            "-DKIRINO_YADIF_VIDEOTOOLBOX_TEST_INJECTION=1",
+            "-include",
+            str(BACKING_HEADER),
+        ]
         for flag, replacement in (
             ("-o", test_object.relative_to(build).as_posix()),
             ("-MF", test_object.with_suffix(".d").relative_to(build).as_posix()),
@@ -148,8 +155,17 @@ def main():
     prefix = local_path(args.prefix).resolve()
     manifest = json.loads((prefix / "manifest.json").read_text())
     if manifest["identity"]["destination"] != "macos-arm64":
-        raise RuntimeError("native GPU tests require macOS arm64 dependency build")
-    build = local_path(manifest["local_build_log"]).parent / "ffmpeg"
+        print("SKIP native GPU tests require a macOS arm64 dependency build")
+        raise SystemExit(77)
+    # A shared prefix may point to another checkout's build. Never write there.
+    build = (local_path(manifest["local_build_log"]).parent / "ffmpeg").resolve()
+    if (
+        not build.is_relative_to(ROOT / ".local/build")
+        or not (build / "Makefile").is_file()
+    ):
+        print("SKIP native YADIF tests require a local FFmpeg build")
+        raise SystemExit(77)
+    verify_prefix(prefix, "macos-arm64")
     test_dir = build / "native-error-tests"
     test_dir.mkdir(exist_ok=True)
     test_object = build / "libavfilter/test-injection/vf_yadif_videotoolbox.o"
@@ -293,7 +309,7 @@ def main():
         log.write_text("\n".join(LOG_LINES) + "\n")
         if not unchanged:
             raise RuntimeError("native test changed production artifacts")
-    print("PASS native YADIF errors, shipping option boundary and GPU coordinates")
+    print("PASS native YADIF errors, texture reuse, shipping options and GPU coordinates")
 
 
 if __name__ == "__main__":

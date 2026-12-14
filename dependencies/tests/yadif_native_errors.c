@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
-/* Native FFmpeg graph test for the S1 test-only Metal failure injection. */
+/* Native FFmpeg graph tests with an isolated Metal YADIF filter. */
 
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include <CoreVideo/CoreVideo.h>
+#include "yadif_test_backing.h"
 
 #include <libavfilter/avfilter.h>
 #include <libavfilter/buffersink.h>
@@ -304,6 +304,93 @@ static void test_progressive_clone_metadata_cleanup(void) {
   free_graph(&test);
 }
 
+static void fill_input(CVPixelBufferRef buffer, int luma) {
+  if (CVPixelBufferLockBaseAddress(buffer, 0) != kCVReturnSuccess)
+    fail("lock YADIF input", AVERROR_EXTERNAL);
+  for (size_t plane = 0; plane < 2; ++plane) {
+    uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(buffer, plane);
+    size_t stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
+    for (size_t row = 0; row < CVPixelBufferGetHeightOfPlane(buffer, plane); ++row)
+      memset(base + row * stride, plane ? 128 : luma + (row & 1), WIDTH);
+  }
+  if (CVPixelBufferUnlockBaseAddress(buffer, 0) != kCVReturnSuccess)
+    fail("unlock YADIF input", AVERROR_EXTERNAL);
+}
+
+static int read_field_luma(TestGraph *test, int64_t index, int field) {
+  AVFrame *output = read_output(test);
+  verify_progressive_metadata(output);
+  if (output->pts != 2 * index + field)
+    fail("unexpected YADIF output timestamp", AVERROR_INVALIDDATA);
+  CVPixelBufferRef buffer = (CVPixelBufferRef)output->data[3];
+  if (CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
+    fail("lock YADIF output", AVERROR_EXTERNAL);
+  const uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0);
+  // Sample a line copied from the original field, away from the image edges.
+  int value = base[(8 + field) * CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) + 8];
+  if (CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
+    fail("unlock YADIF output", AVERROR_EXTERNAL);
+  av_frame_free(&output);
+  return value;
+}
+
+static int test_surface_change_after_progressive_frames(const char *mode, int fields) {
+  TestGraph test = {0};
+  init_graph(&test, 0, mode, "interlaced");
+
+  enum { resume = 3, frame_count = resume + 2 };
+
+  const int luma[frame_count] = {32, 80, 128, 192, 224};
+  AVFrame *inputs[frame_count];
+  for (int i = 0; i < frame_count; ++i) {
+    inputs[i] = make_input(&test, i);
+    fill_input((CVPixelBufferRef)inputs[i]->data[3], luma[i]);
+    if (i != 0 && i != resume)
+      inputs[i]->flags &= ~(AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST);
+  }
+
+  CVPixelBufferRef first = (CVPixelBufferRef)inputs[0]->data[3];
+  CVPixelBufferRef replacement = (CVPixelBufferRef)inputs[resume]->data[3];
+  if (CVPixelBufferGetIOSurface(first) == CVPixelBufferGetIOSurface(replacement))
+    fail("expected two distinct input surfaces", AVERROR_INVALIDDATA);
+
+  int failed = 0;
+  for (int i = 0; i < frame_count; ++i) {
+    AVFrame *frame = inputs[i];
+    if (i == resume) {
+      // The two progressive frames bypass Metal. Re-submit the same live
+      // wrapper with a different backing while its old textures are cached.
+      CVBufferSetAttachment(first, KIRINO_YADIF_TEST_BACKING, replacement,
+                            kCVAttachmentMode_ShouldNotPropagate);
+      frame = inputs[0];
+      frame->pts = i;
+    }
+    require_av("submit mixed YADIF input",
+               av_buffersrc_add_frame_flags(test.source, frame, AV_BUFFERSRC_FLAG_KEEP_REF));
+    if (!i)
+      continue;
+    // YADIF needs one frame of lookahead. Check the resumed frame before EOF.
+    int index = i - 1;
+    int count = (inputs[index]->flags & AV_FRAME_FLAG_INTERLACED) ? fields : 1;
+    for (int field = 0; field < count; ++field) {
+      int actual = read_field_luma(&test, index, field);
+      int expected = luma[index] + field;
+      if (actual != expected) {
+        fprintf(stderr, "FAIL: %s frame %d field %d luma %d, expected %d\n", mode, index, field,
+                actual, expected);
+        failed = 1;
+      }
+    }
+  }
+  CVBufferRemoveAttachment(first, KIRINO_YADIF_TEST_BACKING);
+  for (int i = 0; i < frame_count; ++i)
+    av_frame_free(&inputs[i]);
+  free_graph(&test);
+  if (!failed)
+    fprintf(stderr, "PASS: %s uses new surface after progressive frames\n", mode);
+  return failed;
+}
+
 int kirino_yadif_native_errors_main(void) {
   av_log_set_level(AV_LOG_ERROR);
   for (int stage = 1; stage <= 6; ++stage)
@@ -312,6 +399,10 @@ int kirino_yadif_native_errors_main(void) {
     test_second_field_failure(trigger);
   test_eof_tail_error_propagation();
   test_progressive_clone_metadata_cleanup();
-  puts("native FFmpeg YADIF graph injection: 11 cases passed");
+  int failed = test_surface_change_after_progressive_frames("send_field", 2);
+  failed |= test_surface_change_after_progressive_frames("send_frame", 1);
+  if (failed)
+    return 1;
+  puts("native FFmpeg YADIF graph injection: 13 cases passed");
   return 0;
 }

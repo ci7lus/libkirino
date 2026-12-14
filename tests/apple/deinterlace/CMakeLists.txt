@@ -17,3 +17,11 @@ foreach(case IN ITEMS lifecycle cadence format backend)
     set_tests_properties(${test} PROPERTIES LABELS acceptance)
   endif()
 endforeach()
+
+if(CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "arm64")
+  add_test(NAME deinterlace_yadif_native
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/test_yadif_native.py"
+            --prefix "${KIRINO_DEPS_PREFIX}")
+  set_tests_properties(deinterlace_yadif_native PROPERTIES
+    LABELS acceptance TIMEOUT 120 SKIP_RETURN_CODE 77)
+endif()

@@ -10,7 +10,7 @@
 +#define YADIF_VT_PARAMS_STRIDE 256
 +
 +typedef struct YADIFVTWindowTextures {
-+    CVPixelBufferRef pixbuf; // identity only; retained by the textures
++    IOSurfaceRef surface;
 +    CVMetalTextureCacheRef cache;
 +    CVMetalTextureRef planes[YADIF_VT_MAX_PLANES];
 +} YADIFVTWindowTextures;
@@ -197,7 +197,7 @@
  }
  
  static id<MTLTexture> metal_texture_from_cvtexture(YADIFVTContext *s,
-@@ -209,24 +230,105 @@
+@@ -209,24 +230,112 @@
      return CVMetalTextureGetTexture(texture);
  }
  
@@ -211,7 +211,9 @@
 +    if (held->cache)
 +        CFRelease(held->cache);
 +    held->cache = NULL;
-+    held->pixbuf = NULL;
++    if (held->surface)
++        CFRelease(held->surface);
++    held->surface = NULL;
 +}
 +
 +static void release_window(YADIFVTContext *s)
@@ -221,34 +223,39 @@
 +}
 +
 +/**
-+ * Keep textures for the frames YADIF still references. Each input frame is read
-+ * by several consecutive fields; a frame leaving the window releases its
-+ * textures together with its own texture cache, so no cache entry retains the
-+ * input pixel buffer after YADIF releases it.
++ * Progressive frames bypass this window. A CVPixelBuffer wrapper may be
++ * released and its address reused before the next interlaced frame. Retain
++ * the backing surface as the cache key, without pinning the wrapper's leases.
 + */
 +static int update_window(YADIFVTContext *s, CVPixelBufferRef inputs[YADIF_VT_WINDOW],
 +                         YADIFVTWindowTextures *slots[YADIF_VT_WINDOW]) API_AVAILABLE(macos(10.11), ios(8.0))
 +{
 +    YADIFVTWindowTextures next[YADIF_VT_WINDOW] = {{0}};
++    IOSurfaceRef surfaces[YADIF_VT_WINDOW];
 +    int ret = 0;
 +
 +    for (int i = 0; i < YADIF_VT_WINDOW; i++) {
++        surfaces[i] = CVPixelBufferGetIOSurface(inputs[i]);
++        if (!surfaces[i])
++            return AVERROR(EINVAL);
++    }
++    for (int i = 0; i < YADIF_VT_WINDOW; i++) {
 +        int alias = -1;
 +        for (int j = 0; j < i; j++) {
-+            if (inputs[j] == inputs[i])
++            if (surfaces[j] == surfaces[i])
 +                alias = j;
 +        }
 +        if (alias >= 0)
 +            continue;
 +        for (int k = 0; k < YADIF_VT_WINDOW; k++) {
-+            if (s->window[k].pixbuf == inputs[i]) {
++            if (s->window[k].surface == surfaces[i]) {
 +                next[i] = s->window[k];
 +                s->window[k] = (YADIFVTWindowTextures){0};
 +                break;
 +            }
 +        }
-+        if (!next[i].pixbuf) {
-+            next[i].pixbuf = inputs[i];
++        if (!next[i].surface) {
++            next[i].surface = (IOSurfaceRef)CFRetain(surfaces[i]);
 +            if (CVMetalTextureCacheCreate(NULL, NULL, s->mtlDevice, NULL, &next[i].cache) != kCVReturnSuccess) {
 +                next[i].cache = NULL;
 +                ret = AVERROR(ENOMEM);
@@ -260,7 +267,7 @@
 +    for (int i = 0; i < YADIF_VT_WINDOW; i++) {
 +        slots[i] = &s->window[i];
 +        for (int j = 0; j < i; j++) {
-+            if (inputs[j] == inputs[i])
++            if (surfaces[j] == surfaces[i])
 +                slots[i] = slots[j];
 +        }
 +    }
@@ -307,7 +314,7 @@
          MTLPixelFormat format;
  
          if (comp->plane < i) {
-@@ -237,7 +339,7 @@
+@@ -237,7 +346,7 @@
  
          pixel_size = (comp->depth + comp->shift) / 8;
          channels = comp->step / pixel_size;
@@ -316,7 +323,7 @@
              av_log(ctx, AV_LOG_ERROR, "Unsupported pixel format: %s\n", y->csp->name);
              ret = AVERROR(EINVAL);
              goto exit;
-@@ -258,39 +360,42 @@
+@@ -258,39 +367,42 @@
                 "Deinterlacing plane %d: pixel_size: %d channels: %d\n",
                 comp->plane, pixel_size, channels);
  
@@ -335,7 +342,7 @@
 +            if (!*texture)
 +                *texture = texture_from_pixbuf(ctx, s,
 +                    w < YADIF_VT_WINDOW ? slots[w]->cache : s->textureCache,
-+                    w < YADIF_VT_WINDOW ? slots[w]->pixbuf : (CVPixelBufferRef)dst->data[3],
++                    w < YADIF_VT_WINDOW ? inputs[w] : (CVPixelBufferRef)dst->data[3],
 +                    i, format);
 +            if (!*texture) {
 +                av_log(ctx, AV_LOG_ERROR, "Failed to create all Metal textures for plane %d\n", comp->plane);
@@ -383,7 +390,7 @@
  
      CVBufferPropagateAttachments((CVPixelBufferRef)y->cur->data[3], (CVPixelBufferRef)dst->data[3]);
  
-@@ -299,6 +404,17 @@
+@@ -299,6 +411,17 @@
      }
  
  exit:
@@ -401,7 +408,7 @@
      if (s->textureCache) {
          CFRelease(s->textureCache);
          s->textureCache = NULL;
-@@ -312,6 +428,7 @@
+@@ -312,6 +435,7 @@
      YADIFVTContext *s = ctx->priv;
  
      ff_yadif_uninit(ctx);
@@ -409,7 +416,7 @@
  
      av_buffer_unref(&s->device_ref);
      av_buffer_unref(&s->input_frames_ref);
-@@ -385,7 +502,7 @@
+@@ -385,7 +509,7 @@
      }
  
      s->mtlParamsBuffer = [s->mtlDevice

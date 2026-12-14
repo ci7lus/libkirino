@@ -21,6 +21,14 @@ static size_t outputs_per_input(KDFieldOrder order, const KDConfig *config) {
   return order == KD_PROGRESSIVE || frame ? 1 : 2;
 }
 
+static uint8_t pixel(CVPixelBufferRef buffer, size_t parity = 0) {
+  CHECK_EQ(CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly), kCVReturnSuccess);
+  auto *base = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(buffer, 0));
+  auto value = base[(10 + parity) * CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) + 16];
+  CHECK_EQ(CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly), kCVReturnSuccess);
+  return value;
+}
+
 static void cadence(const std::vector<KDFieldOrder> &orders, bool nonuniform = false,
                     const KDConfig *config = nullptr) {
   Inputs input;
@@ -45,6 +53,9 @@ static void cadence(const std::vector<KDFieldOrder> &orders, bool nonuniform = f
       CHECK_EQ(CMTimeCompare(v->pts, pts), 0);
       CHECK_EQ(CMTimeCompare(v->duration, duration), 0);
       CHECK_EQ(v->order, KD_PROGRESSIVE);
+      // Compare the original field line, not an interpolated line.
+      auto parity = i ^ (f.order == KD_BOTTOM_FIRST);
+      CHECK_EQ(pixel(v->buffer, parity), pixel(f.buffer, parity));
       pts = CMTimeAdd(pts, duration);
     }
   }
@@ -73,19 +84,14 @@ static void field_order(const KDConfig *config = nullptr) {
     CHECK_EQ(outputs.size(), 3 * per_input);
     for (size_t n = 0; n < outputs.size(); ++n) {
       auto *v = kd_output_view(outputs[n].get());
-      CHECK_EQ(CVPixelBufferLockBaseAddress(v->buffer, kCVPixelBufferLock_ReadOnly),
-               kCVReturnSuccess);
-      auto *p = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(v->buffer, 0));
-      auto stride = CVPixelBufferGetBytesPerRowOfPlane(v->buffer, 0);
       auto order = input.frames[n / per_input].order;
       int parity = (n % per_input) ^ (order == KD_BOTTOM_FIRST);
-      auto observed = p[(10 + parity) * stride + 16];
+      auto observed = pixel(v->buffer, parity);
       if (observed != (parity ? 200 : 40))
         throw std::runtime_error(
             "field_order order=" + std::to_string(order) + " output=" + std::to_string(n) +
             " row=" + std::to_string(10 + parity) + " observed=" + std::to_string(observed) +
             " expected=" + std::to_string(parity ? 200 : 40));
-      CVPixelBufferUnlockBaseAddress(v->buffer, kCVPixelBufferLock_ReadOnly);
     }
   }
 }
@@ -110,13 +116,6 @@ static void retained_pixels_stay_unchanged() {
   KDOutput *raw = nullptr;
   CHECK_EQ(kd_receive(p, &raw), KD_OK);
   OwnedOutput first(raw, kd_output_release);
-  auto pixel = [](CVPixelBufferRef b) {
-    CHECK_EQ(CVPixelBufferLockBaseAddress(b, kCVPixelBufferLock_ReadOnly), kCVReturnSuccess);
-    auto value = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(
-        b, 0))[10 * CVPixelBufferGetBytesPerRowOfPlane(b, 0) + 16];
-    CVPixelBufferUnlockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
-    return value;
-  };
   auto *v = kd_output_view(first.get());
   auto buffer = CVPixelBufferRetain(v->buffer);
   first.reset();

@@ -14,7 +14,7 @@
 | [0008-aac-element-side-data](0008-aac-element-side-data.patch) | AAC・AAC-LATMで、DSEのペイロードと適用したPCEを符号化順にフレームの付加データとして渡します。 |
 | [0009-latm-full-configuration-change](0009-latm-full-configuration-change.patch) | LATMのAudioSpecificConfigの符号化ビットを比較し、内容が異なる場合にデコーダーを再構成します。 |
 | [0010-latm-dual-mono](0010-latm-dual-mono.patch) | AAC-LATMの各フレームにデュアルモノの選択を適用します。 |
-| [0011-yadif-window-textures-single-command](0011-yadif-window-textures-single-command.patch) | YADIFが参照する入力フレームのテクスチャを保持し、出力フィールドごとにMetalコマンドを1回送ります。 |
+| [0011-yadif-window-textures-single-command](0011-yadif-window-textures-single-command.patch) | YADIFが参照する入力フレームのテクスチャは、同じIOSurfaceに限って再利用されます。出力フィールドごとにMetalコマンドが1回送られます。 |
 | [0012-aac-restart-state](0012-aac-restart-state.patch) | AACの再開時に、SBRとパラメトリックステレオの準備状態をフレームの付加データで通知します。 |
 | [0013-modified-source-notices](0013-modified-source-notices.patch) | 変更対象のFFmpegソースファイルに日付入りの変更告知を付けます。 |
 

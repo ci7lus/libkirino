@@ -54,6 +54,9 @@ class AppleReleaseTests(unittest.TestCase):
         self.binary = self.candidate / 'Binaries/KirinoAppleBridge.xcframework.zip'
         self.framework = self.package / 'Artifacts/KirinoAppleBridge.xcframework/KirinoAppleBridge.framework'
         self.framework.mkdir(parents=True)
+        reader = self.package / 'Artifacts/KirinoMediaReader.xcframework'
+        reader.mkdir()
+        (reader / 'KirinoMediaReader').write_bytes(b'static reader')
         (self.framework / 'Payload').write_bytes(b'framework bytes')
         (self.framework / 'KirinoAppleBridge').symlink_to('Payload')
         (self.package / 'Package.swift').write_text('// local package\n')
@@ -86,16 +89,26 @@ class AppleReleaseTests(unittest.TestCase):
 
     def test_finalize_binds_identical_binary_zips_and_tagged_source(self):
         apple_release.prepare(self.package, self.candidate)
+        reader_zip = self.binary.with_name('KirinoMediaReader.xcframework.zip')
+        reader_sha = digest(reader_zip)
         binary_sha = digest(self.binary)
         manifest = self.commit_manifest()
         subprocess.run(['swift-format', 'lint', '--strict', '--configuration',
                         Path(__file__).resolve().parents[2] / '.swift-format', manifest], check=True)
-        self.assertIn('https://github.com/ci7lus/libkirino/releases/download/v0.1.0/'
-                      'KirinoAppleBridge.xcframework.zip', manifest.read_text())
-        self.assertIn(f'checksum: "{binary_sha}"', manifest.read_text())
+        package = json.loads(subprocess.check_output(
+            ['swift', 'package', '--package-path', self.root,
+             '--scratch-path', self.root / '.local/swiftpm', 'dump-package']))
+        binaries = {target['name']: (target['url'], target['checksum'])
+                    for target in package['targets'] if target['type'] == 'binary'}
+        base = 'https://github.com/ci7lus/libkirino/releases/download/v0.1.0'
+        self.assertEqual(binaries, {
+            'KirinoAppleBridge': (f'{base}/{self.binary.name}', binary_sha),
+            'KirinoMediaReader': (f'{base}/{reader_zip.name}', reader_sha),
+        })
         apple_release.finalize(self.package, self.candidate, expected_build_revision=self.source['revision'])
         assets = self.candidate / 'Assets'
         self.assertEqual(digest(assets / self.binary.name), binary_sha)
+        self.assertEqual(digest(assets / reader_zip.name), reader_sha)
         subprocess.run(['shasum', '-a', '256', '-c', 'SHA256SUMS'], cwd=assets,
                        stdout=subprocess.DEVNULL, check=True)
         source = assets / 'KirinoPlayer-v0.1.0-Source.tar.xz'

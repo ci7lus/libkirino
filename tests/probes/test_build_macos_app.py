@@ -15,6 +15,11 @@ DESTINATIONS = ('macos-arm64', 'macos-x86_64', 'ios-arm64', 'ios-simulator-arm64
 VERIFY_COMMANDS = [['verify', destination] for destination in DESTINATIONS]
 
 
+def prefix_path(destination):
+    directory = 'package-media-extension' if destination.startswith('macos-') else 'video-owned'
+    return f'.local/prefix/{directory}/{destination}'
+
+
 class BuildMacOSAppTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -29,8 +34,9 @@ import json
 import os
 from pathlib import Path
 
-def verify_prefix(prefix, destination):
-    assert prefix == Path('.local/prefix/video-owned') / destination
+def verify_prefix(prefix, destination, media_extension=False):
+    assert media_extension == destination.startswith('macos-')
+    assert prefix == Path('.local/prefix') / ('package-media-extension' if media_extension else 'video-owned') / destination
     with open('commands', 'a') as stream:
         stream.write(json.dumps(['verify', destination]) + '\\n')
     if destination != os.environ.get('PREFIX_DESTINATION', 'macos-arm64'):
@@ -61,8 +67,8 @@ if command[0] == 'scripts/dependencies.py':
     assert Path('.local/packages/KirinoPlayer/old').is_file()
     assert Path('.local/build/package/old').is_file()
     destination = command[command.index('--destination') + 1]
-    assert command[command.index('--prefix') + 1] == f'.local/prefix/video-owned/{destination}'
-    prefix = Path('.local/prefix/video-owned') / destination
+    assert ('--app-extension' in command) == destination.startswith('macos-')
+    prefix = Path(command[command.index('--prefix') + 1])
     assert not prefix.exists()
     if os.environ.get('DEPS_FAIL'):
         sys.exit(3)
@@ -75,7 +81,7 @@ elif command[0] == 'scripts/apple_package.py':
         dispatcher.chmod(0o755)
         self.env = {**os.environ, 'PATH': f'{binary}:{os.environ["PATH"]}'}
         for directory in ('.local/packages/KirinoPlayer', '.local/build/package',
-                          *(f'.local/prefix/video-owned/{destination}' for destination in DESTINATIONS),
+                          *(prefix_path(destination) for destination in DESTINATIONS),
                           '.local/prefix/ios-simulator-arm64', '.local/debug-capture/KirinoCapture.app',
                           '.local/build/package-consumer'):
             target = self.root / directory
@@ -92,8 +98,8 @@ elif command[0] == 'scripts/apple_package.py':
 
     def assert_build_commands(self, commands, app=True):
         expected = [
-            ['scripts/apple_package.py', '--prefix', 'macos-arm64=.local/prefix/video-owned/macos-arm64',
-             '--prefix', 'macos-x86_64=.local/prefix/video-owned/macos-x86_64',
+            ['scripts/apple_package.py', '--prefix', 'macos-arm64=.local/prefix/package-media-extension/macos-arm64',
+             '--prefix', 'macos-x86_64=.local/prefix/package-media-extension/macos-x86_64',
              '--prefix', 'ios-arm64=.local/prefix/video-owned/ios-arm64',
              '--prefix', 'ios-simulator-arm64=.local/prefix/video-owned/ios-simulator-arm64',
              '--output', '.local/packages/KirinoPlayer', '--build-root', '.local/build/package'],
@@ -112,7 +118,7 @@ elif command[0] == 'scripts/apple_package.py':
         self.assertEqual(commands[:4], VERIFY_COMMANDS)
         self.assert_build_commands(commands[4:])
         for destination in DESTINATIONS:
-            self.assertTrue((self.root / '.local/prefix/video-owned' / destination / 'old').is_file())
+            self.assertTrue((self.root / prefix_path(destination) / 'old').is_file())
 
     def test_package_entrypoint_does_not_build_an_app(self):
         result, commands = self.run_build(script='build_package.sh')
@@ -150,7 +156,8 @@ elif command[0] == 'scripts/apple_package.py':
                     before = VERIFY_COMMANDS.copy()
                     before.insert(DESTINATIONS.index(destination) + 1, ['scripts/dependencies.py', 'build',
                         '--destination', destination,
-                        '--prefix', f'.local/prefix/video-owned/{destination}', '--verify'])
+                        '--prefix', prefix_path(destination), '--verify',
+                        *(['--app-extension'] if destination.startswith('macos-') else [])])
                     self.assertEqual(commands[:5], before)
                     self.assert_build_commands(commands[5:])
 
@@ -169,13 +176,13 @@ elif command[0] == 'scripts/apple_package.py':
         self.assertIn('unexpected verifier failure', result.stderr)
         self.assertEqual(commands, VERIFY_COMMANDS[:3])
         for directory in ('.local/packages/KirinoPlayer', '.local/build/package',
-                          '.local/prefix/video-owned/macos-arm64'):
+                          '.local/prefix/package-media-extension/macos-arm64'):
             self.assertTrue((self.root / directory / 'old').is_file())
 
     def test_stale_prefix_outside_checkout_is_not_replaced(self):
         outside = tempfile.TemporaryDirectory()
         self.addCleanup(outside.cleanup)
-        shared = self.root / '.local/prefix/video-owned'
+        shared = self.root / '.local/prefix/package-media-extension'
         shutil.move(shared, Path(outside.name) / 'video-owned')
         shared.symlink_to(Path(outside.name) / 'video-owned')
         result, commands = self.run_build(PREFIX_ERROR='stale', PREFIX_DESTINATION='macos-arm64')

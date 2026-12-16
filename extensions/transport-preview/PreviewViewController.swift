@@ -18,6 +18,12 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
 
   func preparePreviewOfFile(at url: URL) async throws {
     stopPreview()
+    // MTS and M2TS share a UTI, so also check the app's filename selection.
+    guard
+      let extensions = Bundle.main.object(forInfoDictionaryKey: "KirinoTransportExtensions")
+        as? [String],
+      extensions.contains(url.pathExtension.lowercased())
+    else { throw CocoaError(.featureUnsupported) }
     MTRegisterProfessionalVideoWorkflowFormatReaders()
     let candidate = try TransportPreviewSource(url)
     source = candidate

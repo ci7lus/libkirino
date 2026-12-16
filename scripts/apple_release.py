@@ -12,9 +12,9 @@ import sys
 import tarfile
 import tempfile
 
-from apple_package import BRIDGE, ROOT, package_manifest, read_sdk_version
+from apple_package import ROOT, package_manifest, read_sdk_version
 from sdk_inventory import PACKAGE_LOCAL_STATE, verify_inventory, write_inventory
-from sdk_sbom import REPOSITORY, SBOM, SOURCE_ARCHIVE, read_sbom, write_sbom
+from sdk_sbom import first_party_targets, REPOSITORY, SBOM, SOURCE_ARCHIVE, read_sbom, write_sbom
 from dependencies import DESTINATIONS, digest
 import source_archive
 
@@ -67,7 +67,7 @@ def swiftpm_manifest(version, native_targets, checksums):
     base = f'{REPOSITORY}/releases/download/{version.tag}'
     remote = {target: (f'{base}/{artifact_name(target)}', checksum)
               for target, checksum in checksums.items()}
-    return package_manifest(native_targets, remote_artifacts=remote)
+    return package_manifest(native_targets, remote_artifacts=remote, include_reader=True)
 
 
 def prepare(package, candidate):
@@ -80,7 +80,7 @@ def prepare(package, candidate):
         raise ValueError('candidate directory already exists')
     if candidate.is_relative_to(package):
         raise ValueError('candidate directory must be outside the SDK package')
-    targets = [BRIDGE, *sorted(sbom.native_targets)]
+    targets = [*first_party_targets(sbom.destinations), *sorted(sbom.native_targets)]
     if any(not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', target) for target in targets):
         raise ValueError('invalid SDK framework name')
     artifacts = package / 'Artifacts'
@@ -111,7 +111,7 @@ def prepare(package, candidate):
         verify_inventory(package, sbom.mtree_sha256)
         if digest(package / SBOM) != sbom.document_sha256:
             raise ValueError('SDK SBOM changed during release preparation')
-        (stage / MANIFEST).write_text(swiftpm_manifest(version, targets[1:], checksums))
+        (stage / MANIFEST).write_text(swiftpm_manifest(version, sbom.native_targets, checksums))
         (stage / 'Prepared.json').write_text(json.dumps({
             'buildSbomSHA256': sbom.document_sha256,
             'binaryChecksums': checksums,
@@ -135,9 +135,9 @@ def finalize(package, candidate, *, expected_build_revision=None):
         raise ValueError('SDK package differs from the build used to prepare the manifest')
     if without_manifest(state['files']) != without_manifest(built_from['files']):
         raise ValueError('release commit differs from the SDK build outside Package.swift')
-    native_targets = sorted(sbom.native_targets)
+    native_targets = sbom.native_targets
     checksums = prepared['binaryChecksums']
-    if set(checksums) != {BRIDGE, *native_targets}:
+    if set(checksums) != {*first_party_targets(sbom.destinations), *native_targets}:
         raise ValueError('candidate checksum list does not match the SDK targets')
     manifest = swiftpm_manifest(version, native_targets, checksums)
     committed_manifest = state['files'].get(MANIFEST, {})

@@ -16,14 +16,19 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from dependencies import APP_EXTENSION_FLAG, DESTINATIONS, FFMPEG_PREFIX, architecture, digest  # noqa: E402
-from sdk_sbom import SBOM, read_sbom  # noqa: E402
+from sdk_sbom import READER, SBOM, read_sbom, reader_dependencies  # noqa: E402
 
 FORMAT_READER = 'KirinoFormatReader'
 FORMAT_READER_ID = 'io.github.ci7lus.libkirino.test.formatreader'
 FORMAT_READER_ENTITLEMENT = 'com.apple.developer.mediaextension.formatreader'
 TRANSPORT_PREVIEW = 'KirinoTransportPreview'
 TRANSPORT_PREVIEW_ID = 'io.github.ci7lus.libkirino.test.transportpreview'
-TRANSPORT_TYPES = {'public.mpeg-2-transport-stream', 'public.avchd-mpeg-2-transport-stream'}
+TRANSPORT_TYPES = {
+    'ts': 'public.mpeg-2-transport-stream',
+    'm2ts': 'public.avchd-mpeg-2-transport-stream',
+    'mts': 'public.avchd-mpeg-2-transport-stream',
+}
+READER_EXTENSIONS = (*TRANSPORT_TYPES, 'mmts')
 APP_SANDBOX = 'com.apple.security.app-sandbox'
 
 
@@ -63,8 +68,9 @@ def linked(file):
                               if line[:1].isspace()))
 
 
-def load_commands(binary):
-    output = subprocess.check_output(['otool', '-l', binary], text=True)
+def load_commands(binary, destination=None):
+    arch = ['-arch', architecture(destination)] if destination else []
+    output = subprocess.check_output(['otool', *arch, '-l', binary], text=True)
     return re.findall(r'^\s+cmd (LC_RPATH|LC_(?:LOAD|LOAD_WEAK|REEXPORT|LOAD_UPWARD|LAZY_LOAD)_DYLIB)\n'
                       r'\s+cmdsize \d+\n\s+(?:path|name) (.+) \(offset \d+\)$',
                       output, re.MULTILINE)
@@ -72,7 +78,7 @@ def load_commands(binary):
 
 def verify_build_version(binary, destination):
     minimum = DESTINATIONS[destination][2]
-    version = subprocess.check_output(['xcrun', 'vtool', '-show-build', binary], text=True)
+    version = subprocess.check_output(['xcrun', 'vtool', '-arch', architecture(destination), '-show-build', binary], text=True)
     platform = {'macosx': 'MACOS', 'iphoneos': 'IOS',
                 'iphonesimulator': 'IOSSIMULATOR'}[DESTINATIONS[destination][0]]
     if not re.search(rf'platform {platform}\s', version) or not re.search(
@@ -82,7 +88,7 @@ def verify_build_version(binary, destination):
         raise ValueError(f'missing target architecture: {binary.name}')
 
 
-def verify_media_extension_closure(executable, frameworks):
+def verify_media_extension_closure(executable, frameworks, destination='macos-arm64'):
     frameworks = frameworks.resolve()
     executable = executable.resolve()
     if frameworks.parent != executable.parents[4]:
@@ -100,14 +106,12 @@ def verify_media_extension_closure(executable, frameworks):
         return path
 
     def visit(binary, inherited_rpaths):
-        verify_build_version(binary, 'macos-arm64')
-        if subprocess.check_output(['lipo', '-archs', binary], text=True).strip() != 'arm64':
-            raise ValueError(f'wrong extension architecture: {binary.name}')
+        verify_build_version(binary, destination)
         if binary != executable:
-            flags = subprocess.check_output(['otool', '-hv', binary], text=True)
+            flags = subprocess.check_output(['otool', '-arch', architecture(destination), '-hv', binary], text=True)
             if 'APP_EXTENSION_SAFE' not in flags.split():
                 raise ValueError(f'extension dylib lacks APP_EXTENSION_SAFE: {binary.name}')
-        commands = load_commands(binary)
+        commands = load_commands(binary, destination)
         # Swift binaries can declare the system Swift runtime search path.
         rpaths = [relative_path(path, binary) for kind, path in commands
                   if kind == 'LC_RPATH' and path != '/usr/lib/swift']
@@ -217,13 +221,41 @@ def sign_app(app, frameworks, identity, options=()):
                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
 
-def verify_media_extension_metadata(bundle, minimum):
+def reader_registration(selected):
+    transport = selected.intersection(TRANSPORT_TYPES)
+    exported = {}
+    if 'mmts' in selected:
+        exported['io.github.ci7lus.libkirino.mmt-tlv'] = 'mmts'
+    if transport:
+        exported['io.github.ci7lus.libkirino.test.recording'] = 'kirinoql'
+    return transport | set(exported.values()), {TRANSPORT_TYPES[k] for k in transport} | set(exported), exported
+
+
+def select_reader_extensions(consumer, selected):
+    # XcodeGen writes the complete plists. Limit both extensions before building.
+    names, types, exported = reader_registration(selected)
+    path = consumer / 'FormatReader-Info.plist'
+    info = plistlib.loads(path.read_bytes())
+    attrs = info['EXAppExtensionAttributes']
+    attrs['MTFileNameExtensionArray'] = sorted(names)
+    attrs['MTUTTypeArray'] = sorted(types)
+    info['UTExportedTypeDeclarations'] = [item for item in info['UTExportedTypeDeclarations']
+                                           if item['UTTypeIdentifier'] in exported]
+    path.write_bytes(plistlib.dumps(info))
+    transport = selected.intersection(TRANSPORT_TYPES)
+    if transport:
+        path = consumer / 'TransportPreview-Info.plist'
+        info = plistlib.loads(path.read_bytes())
+        info['KirinoTransportExtensions'] = sorted(transport)
+        attrs = info['NSExtension']['NSExtensionAttributes']
+        attrs['QLSupportedContentTypes'] = sorted({TRANSPORT_TYPES[k] for k in transport})
+        path.write_bytes(plistlib.dumps(info))
+
+
+def verify_media_extension_metadata(bundle, minimum, selected, *, package):
     metadata = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
     attrs = metadata['EXAppExtensionAttributes']
-    exported_extensions = {
-        'io.github.ci7lus.libkirino.mmt-tlv': 'mmts',
-        'io.github.ci7lus.libkirino.test.recording': 'kirinoql',
-    }
+    extensions, types, exported_extensions = reader_registration(selected)
     if (metadata['CFBundleIdentifier'] != FORMAT_READER_ID
             or metadata['CFBundlePackageType'] != 'XPC!'
             or metadata['CFBundleExecutable'] != FORMAT_READER
@@ -232,8 +264,8 @@ def verify_media_extension_metadata(bundle, minimum):
             or attrs['EXExtensionPointIdentifier'] != 'com.apple.mediaextension.formatreader'
             or attrs['EXPrincipalClass'] != 'KirinoFormatReaderExtension'
             or not attrs['ObjectName']
-            or set(attrs['MTFileNameExtensionArray']) != {'ts', 'm2ts', 'mts', *exported_extensions.values()}
-            or set(attrs['MTUTTypeArray']) != TRANSPORT_TYPES | exported_extensions.keys()):
+            or sorted(attrs['MTFileNameExtensionArray']) != sorted(extensions)
+            or sorted(attrs['MTUTTypeArray']) != sorted(types)):
         raise ValueError('unexpected format reader registration')
     declarations = metadata['UTExportedTypeDeclarations']
     by_type = {item['UTTypeIdentifier']: item for item in declarations}
@@ -245,10 +277,12 @@ def verify_media_extension_metadata(bundle, minimum):
                 or declaration['UTTypeTagSpecification']['public.filename-extension'] != [extension]):
             raise ValueError(f'unexpected format reader type declaration: {identifier}')
     executable = bundle / 'Contents/MacOS' / FORMAT_READER
-    symbols = subprocess.check_output(['nm', '-U', executable], text=True).splitlines()
+    symbols = subprocess.check_output(['xcrun', 'nm', '-U', executable], text=True).splitlines()
     if not any(line.endswith(' _OBJC_CLASS_$_KirinoFormatReaderExtension') for line in symbols):
         raise ValueError('format reader principal class was not linked')
-    undefined = subprocess.check_output(['nm', '-u', executable], text=True).split()
+    if package and not any(line.endswith(' T _KirinoCreateMediaReader') for line in symbols):
+        raise ValueError('missing static media reader factory')
+    undefined = subprocess.check_output(['xcrun', 'nm', '-u', executable], text=True).split()
     if '_NSExtensionMain' not in undefined:
         raise ValueError('format reader is missing the system extension entry point')
     return executable
@@ -287,7 +321,7 @@ def verify_media_extension_signature(bundle, app, team, profile_specifier):
     return {'signing': 'development', 'profileSHA256': digest(profile)}
 
 
-def verify_transport_preview(bundle, frameworks, minimum, team):
+def verify_transport_preview(bundle, frameworks, minimum, team, destination, transport):
     metadata = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
     extension = metadata['NSExtension']
     attributes = extension['NSExtensionAttributes']
@@ -297,11 +331,12 @@ def verify_transport_preview(bundle, frameworks, minimum, team):
             or metadata['LSMinimumSystemVersion'] != minimum
             or extension['NSExtensionPointIdentifier'] != 'com.apple.quicklook.preview'
             or extension['NSExtensionPrincipalClass'] != f'{TRANSPORT_PREVIEW}.PreviewViewController'
-            or set(attributes['QLSupportedContentTypes']) != TRANSPORT_TYPES
+            or set(metadata['KirinoTransportExtensions']) != transport
+            or set(attributes['QLSupportedContentTypes']) != {TRANSPORT_TYPES[k] for k in transport}
             or attributes['QLIsDataBasedPreview'] is not False):
         raise ValueError('unexpected transport preview registration')
     executable = bundle / 'Contents/MacOS' / TRANSPORT_PREVIEW
-    if verify_media_extension_closure(executable, frameworks):
+    if verify_media_extension_closure(executable, frameworks, destination):
         raise ValueError('transport preview must use system libraries')
     entitlements = plistlib.loads(subprocess.check_output(
         ['codesign', '--display', '--entitlements', '-', '--xml', bundle], stderr=subprocess.DEVNULL))
@@ -362,17 +397,25 @@ def build(args):
         spec = copy_playback_probe(consumer, spec)
     (consumer / 'project.yml').write_text(spec)
     project_spec = consumer / 'project.yml'
+    selected = set(args.reader_extensions or READER_EXTENSIONS)
+    transport = selected.intersection(TRANSPORT_TYPES)
     if args.media_extension:
-        project_spec = consumer / 'media-extension.yml'
-        overlay = project_spec.read_text()
-        for source in ('extensions/media-reader/format_reader.mm',
-                       'extensions/transport-preview/PreviewViewController.swift'):
-            overlay = overlay.replace(f'../../{source}', json.dumps(os.path.relpath(ROOT / source, consumer)))
-        project_spec.write_text(overlay)
         shutil.copy2(ROOT / 'extensions/media-reader/format-reader.entitlements',
                      consumer / 'FormatReader.entitlements')
-        shutil.copy2(ROOT / 'extensions/transport-preview/transport-preview.entitlements',
-                     consumer / 'TransportPreview.entitlements')
+        project_spec = consumer / ('package-extension.yml' if package else 'media-extension.yml')
+        if not package:
+            source = 'extensions/media-reader/format_reader.mm'
+            project_spec.write_text(project_spec.read_text().replace(
+                f'../../{source}', json.dumps(os.path.relpath(ROOT / source, consumer))))
+        if transport:
+            overlay = consumer / 'transport-preview.yml'
+            source = 'extensions/transport-preview/PreviewViewController.swift'
+            overlay.write_text(overlay.read_text().replace(
+                f'../../{source}', json.dumps(os.path.relpath(ROOT / source, consumer))))
+            shutil.copy2(ROOT / 'extensions/transport-preview/transport-preview.entitlements',
+                         consumer / 'TransportPreview.entitlements')
+        else:
+            project_spec.write_text(project_spec.read_text().replace('  - transport-preview.yml\n', ''))
     identity_file = consumer / 'Shared/BuildIdentity.json'
     identity_file.unlink(missing_ok=True)
     if args.configuration == 'Debug':
@@ -389,10 +432,12 @@ def build(args):
         identity_file.write_text(json.dumps(generate(ROOT, ROOT / 'examples/apple-player',
             package or ROOT / 'apple', native_files,
             package / SBOM if package else prefix / 'manifest.json', args.configuration,
-            sample_inputs=consumer),
+            sample_inputs=consumer, reader_extensions=selected if args.media_extension else None),
             sort_keys=True) + '\n')
     project = consumer / 'KirinoExample.xcodeproj'
     run([tool, 'generate', '--spec', project_spec], log, env)
+    if args.media_extension and package:
+        select_reader_extensions(consumer, selected)
     scheme = 'KirinoMac' if macos else 'KirinoIOS'
     generic = {'macosx': 'macOS', 'iphoneos': 'iOS', 'iphonesimulator': 'iOS Simulator'}[sdk]
     xcode_started = time.monotonic()
@@ -404,7 +449,7 @@ def build(args):
     if args.media_extension_profile:
         signing.append(f'KIRINO_MEDIA_EXTENSION_PROFILE={args.media_extension_profile}')
     paths = []
-    if args.media_extension:
+    if args.media_extension and not package:
         paths = [f'{key}={env[key]}' for key in ('KIRINO_DEPS_PREFIX', 'KIRINO_CORE_BUILD')]
         paths.append(f'KIRINO_CORE_INCLUDE={ROOT / "core/include"}')
     run(['xcodebuild', '-project', project, '-scheme', scheme, '-configuration', args.configuration,
@@ -421,8 +466,9 @@ def build(args):
     transport_preview = None
     if args.media_extension:
         extension = app / 'Contents/Extensions' / f'{FORMAT_READER}.appex'
-        extension_executable = verify_media_extension_metadata(extension, minimum)
-        transport_preview = app / 'Contents/PlugIns' / f'{TRANSPORT_PREVIEW}.appex'
+        extension_executable = verify_media_extension_metadata(extension, minimum, selected, package=bool(package))
+        if transport:
+            transport_preview = app / 'Contents/PlugIns' / f'{TRANSPORT_PREVIEW}.appex'
     assembly_started = time.monotonic()
     identity = '-'
     signing_options = []
@@ -465,8 +511,9 @@ def build(args):
         sandbox = root / 'FormatReaderSandbox.entitlements'
         sandbox.write_bytes(plistlib.dumps({APP_SANDBOX: True}))
         run(['codesign', '--force', '--sign', '-', '--entitlements', sandbox, extension], log)
-        run(['codesign', '--force', '--sign', '-', '--entitlements',
-             consumer / 'TransportPreview.entitlements', transport_preview], log)
+        if transport_preview:
+            run(['codesign', '--force', '--sign', '-', '--entitlements',
+                 consumer / 'TransportPreview.entitlements', transport_preview], log)
     sign_app(app, frameworks, identity, signing_options)
     record = {'destination': destination, 'configuration': args.configuration, 'app': str(app), 'executable': str(executable),
               'inputMode': 'package' if package else 'source',
@@ -477,16 +524,25 @@ def build(args):
               'embedded': {str(f.relative_to(frameworks)): digest(f) for f in embedded},
               'runtime': 'unperformed', 'log': str(log)}
     if extension:
-        closure = verify_media_extension_closure(extension_executable, frameworks)
-        if (frameworks / 'libkirino_core.dylib').resolve() not in closure:
+        closure = verify_media_extension_closure(extension_executable, frameworks, destination)
+        if package:
+            expected = {(frameworks / f'{name}.framework' / name).resolve()
+                        for name in reader_dependencies(package_sbom.native_targets)}
+            if closure != expected or (frameworks / f'{READER}.framework').exists():
+                raise ValueError('unexpected media reader runtime dependencies')
+            if not transport and (app / 'Contents/PlugIns' / f'{TRANSPORT_PREVIEW}.appex').exists():
+                raise ValueError('MMTS reader must not embed the TS preview')
+        elif (frameworks / 'libkirino_core.dylib').resolve() not in closure:
             raise ValueError('format reader did not load the embedded core')
         extension_signing = verify_media_extension_signature(
             extension, app, args.development_team, args.media_extension_profile)
-        record['mediaExtension'] = {'bundle': str(extension), 'executableSHA256': digest(extension_executable),
+        record['mediaExtension'] = {'bundle': str(extension), 'extensions': sorted(selected),
+                                    'executableSHA256': digest(extension_executable),
                                     'dependencies': sorted(str(file.relative_to(frameworks)) for file in closure),
                                     **extension_signing}
-        record['transportPreview'] = verify_transport_preview(
-            transport_preview, frameworks, minimum, args.development_team)
+        if transport_preview:
+            record['transportPreview'] = verify_transport_preview(
+                transport_preview, frameworks, minimum, args.development_team, destination, transport)
     if args.playback_seconds:
         command = [executable, '--fixture', args.fixture.resolve(), '--duration', str(args.playback_seconds),
                    '--report', root / 'playback.json', '--audio', 'audible' if args.audible else 'muted']
@@ -556,14 +612,20 @@ def main():
     parser.add_argument('--audible', action='store_true')
     parser.add_argument('--development-team')
     parser.add_argument('--media-extension', action='store_true',
-                        help='embed the format reader in the macOS source consumer')
+                        help='embed the macOS recording reader and any required Quick Look preview')
+    parser.add_argument('--reader-extensions', nargs='+', choices=READER_EXTENSIONS,
+                        help='filename extensions for the package reader (default: all four)')
     parser.add_argument('--media-extension-profile', help='installed macOS development profile name for the reader')
     parser.add_argument('--device', help='install and execute the development check on this physical device')
     parser.add_argument('--jobs', type=int, default=4)
     parser.add_argument('--configuration', choices=['Debug', 'Release'], default='Debug')
     args = parser.parse_args()
-    if args.media_extension and (args.package or args.destination != 'macos-arm64'):
-        parser.error('--media-extension requires --deps-prefix and macos-arm64')
+    if args.reader_extensions and not (args.media_extension and args.package):
+        parser.error('--reader-extensions requires --media-extension and --package')
+    if args.media_extension and DESTINATIONS[args.destination][0] != 'macosx':
+        parser.error('--media-extension requires a macOS destination')
+    if args.media_extension and not args.package and args.destination != 'macos-arm64':
+        parser.error('the source media extension requires macos-arm64')
     if args.media_extension_profile and (not args.media_extension or not args.development_team):
         parser.error('--media-extension-profile requires --media-extension and --development-team')
     if args.media_extension and args.development_team and not args.media_extension_profile:
@@ -589,7 +651,8 @@ def main():
         parser.error('jobs must be positive')
     default_root = '.local/build/package-consumer' if args.package else '.local/build/consumer'
     if args.media_extension:
-        default_root = '.local/build/media-extension-consumer'
+        default_root = ('.local/build/package-reader-consumer' if args.package
+                        else '.local/build/media-extension-consumer')
     args.build_root = args.build_root or ROOT / default_root / args.destination
     try:
         build(args)

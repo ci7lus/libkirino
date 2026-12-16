@@ -1,0 +1,30 @@
+targets:
+  KirinoMac:
+    dependencies:
+      - target: KirinoTransportPreview
+        link: false
+        embed: true
+  KirinoTransportPreview:
+    type: app-extension
+    platform: macOS
+    deploymentTarget: '15.4'
+    sources:
+      - path: ../../extensions/transport-preview/PreviewViewController.swift
+    settings:
+      PRODUCT_NAME: KirinoTransportPreview
+      PRODUCT_BUNDLE_IDENTIFIER: io.github.ci7lus.libkirino.test.transportpreview
+      APPLICATION_EXTENSION_API_ONLY: YES
+      CODE_SIGN_STYLE: Manual
+      CODE_SIGN_IDENTITY: Apple Development
+      CODE_SIGN_ENTITLEMENTS: TransportPreview.entitlements
+      ENABLE_DEBUG_DYLIB: NO
+    info:
+      path: TransportPreview-Info.plist
+      properties:
+        KirinoTransportExtensions: [ts, m2ts, mts]
+        NSExtension:
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PreviewViewController
+          NSExtensionPointIdentifier: com.apple.quicklook.preview
+          NSExtensionAttributes:
+            QLSupportedContentTypes: [public.mpeg-2-transport-stream, public.avchd-mpeg-2-transport-stream]
+            QLIsDataBasedPreview: false

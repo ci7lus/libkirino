@@ -1535,6 +1535,9 @@ static WindowResult acquire_recording(const KirinoSource &source, const WindowRe
     KirinoInputInfo classified{};
     kirino_input_info(input.get(), &classified);
     const bool mmt = classified.inner == KIRINO_INNER_MMT && classified.outer == KIRINO_OUTER_TLV;
+    if (window && window->formats != RecordingFormats::all &&
+        window->formats != (mmt ? RecordingFormats::mmts : RecordingFormats::transport))
+      return failure(KIRINO_UNSUPPORTED);
     if (reopen_mmt && classified.observed_begin != physical_start)
       return failure(KIRINO_SOURCE_CHANGED);
     if (reopen_mmt && physical_start && !mmt)

@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: MPL-2.0
+framework module KirinoMediaReader {
+  umbrella header "KirinoMediaReader.h"
+  link "c++"
+  link "z"
+  link "iconv"
+  link framework "AudioToolbox"
+  link framework "CoreFoundation"
+  link framework "CoreGraphics"
+  link framework "CoreVideo"
+  link framework "CoreMedia"
+  link framework "Foundation"
+  link framework "MediaExtension"
+  export *
+}

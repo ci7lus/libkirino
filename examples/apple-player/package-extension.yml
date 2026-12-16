@@ -1,0 +1,12 @@
+include:
+  - project.yml
+  - format-reader.yml
+  - transport-preview.yml
+targets:
+  KirinoFormatReader:
+    sources:
+      - path: PackageFormatReader.m
+    dependencies:
+      - package: KirinoPlayer
+        product: KirinoMediaReader
+      - sdk: MediaExtension.framework

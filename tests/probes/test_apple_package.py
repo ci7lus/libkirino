@@ -3,6 +3,7 @@
 """Exercise package load-closure validation with real Mach-O libraries."""
 from pathlib import Path
 import argparse
+import itertools
 import json
 import os
 import plistlib
@@ -24,6 +25,90 @@ class PackageTests(unittest.TestCase):
                 subprocess.run(['swift-format', 'lint', '--strict', '--configuration',
                                 ROOT / '.swift-format', '--assume-filename', 'Package.swift', '-'],
                                input=apple_package.package_manifest(targets), text=True, check=True)
+
+    def test_reader_is_a_separate_product_and_shares_only_its_runtime_dependencies(self):
+        import apple_package
+        native = {apple_package.framework_name(name): name for name in
+                  ('libavcodec.63.dylib', 'libavutil.61.dylib', 'libavfilter.12.dylib',
+                   'libaribtlv.0.dylib', 'libswresample.7.dylib')}
+        targets = ['KirinoAppleBridge', 'KirinoMediaReader', *native]
+        urls = {name: (f'https://example.org/{name}.xcframework.zip', 'd' * 64) for name in targets}
+        with tempfile.TemporaryDirectory() as tmp:
+            for remote in [None, urls]:
+                manifest = apple_package.package_manifest(native, include_reader=True,
+                                                          remote_artifacts=remote)
+                (Path(tmp) / 'Package.swift').write_text(manifest)
+                result = json.loads(subprocess.check_output(
+                    ['swift', 'package', '--package-path', tmp, 'dump-package']))
+                products = {entry['name']: entry['targets'] for entry in result['products']}
+                self.assertEqual(products['KirinoPlayer'], ['KirinoPlayer'])
+                self.assertEqual(products['KirinoMediaReader'],
+                                 ['KirinoMediaReader', *sorted(set(native) - {'KirinoNative_avfilter_12'})])
+                player = next(t for t in result['targets'] if t['name'] == 'KirinoPlayer')
+                self.assertNotIn('KirinoMediaReader', json.dumps(player))
+                self.assertEqual(sorted(t['name'] for t in result['targets'] if t['type'] == 'binary'),
+                                 sorted(targets))
+
+    def test_app_selects_reader_and_preview_types_for_every_extension_subset(self):
+        import apple_consumer
+        mmt = 'io.github.ci7lus.libkirino.mmt-tlv'
+        link = 'io.github.ci7lus.libkirino.test.recording'
+        ts = 'public.mpeg-2-transport-stream'
+        avchd = 'public.avchd-mpeg-2-transport-stream'
+        for count in range(1, 5):
+            for names in itertools.combinations(('ts', 'm2ts', 'mts', 'mmts'), count):
+                with self.subTest(names=names), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    reader = root / 'FormatReader-Info.plist'
+                    preview = root / 'TransportPreview-Info.plist'
+                    reader.write_bytes(plistlib.dumps({
+                        'EXAppExtensionAttributes': {},
+                        'UTExportedTypeDeclarations': [{'UTTypeIdentifier': t} for t in (mmt, link)],
+                    }))
+                    transport = set(names) - {'mmts'}
+                    types = set()
+                    if 'ts' in names:
+                        types.add(ts)
+                    if transport & {'m2ts', 'mts'}:
+                        types.add(avchd)
+                    if transport:
+                        preview.write_bytes(plistlib.dumps({'NSExtension': {'NSExtensionAttributes': {}}}))
+                    apple_consumer.select_reader_extensions(root, set(names))
+                    info = plistlib.loads(reader.read_bytes())
+                    attrs = info['EXAppExtensionAttributes']
+                    exported = ({link} if transport else set()) | ({mmt} if 'mmts' in names else set())
+                    self.assertEqual(attrs['MTUTTypeArray'], sorted(types | exported))
+                    self.assertEqual(attrs['MTFileNameExtensionArray'],
+                                     sorted(set(names) | ({'kirinoql'} if transport else set())))
+                    self.assertEqual({t['UTTypeIdentifier'] for t in info['UTExportedTypeDeclarations']}, exported)
+                    if transport:
+                        info = plistlib.loads(preview.read_bytes())
+                        self.assertEqual(info['KirinoTransportExtensions'], sorted(transport))
+                        attrs = info['NSExtension']['NSExtensionAttributes']
+                        self.assertEqual(attrs['QLSupportedContentTypes'], sorted(types))
+                    else:
+                        self.assertFalse(preview.exists())
+
+    def test_reader_archive_allows_ffmpeg_references_but_rejects_definitions(self):
+        import apple_package
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, obj, archive = root / 'reader.c', root / 'reader.o', root / 'reader.a'
+
+            def build(body):
+                source.write_text(body)
+                subprocess.run(['xcrun', 'clang', '-c', source, '-o', obj], check=True)
+                subprocess.run(['xcrun', 'libtool', '-static', '-o', archive, obj], check=True)
+
+            reader = 'int av_version_info(void); int KirinoCreateMediaReader(void) { return av_version_info(); }'
+            build(reader)
+            apple_package.validate_reader_archive(archive)
+            build(reader + 'int av_version_info(void) { return 1; }')
+            with self.assertRaisesRegex(ValueError, 'embedded FFmpeg definition.*_av_version_info'):
+                apple_package.validate_reader_archive(archive)
+            build('int missing_factory(void) { return 1; }')
+            with self.assertRaisesRegex(ValueError, 'unexpected format reader exports'):
+                apple_package.validate_reader_archive(archive)
 
     def test_consumer_resigns_framework_after_headers_are_stripped(self):
         import apple_consumer
@@ -215,7 +300,7 @@ class PackageTests(unittest.TestCase):
             prefix.mkdir()
             lock = json.loads((ROOT / 'dependencies/lock.json').read_text())
             (prefix / 'manifest.json').write_text(json.dumps({
-                'identity': {'destination': 'macos-arm64', 'lock': lock}, 'files': []}))
+                'identity': {'destination': 'macos-arm64', 'application_extension_safe': True, 'lock': lock}, 'files': []}))
             output = root / 'package'
             args = argparse.Namespace(prefix=[f'macos-arm64={prefix}'], output=output,
                                       build_root=output / 'build', jobs=1)

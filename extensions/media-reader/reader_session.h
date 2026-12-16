@@ -57,7 +57,7 @@ private:
 
 class ReaderSession {
 public:
-  ReaderSession(MEByteSource *, int64_t);
+  ReaderSession(MEByteSource *, int64_t, RecordingFormats formats = RecordingFormats::all);
   ~ReaderSession();
   ReaderSession(const ReaderSession &) = delete;
   ReaderSession &operator=(const ReaderSession &) = delete;

@@ -61,6 +61,26 @@ class PlaybackBuildIdentityTests(unittest.TestCase):
             self.assertEqual(value['sample']['inputsSHA256'],
                 module.generate(root, sample, library, [], dependency, 'Debug', sample_inputs=copied)['sample']['inputsSHA256'])
 
+    def test_reader_extensions_distinguish_inputs_independently_of_order_and_duplicates(self):
+        module = self.load()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sample, library = root / 'sample', root / 'library'
+            sample.mkdir()
+            library.mkdir()
+            dependency = root / 'manifest.json'
+            dependency.write_text('{}')
+
+            def identity(extensions):
+                value = module.generate(root, sample, library, [], dependency, 'Debug',
+                                        sample_inputs=sample, reader_extensions=extensions)
+                return value['sample']['inputsSHA256']
+
+            self.assertEqual(identity(None), module.hash_files(sample, []))
+            self.assertEqual(len({identity([name]) for name in ('ts', 'mts', 'm2ts', 'mmts')}), 4)
+            self.assertEqual(identity(['mts', 'ts']), identity(['ts', 'mts', 'ts']))
+            self.assertNotEqual(identity(['mts', 'ts']), identity(['mts']))
+
     def test_missing_identity_is_not_inferred(self):
         module = self.load()
         with tempfile.TemporaryDirectory() as directory:

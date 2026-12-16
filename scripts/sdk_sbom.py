@@ -18,6 +18,18 @@ SOURCE_ARCHIVE = 'CorrespondingSource.tar.xz'
 CONTEXT = 'https://spdx.org/rdf/3.0.1/spdx-context.jsonld'
 REPOSITORY = 'https://github.com/ci7lus/libkirino'
 BRIDGE = 'KirinoAppleBridge'
+READER = 'KirinoMediaReader'
+
+
+def first_party_targets(destinations):
+    return [BRIDGE, READER] if any(d.startswith('macos-') for d in destinations) else [BRIDGE]
+
+
+def reader_dependencies(native_targets):
+    # Only the player's deinterlacer uses avfilter.
+    return sorted(name for name, dylib in native_targets.items()
+                  if not re.fullmatch(r'libavfilter(?:\.\d+)*\.dylib', dylib))
+
 
 DYLIB_DEPENDENCIES = {'libavcodec.dylib': 'ffmpeg', 'libavformat.dylib': 'ffmpeg',
     'libavutil.dylib': 'ffmpeg', 'libavfilter.dylib': 'ffmpeg',
@@ -171,13 +183,14 @@ def write_sbom(package, version, build_revision, source, destinations, native_ta
     package = Path(package)
     if type(source['dirty']) is not bool:
         raise ValueError('source dirty state must be boolean')
-    if BRIDGE in native_targets:
-        raise ValueError('bridge must not be listed as a native target')
+    own = first_party_targets(destinations)
+    if {BRIDGE, READER}.intersection(native_targets):
+        raise ValueError('first-party frameworks must not be listed as native targets')
     if (Path(source['path']).name != source['path'] or
             (checksums is None and source['path'] != SOURCE_ARCHIVE) or
             digest(package / SOURCE_ARCHIVE) != source['sha256']):
         raise ValueError('corresponding source archive checksum mismatch')
-    if checksums is not None and (source['dirty'] or set(checksums) != {BRIDGE, *native_targets}):
+    if checksums is not None and (source['dirty'] or set(checksums) != {*own, *native_targets}):
         raise ValueError('release requires clean source and complete framework checksums')
     graph, agent = _new_graph()
     nodes, add = graph.nodes, graph.add
@@ -196,7 +209,7 @@ def write_sbom(package, version, build_revision, source, destinations, native_ta
         graph, package / 'Provenance/dependencies/lock.json', source_revision, source_node,
         solar[0] if solar else None)
     frameworks = {}
-    for target in [BRIDGE, *sorted(native_targets)]:
+    for target in [*own, *sorted(native_targets)]:
         node = add(f'framework/{target}', 'software_Package', target,
                    software_packageVersion=version.version)
         frameworks[target] = node
@@ -211,6 +224,11 @@ def write_sbom(package, version, build_revision, source, destinations, native_ta
             relationship('hasPrerequisite', original, [upstream[dep]])
         else:
             relationship('hasPrerequisite', node, [build_source, *upstream.values()])
+    if READER in frameworks:
+        license_for(frameworks[READER], 'MPL-2.0')
+        relationship('hasPrerequisite', frameworks[READER], [table])
+        relationship('dependsOn', frameworks[READER],
+                     [frameworks[name] for name in reader_dependencies(native_targets)])
     relationship('contains', product, list(frameworks.values()))
     relationship('dependsOn', product, list(frameworks.values()))
     relationship('hasPrerequisite', frameworks[BRIDGE], [table])
@@ -227,11 +245,12 @@ def write_sbom(package, version, build_revision, source, destinations, native_ta
         relationship('hasInput', build, [prefix])
         relationship('invokedBy', build, [agent])
         relationship('hasInput', build, [build_source, lock_node, *upstream.values()])
+        names = [*first_party_targets([destination]), *sorted(native_targets)]
         slices = [file(f'slice/{destination}/{target}', f'{destination}/{target}.framework')
-                  for target in frameworks]
+                  for target in names]
         relationship('hasOutput', build, slices)
-        for framework, output in zip(frameworks.values(), slices):
-            relationship('hasPrerequisite', framework, [output])
+        for name, output in zip(names, slices):
+            relationship('hasPrerequisite', frameworks[name], [output])
         slice_outputs.extend(slices)
     parameters = {'version': version.version, 'build': version.build,
                   'dirty': str(source['dirty']).lower()}
@@ -363,16 +382,27 @@ def read_sbom(package):
         frameworks = targets(product, 'contains')
         if sum(node.get('name') == BRIDGE for node in frameworks) != 1:
             raise ValueError('missing or duplicate SDK bridge')
+        readers = [f for f in frameworks if f['name'] == READER]
+        if len(readers) != int(READER in first_party_targets(destinations)):
+            raise ValueError('unexpected SDK reader count')
         for framework in frameworks:
             if framework['type'] != 'software_Package':
                 raise ValueError('invalid SDK framework element')
-            if framework['name'] == BRIDGE:
+            if framework['name'] in (BRIDGE, READER):
                 continue
             originals = [node for node in targets(framework, 'hasPrerequisite')
                          if node['type'] == 'software_File' and node.get('name', '').endswith('.dylib')]
             if len(originals) != 1 or framework['name'] in native_targets:
                 raise ValueError('ambiguous SDK framework original dylib')
             native_targets[framework['name']] = originals[0]['name']
+        if readers:
+            deps = sorted(node['name'] for node in targets(readers[0], 'dependsOn'))
+            if deps != reader_dependencies(native_targets):
+                raise ValueError('inconsistent SDK reader dependencies')
+            slices = sorted(node['name'] for node in targets(readers[0], 'hasPrerequisite')
+                            if node['type'] == 'software_File' and node['name'].endswith('.framework'))
+            if slices != sorted(f'{d}/{READER}.framework' for d in destinations if d.startswith('macos-')):
+                raise ValueError('inconsistent SDK reader slices')
         releases = [node for node in nodes.values() if node['type'] == 'build_Build' and node.get('name') == 'SDK release']
         if len(releases) > 1:
             raise ValueError('duplicate SPDX release build')

@@ -10,6 +10,9 @@ shasum -a 256 KirinoPlayer-{{tag}}.zip
 Xcodeで展開した`KirinoPlayer`ディレクトリをローカルパッケージとして追加し、アプリのターゲットに`KirinoPlayer`製品を追加してください。
 [同梱の対応ソース](CorrespondingSource.tar.xz)は[リリースのソースアーカイブ]({{source_url}})からも取得できます。展開後の`libkirino-source/packaging/REBUILD.md`に再ビルド手順があります。
 
+- [macOSアプリにMediaExtensionを組み込む](Provenance/docs/guides/media-reader.md)
+- [KirinoCreateMediaReaderの仕様](Provenance/docs/api/media-reader.md)
+- [変更したFFmpegで再リンクする](Provenance/packaging/REBUILD.md#relink-reader)
 - [アプリからSBOMを取得する](Provenance/docs/guides/sbom.md)
 - [KirinoSDK.sbomData()の仕様](Provenance/docs/api/sdk.md)
 - [libkirinoのライセンス](LICENSE)

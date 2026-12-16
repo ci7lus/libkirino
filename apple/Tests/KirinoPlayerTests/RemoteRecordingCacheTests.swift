@@ -67,6 +67,38 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(server.requests.count, requests)
   }
 
+  func testRecordingProgressReportsOnlyRetainedFileBytes() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let data = try Data(contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
+    let server = try HTTPFixtureServer(.range, body: data)
+    let output = await OutputActor.run {
+      let backend = FakeOutput()
+      backend.autoComplete = true
+      return AppleOutput(backend: backend)
+    }
+    let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+    addTeardownBlock {
+      await session.stop()
+      server.stop()
+    }
+    let capacity = 188 * 64
+    _ = try await session.prepare(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))),
+      buffering: .init(pastBufferBytes: capacity, futureBufferBytes: 0))
+    let observation = try await session.observeInformation([.progress])
+    var iterator = observation.makeAsyncIterator()
+    let initial = try await iterator.next()
+    await observation.cancel()
+    guard case .progress(let position) = initial?.values.first else {
+      return XCTFail("Expected recording progress")
+    }
+    let retained = try XCTUnwrap(position.recordingCacheByteRange)
+    XCTAssertFalse(retained.isEmpty)
+    XCTAssertLessThanOrEqual(retained.upperBound, UInt64(data.count))
+    XCTAssertEqual(retained.count, min(capacity, Int(retained.upperBound)))
+  }
+
   private func confirmTS(_ opened: OpenedRawInput, owner: RemoteRecordingInput) throws {
     let native = try NativeInput(opened.driver)
     defer { withExtendedLifetime(native) {} }
@@ -98,11 +130,14 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
       server.stop()
     }
     let first = try await owner.openFresh()
+    XCTAssertNil(owner.recordingCacheByteRange)
     try confirmTS(first, owner: owner)
     XCTAssertEqual(try readToEnd(first.driver), data)
+    XCTAssertEqual(owner.recordingCacheByteRange, 0..<UInt64(data.count))
     first.driver.cancel()
 
     let reopened = try await owner.openFresh()
+    XCTAssertNil(owner.recordingCacheByteRange)
     let offset = 188 * 3
     let seek = reopened.driver.seek(Int64(offset), whence: KIRINO_SEEK_SET)
     XCTAssertEqual(seek.status, KIRINO_OK)
@@ -289,11 +324,17 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
     let requests = server.requests.count
     let oldEpoch = await session.epoch
     let snapshot = await session.position()
-    _ = try await session.seek(toElapsed: try XCTUnwrap(snapshot.elapsed), mode: .exact)
+    let retained = try XCTUnwrap(snapshot.recordingCacheByteRange)
+    let seek = try await session.seek(toElapsed: try XCTUnwrap(snapshot.elapsed), mode: .exact)
+    let after = try XCTUnwrap(seek.actual.recordingCacheByteRange)
+    XCTAssertEqual(after.lowerBound, retained.lowerBound)
+    XCTAssertGreaterThanOrEqual(after.upperBound, retained.upperBound)
     XCTAssertEqual(server.requests.count, requests)
     inputAssertEqual(await session.inputCapabilities?.recordingCache, .hit)
     inputAssertTrue(await session.epoch > oldEpoch)
     inputAssertTrue(await session.state != .failed)
+    await session.stop()
+    inputAssertEqual(await session.position().recordingCacheByteRange, nil)
   }
   func testCachedBackwardSeekRetainsMeasuredRecordingDuration() async throws {
     try await assertCachedBackwardSeek(response: .range, mode: .exact)
@@ -394,6 +435,7 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
     ] {
       _ = try await session.prepare(PlaybackSourceContext(.file(url)), buffering: buffers)
       inputAssertTrue(await session.dvrSession == nil)
+      inputAssertEqual(await session.position().recordingCacheByteRange, nil)
       await session.stop()
     }
   }

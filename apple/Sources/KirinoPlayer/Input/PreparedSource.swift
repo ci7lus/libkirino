@@ -222,6 +222,7 @@ final class PreparedSource: @unchecked Sendable {
     }
   #endif
   private let remoteRecording: RemoteRecordingInput?
+  var recordingCacheByteRange: Range<UInt64>? { remoteRecording?.recordingCacheByteRange }
   private enum DVRSource {
     case history(DVRPlaybackSource)
     case live(owner: DVRSession)

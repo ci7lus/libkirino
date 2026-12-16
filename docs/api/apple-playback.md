@@ -195,6 +195,21 @@ if case .available = position.seekCapabilities.byteFraction {
 既知の能力や値による拒否は出力を破棄する前に行います。受理後のI/O、入力変更、復帰上限による失敗は障害として通知し、古いサンプルを新しい世代の現在位置として返しません。連続するシークでは最新の要求を優先します。  
 録画開始日時は、経過0秒に対応する推定放送日時です。TSではTOTの放送日時から、その入力位置に対応する経過時間を引きます。端末時計やコールバック到着時の再生時計、バイト割合は使いません。準備後にTOTが届いた場合も、原点と時計の根拠がそろうと更新します。推定値のほか、上下限、精度、根拠、取得できない理由を確認してください。同じソースで成立した推定日時は、その後の連続性の不明化と区別して保持します。
 
+### 録画キャッシュの保持範囲
+
+`position()`と`.progress`通知の`PlaybackPositionSnapshot.recordingCacheByteRange`から、HTTPのTS録画で過去キャッシュに残っている範囲を取得できます。単位は元ファイルのバイトで、上限の位置は含みません。ライブDVRの履歴やHTTP受信キュー内のデータも含みません。キャッシュが空、無効、または利用できない場合は`nil`です。
+
+```swift
+func cachedFraction(_ position: PlaybackPositionSnapshot) -> Range<Double>? {
+    guard let bytes = position.recordingCacheByteRange,
+          let length = position.bytePosition?.length, length > 0 else { return nil }
+    let total = Double(length)
+    return (Double(bytes.lowerBound) / total)..<(Double(bytes.upperBound) / total)
+}
+```
+
+再生中は通常の進行通知に合わせて範囲が更新されます。範囲の出現・消失や一時停止中の変化は、再生時計が次の秒に進むのを待たずに通知されます。範囲を取得してもデータは固定されません。範囲内へのシークでも、指定方法やデコードに必要なデータの有無によってはHTTPで再取得されます。
+
 ## 録画のシーク
 
 有限の録画に対する`seek(toElapsed:mode:)`の既定値は`.approximate`です。録画のバイトレートと観測済みの位置を使い、得られなければ総バイト長と推定再生時間から、指定時刻に対応する物理バイト位置を求めます。その位置に一度シークし、要求時刻と実際に到達した位置を返します。  

@@ -308,6 +308,9 @@ KirinoStatus kirino_remote_cache_create(KirinoSourceIdentity *, uint64_t past_by
 void kirino_remote_cache_retain(KirinoRemoteCache *);
 void kirino_remote_cache_release(KirinoRemoteCache *);
 void kirino_remote_cache_cancel(KirinoRemoteCache *);
+/* Snapshot of the nonempty raw byte interval [begin, end) in the current ring.
+ * False if unavailable. The snapshot neither pins bytes nor guarantees a seek. */
+bool kirino_remote_cache_retained_range(KirinoRemoteCache *, uint64_t *begin, uint64_t *end);
 KirinoStatus kirino_remote_cache_feed(KirinoRemoteCache *, const uint8_t *, size_t,
                                       uint64_t raw_offset, KirinoDVRFailureDetail *detail);
 KirinoStatus kirino_remote_cache_reader_create(KirinoRemoteCache *, KirinoTime,

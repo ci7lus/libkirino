@@ -66,6 +66,7 @@ final class BufferingFallbackTests: XCTestCase, @unchecked Sendable {
       buffering: Self.buffers)
     XCTAssertEqual(catalog.capabilities.buffering, .unsupported(.mmtTransport))
     try await playsAudioAndVideo(session)
+    inputAssertEqual(await session.position().recordingCacheByteRange, nil)
     await session.stop()
   }
 
@@ -79,8 +80,10 @@ final class BufferingFallbackTests: XCTestCase, @unchecked Sendable {
     let buffered = try await session.prepare(
       PlaybackSourceContext(.http(request)), buffering: Self.buffers)
     XCTAssertEqual(buffered.capabilities.buffering, .active)
+    inputAssertTrue(await session.position().recordingCacheByteRange != nil)
     let plain = try await session.prepare(PlaybackSourceContext(.http(request)))
     XCTAssertEqual(plain.capabilities.buffering, .inactive)
+    inputAssertEqual(await session.position().recordingCacheByteRange, nil)
     await session.stop()
   }
 }

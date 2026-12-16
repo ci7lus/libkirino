@@ -8,7 +8,7 @@
 |---|---|---|
 | TSライブ | 正規化した188バイトTSの履歴 | DVRへの移行、履歴シーク、ライブ復帰、書き出し・録画 |
 | MMTライブ | 完全な元のTLVパケットと独立した索引 | 同じDVR API。再開にIPヘッダーのコンテキスト、シグナリング、アクセス点が必要です。 |
-| HTTPのTS録画 | 過去キャッシュ | 保持済み範囲へのシークで再取得を省きます。キャッシュ外ではHTTPの能力に従います。 |
+| HTTPのTS録画 | 過去キャッシュ | [保持範囲をバイト単位で取得](../api/apple-playback.md#録画キャッシュの保持範囲)できます。時刻シークで再開に必要なデータがそろっていれば再取得が省かれます。 |
 | HTTPのMMT録画 | キャッシュなし | 通常の録画再生・シーク。`buffering`は`.unsupported(.mmtTransport)`です。 |
 | ローカル録画 | リングなし | ファイルを読み直す通常の録画シークを使います。 |
 
@@ -119,6 +119,12 @@ func saveRange(
 ## C APIで組み込む
 
 宣言は[`kirino/dvr.h`](../../core/include/kirino/dvr.h)、入力と解析の契約は[コアC API](../api/core.md)を参照してください。
+
+### HTTP録画のキャッシュ
+
+`kirino_remote_cache_retained_range(cache, &begin, &end)`で`true`が返された場合に限り、元ファイルの保持範囲を`[begin, end)`として参照できます。
+
+### ライブDVR
 
 1. `KirinoDVRLimits`の各上限を設定し、`kirino_dvr_validate_limits`で検査します。`kirino_dvr_recommended_total_bytes`は総量の計算用です。索引件数の自動設定には`KIRINO_DVR_AUTOMATIC_INDEX_ENTRIES`を使います。明示的な0は無効です。
 2. `kirino_dvr_create`で所有者を作り、`kirino_dvr_bind_source`で生入力・受信・接続を関連付けます。`kirino_dvr_feed`へ元の入力オフセットとバイト列を渡します。前方の欠落は部分パケットを破棄し、新しい履歴時系列を始めます。

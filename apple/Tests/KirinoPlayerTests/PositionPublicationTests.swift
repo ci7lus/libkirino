@@ -76,6 +76,26 @@ final class PositionPublicationTests: XCTestCase {
     XCTAssertNotNil(published)
     XCTAssertNil(published?.elapsed)
   }
+  func testCachePresenceIsImmediateAndGrowthFollowsPlaybackTicks() {
+    var gate = PositionPublication()
+    let now = ContinuousClock.now
+    var snapshot = value(10)
+    XCTAssertNotNil(gate.consider(snapshot, now: now))
+    snapshot.recordingCacheByteRange = 0..<400
+    XCTAssertNotNil(gate.consider(snapshot, now: now))
+    snapshot.recordingCacheByteRange = 100..<500
+    XCTAssertNil(gate.consider(snapshot, now: now))
+    var next = value(100)
+    next.recordingCacheByteRange = snapshot.recordingCacheByteRange
+    XCTAssertEqual(gate.consider(next, now: now)?.recordingCacheByteRange, 100..<500)
+    next.recordingCacheByteRange = nil
+    XCTAssertNotNil(gate.consider(next, now: now))
+    var paused = value(100, state: .paused)
+    paused.recordingCacheByteRange = 100..<500
+    XCTAssertNotNil(gate.consider(paused, now: now))
+    paused.recordingCacheByteRange = 200..<600
+    XCTAssertNotNil(gate.consider(paused, now: now))
+  }
   func testByteMotionDoesNotBypassGate() {
     var gate = PositionPublication()
     let now = ContinuousClock.now

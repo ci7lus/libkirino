@@ -177,6 +177,17 @@ void kirino_remote_cache_cancel(KirinoRemoteCache *c) {
   }
 }
 
+bool kirino_remote_cache_retained_range(KirinoRemoteCache *c, uint64_t *begin, uint64_t *end) {
+  if (!c || !begin || !end)
+    return false;
+  std::lock_guard lock(c->mutex);
+  if (c->cancelled || !c->valid || !c->ring || c->ring->begin() == c->ring->end())
+    return false;
+  *begin = c->ring->begin();
+  *end = c->ring->end();
+  return true;
+}
+
 KirinoStatus kirino_remote_cache_feed(KirinoRemoteCache *c, const uint8_t *bytes, size_t count,
                                       uint64_t offset, KirinoDVRFailureDetail *detail) {
   return kirino::dvr::call(detail, KIRINO_DVR_STAGE_FEED, [&]() -> KirinoStatus {

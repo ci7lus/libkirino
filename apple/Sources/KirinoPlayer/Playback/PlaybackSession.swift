@@ -247,13 +247,15 @@ public actor PlaybackSession {
       state: state, seekInFlight: seeking != nil,
       capabilities: info?.capabilities ?? catalog?.capabilities,
       context: { recordingSeekContext(information: info, reusing: query) })
-    let before = positionTracker.current.revision
+    let before = positionTracker.current
     let value = positionTracker.update(
       clock: anchored ? positionClock : .invalid, sample: sampleOverride ?? query.stamp,
       origin: p?.recordingStart ?? source?.recordingStart ?? .unobserved,
       capabilities: p?.capabilities ?? catalog?.capabilities, scope: scope, state: state,
-      elapsedSeek: approximate)
-    if notify, value.revision != before {
+      elapsedSeek: approximate, recordingCacheByteRange: source?.recordingCacheByteRange)
+    if value.revision != before.revision,
+      notify || value.recordingCacheByteRange != before.recordingCacheByteRange
+    {
       informationProgressChanged(value, immediate: immediate)
     }
   }
@@ -4936,7 +4938,14 @@ public actor PlaybackSession {
       if audioSupply.phase == .drained && !hasPendingAudio && startup == .waitingForAudio {
         startup = .waitingForMedia
       }
-      if state == .playing || state == .buffering { _ = await pump() }
+      if state == .playing || state == .buffering {
+        _ = await pump()
+      } else if state == .ready || state == .paused,
+        catalog?.capabilities.finite == true, catalog?.capabilities.buffering == .active
+      {
+        // The worker can fill the cache while the presentation clock is stopped.
+        publishPosition()
+      }
     case .audioSelection(let result, _):
       guard let catalog, result.sourceID == catalog.sourceID,
         result.requestRevision == audioIntent.revision,

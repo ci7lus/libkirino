@@ -30,6 +30,9 @@ public struct PlaybackPositionSnapshot: Sendable, Equatable {
   public let recordingTime: RecordingTimeInformation?
   public let timeFraction: Double?
   public let bytePosition: PlaybackBytePosition?
+  /// Raw file bytes retained by the HTTP TS recording cache, if any.
+  /// A seek inside this range may still need an HTTP request.
+  public internal(set) var recordingCacheByteRange: Range<UInt64>? = nil
   public let recordingStart: RecordingStartInformation
   public let seekCapabilities: PlaybackSeekCapabilities
   public internal(set) var knownTimeRange: SeekTimeRange? = nil

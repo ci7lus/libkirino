@@ -25,6 +25,8 @@ struct PositionPublication {
         || old.seekCapabilities != value.seekCapabilities
         || old.bytePosition?.length != value.bytePosition?.length
         || (old.bytePosition == nil) != (value.bytePosition == nil)
+        || (old.recordingCacheByteRange == nil) != (value.recordingCacheByteRange == nil)
+        || (value.state != .playing && old.recordingCacheByteRange != value.recordingCacheByteRange)
       let tick: Bool
       if let second = second(value.elapsed) {
         tick = second != self.second(old.elapsed)

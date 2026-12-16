@@ -25,6 +25,12 @@ final class RemoteRecordingCache: @unchecked Sendable {
         handle, $0.bindMemory(to: UInt8.self).baseAddress, data.count, offset, nil)
     }
   }
+  var retainedRange: Range<UInt64>? {
+    var begin: UInt64 = 0
+    var end: UInt64 = 0
+    guard kirino_remote_cache_retained_range(handle, &begin, &end) else { return nil }
+    return begin..<end
+  }
   func copy(at offset: UInt64, maximum: Int) -> InputRead? {
     var data = Data(count: min(4096, maximum))
     let result = data.withUnsafeMutableBytes {

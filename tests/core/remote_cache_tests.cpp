@@ -5,16 +5,43 @@
 #include <iostream>
 using namespace dvr_test;
 
+static KirinoDVRLimits cache_limits() {
+  KirinoDVRLimits limits{};
+  limits.max_total_bytes = 8 * 1024 * 1024;
+  limits.max_index_bytes = 2 * 1024 * 1024;
+  limits.max_index_entries = 1024;
+  limits.max_snapshot_bytes = 65536;
+  limits.max_bootstrap_bytes = 65536;
+  limits.max_readers = 4;
+  limits.max_reader_bytes = 65536;
+  return limits;
+}
+
+void test_retained_range_tracks_raw_offsets_and_reset() {
+  auto limits = cache_limits();
+  constexpr uint64_t capacity = 188 * 64;
+  constexpr uint64_t start = uint64_t{1} << 34;
+  KirinoRemoteCache *cache = nullptr;
+  CHECK_EQ(kirino_remote_cache_create(nullptr, capacity + 1, &limits, &cache, nullptr), KIRINO_OK);
+  uint64_t begin = 0, end = 0;
+  CHECK(!kirino_remote_cache_retained_range(cache, &begin, &end));
+  Bytes data(capacity + 7, 0xff);
+  CHECK_EQ(kirino_remote_cache_feed(cache, data.data(), data.size(), start, nullptr), KIRINO_OK);
+  CHECK(kirino_remote_cache_retained_range(cache, &begin, &end));
+  CHECK_EQ(begin, start + 7);
+  CHECK_EQ(end, start + data.size());
+  CHECK_EQ(kirino_remote_cache_feed(cache, data.data(), 37, 42, nullptr), KIRINO_OK);
+  CHECK(kirino_remote_cache_retained_range(cache, &begin, &end));
+  CHECK_EQ(begin, 42u);
+  CHECK_EQ(end, 79u);
+  kirino_remote_cache_cancel(cache);
+  CHECK(!kirino_remote_cache_retained_range(cache, &begin, &end));
+  kirino_remote_cache_release(cache);
+}
+
 void test_raw_cache_replays_original_wrappers_and_keeps_pin_on_receive() {
   for (size_t stride : {188, 192, 204}) {
-    KirinoDVRLimits limits{};
-    limits.max_total_bytes = 8 * 1024 * 1024;
-    limits.max_index_bytes = 2 * 1024 * 1024;
-    limits.max_index_entries = 1024;
-    limits.max_snapshot_bytes = 65536;
-    limits.max_bootstrap_bytes = 65536;
-    limits.max_readers = 4;
-    limits.max_reader_bytes = 65536;
+    auto limits = cache_limits();
     constexpr size_t capacity = 188 * 193;
     KirinoRemoteCache *cache = nullptr;
     CHECK_EQ(kirino_remote_cache_create(nullptr, capacity, &limits, &cache, nullptr), KIRINO_OK);
@@ -26,6 +53,10 @@ void test_raw_cache_replays_original_wrappers_and_keeps_pin_on_receive() {
     }
     auto raw = clock_test::wrap(stream.bytes, stride);
     CHECK_EQ(kirino_remote_cache_feed(cache, raw.data(), raw.size(), 0, nullptr), KIRINO_OK);
+    uint64_t begin = 0, end = 0;
+    CHECK(kirino_remote_cache_retained_range(cache, &begin, &end));
+    CHECK_EQ(begin, 0u);
+    CHECK_EQ(end, raw.size());
     KirinoDVRReaderResult result{};
     CHECK_EQ(kirino_remote_cache_reader_create(cache, {108000, 90000, 0, true}, &result, nullptr),
              KIRINO_OK);
@@ -52,6 +83,9 @@ void test_raw_cache_replays_original_wrappers_and_keeps_pin_on_receive() {
     Bytes more(capacity, 0xff);
     CHECK_EQ(kirino_remote_cache_feed(cache, more.data(), more.size(), raw.size(), nullptr),
              KIRINO_OK);
+    CHECK(kirino_remote_cache_retained_range(cache, &begin, &end));
+    CHECK_EQ(begin, raw.size());
+    CHECK_EQ(end, raw.size() + capacity);
     Bytes pinned(replay.size());
     auto read = source.read(source.context, pinned.data(), pinned.size());
     pinned.resize(read.count);
@@ -73,14 +107,7 @@ void test_raw_cache_replays_original_wrappers_and_keeps_pin_on_receive() {
 }
 
 void test_past_only_capacity_and_independent_reader_cancellation() {
-  KirinoDVRLimits limits{};
-  limits.max_total_bytes = 8 * 1024 * 1024;
-  limits.max_index_bytes = 2 * 1024 * 1024;
-  limits.max_index_entries = 1024;
-  limits.max_snapshot_bytes = 65536;
-  limits.max_bootstrap_bytes = 65536;
-  limits.max_readers = 4;
-  limits.max_reader_bytes = 65536;
+  auto limits = cache_limits();
   limits.max_future_bytes = 188 * 32;
   for (uint64_t past : {uint64_t(0), uint64_t(188 * 64 + 1)}) {
     KirinoRemoteCache *cache = nullptr;
@@ -97,6 +124,8 @@ void test_past_only_capacity_and_independent_reader_cancellation() {
     }
     CHECK_EQ(kirino_remote_cache_feed(cache, s.bytes.data(), s.bytes.size(), 0, nullptr),
              KIRINO_OK);
+    uint64_t begin = 0, end = 0;
+    CHECK_EQ(kirino_remote_cache_retained_range(cache, &begin, &end), past != 0);
     KirinoDVRReaderResult reader{};
     CHECK_EQ(kirino_remote_cache_reader_create(cache, {108000, 90000, 0, true}, &reader, nullptr),
              KIRINO_OK);
@@ -159,6 +188,12 @@ void test_range_lookup_avoids_point_sized_scratch_and_obeys_total_budget() {
   CHECK_EQ(kirino_remote_cache_reader_create(c, target, &reader, nullptr), KIRINO_OK);
   CHECK(reader.reader);
   kirino_dvr_reader_release(reader.reader);
+  // A failed non-contiguous feed invalidates the old ring even if it still owns pages.
+  credit = c->budget->reserve(size_t(limits.max_total_bytes) - c->budget->used());
+  uint64_t begin = 0, end = 0;
+  CHECK(kirino_remote_cache_retained_range(c, &begin, &end));
+  CHECK_EQ(kirino_remote_cache_feed(c, s.bytes.data(), 188, 0, nullptr), KIRINO_LIMIT);
+  CHECK(!kirino_remote_cache_retained_range(c, &begin, &end));
   kirino_remote_cache_release(c);
 }
 
@@ -197,6 +232,7 @@ void test_automatic_index_limit_survives_direct_cache_reset() {
 int main() {
   try {
     test_automatic_index_limit_survives_direct_cache_reset();
+    test_retained_range_tracks_raw_offsets_and_reset();
     test_raw_cache_replays_original_wrappers_and_keeps_pin_on_receive();
     test_past_only_capacity_and_independent_reader_cancellation();
     test_range_lookup_avoids_point_sized_scratch_and_obeys_total_budget();

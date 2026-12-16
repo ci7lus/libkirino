@@ -121,6 +121,13 @@ final class RemoteRecordingInput: @unchecked Sendable {
       isPrimary: true, dvrClock: clock)
   }
   var currentHTTPInput: HTTPInput? { lock.withLock { input } }
+  var recordingCacheByteRange: Range<UInt64>? {
+    lock.withLock {
+      // A fresh response can still have the previous ring until the first TS feed.
+      guard !closed, case .ts = transport, !received.isEmpty else { return nil }
+      return cache.retainedRange
+    }
+  }
   var capabilities: InputCapabilities {
     lock.withLock { input?.capabilities ?? .init(finite: true, seekable: false, length: nil) }
   }

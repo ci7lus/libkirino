@@ -22,7 +22,7 @@ SDKの`Licenses/`には、ビルド対象ごとに依存元のライセンス本
 Parts of this software are copyright © 2000–2014 The FreeType Project (www.freetype.org). All rights reserved.
 
 YADIFのVideoToolbox実装とMetalシェーダーはFFmpegに含まれます。これらにはPhilip LangdaleとAman Karmaniの著作権表示およびLGPL-2.1-or-laterの告知が適用されます。[LGPL-2.1のライセンス本文](patches/ffmpeg/COPYING.LGPLv2.1)  
-Apple環境では解析ライブラリがSDKのヘッダーとリンク用スタブを使い、OSの`libz.1.dylib`を利用します。
+Apple環境では解析ライブラリがSDKのヘッダーとリンク用スタブを使い、OSの`libz.1.dylib`を利用します。macOSの`KirinoMediaReader`にはFFmpegが動的にリンクされます。アプリと拡張の配布時は[再リンクに必要な資料](../packaging/REBUILD.md#relink-reader)を確認してください。
 
 ## パッチと対応ソース
 

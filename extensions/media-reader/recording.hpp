@@ -171,6 +171,8 @@ struct WindowTarget {
   size_t gop_read_limit = 0;
 };
 
+enum class RecordingFormats { all, transport, mmts };
+
 struct WindowRequest {
   std::shared_ptr<const RecordingIdentity> identity;
   std::optional<uint64_t> byte_offset = std::nullopt;
@@ -179,6 +181,7 @@ struct WindowRequest {
   std::optional<WindowTarget> target = std::nullopt;
   std::optional<uint64_t> byte_preroll = std::nullopt;
   std::span<const AudioMixCheckpoint> mix_checkpoints{};
+  RecordingFormats formats = RecordingFormats::all;
 };
 
 struct WindowResult {

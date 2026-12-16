@@ -17,7 +17,8 @@ from apple_consumer import ROOT, build_native, linked, run, verify_prefix
 from dependencies import DESTINATIONS, architecture, digest, ensure_archive
 import source_archive
 from sdk_inventory import write_inventory
-from sdk_sbom import BRIDGE, SBOM, SOURCE_ARCHIVE, runtime_sbom, write_sbom
+from sdk_sbom import (BRIDGE, READER, SBOM, SOURCE_ARCHIVE,
+                      reader_dependencies, runtime_sbom, write_sbom)
 
 SDK_VERSION_FILE = 'SDKVersion.json'
 
@@ -111,6 +112,10 @@ def validate_binary(binary, destination):
         raise ValueError(f'wrong architecture: {binary.name}')
     if any(path.startswith('/') for path in rpaths(binary)):
         raise ValueError(f'absolute runtime search path: {binary.name}')
+    validate_build_paths(binary)
+
+
+def validate_build_paths(binary):
     data = binary.read_bytes()
     if any(marker in data for marker in (os.fsencode(ROOT) + b'/', b'/Users/', b'/home/',
                                          b'/private/var/folders/', b'/.local/')):
@@ -207,8 +212,9 @@ def native_frameworks(closure, destination, root, log, sdk_version):
 
 def build_slice(destination, prefix, root, log, jobs, sdk_version, *, sbom=None):
     root.mkdir(parents=True, exist_ok=True)
-    build_native(destination, prefix, root, log, jobs, 'Release', package_archives=True)
     sdk, triple, _ = DESTINATIONS[destination]
+    build_native(destination, prefix, root, log, jobs, 'Release',
+                 media_extension=sdk == 'macosx', package_archives=True)
     sdk_path = subprocess.check_output(['xcrun', '--sdk', sdk, '--show-sdk-path'], text=True).strip()
     framework = root / f'{BRIDGE}.framework'
     if framework.exists():
@@ -270,11 +276,53 @@ def merge_macos_frameworks(frameworks, root, log):
     return merged
 
 
-def package_manifest(native_targets, *, remote_artifacts=None):
-    targets = [BRIDGE, *native_targets]
+def validate_reader_archive(archive):
+    validate_build_paths(archive)
+    symbols = subprocess.check_output(['xcrun', 'nm', '-gUj', archive], text=True).splitlines()
+    if (symbols.count('_KirinoCreateMediaReader') != 1
+            or '_OBJC_CLASS_$_KirinoFormatReaderExtension' in symbols):
+        raise ValueError(f'unexpected format reader exports in {archive.name}')
+    for symbol in symbols:
+        if re.match(r'^_(av_|avcodec_|avformat_|avfilter_|avutil_|avio_|avpriv_|swr_|sws_|ff_)', symbol):
+            raise ValueError(f'embedded FFmpeg definition in {archive.name}: {symbol}')
+
+
+def build_reader(roots, output, log):
+    # Keep all third-party libraries outside the archive so they can be replaced.
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        folder = Path(tmp)
+        framework = folder / f'{READER}.framework'
+        (framework / 'Headers').mkdir(parents=True)
+        (framework / 'Modules').mkdir()
+        shutil.copy2(ROOT / f'extensions/media-reader/{READER}.h', framework / 'Headers')
+        shutil.copy2(ROOT / 'extensions/media-reader/module.modulemap', framework / 'Modules')
+        archives = []
+        for destination, root in roots.items():
+            archive = folder / f'{destination}.a'
+            run(['xcrun', 'libtool', '-static', '-o', archive,
+                 *(root / 'core' / f'libkirino_{name}.a'
+                   for name in ('media_reader', 'core', 'analysis'))], log)
+            validate_reader_archive(archive)
+            archives.append(archive)
+        run(['lipo', '-create', *archives, '-output', framework / READER], log)
+        run(['xcodebuild', '-create-xcframework', '-framework', framework, '-output', output], log)
+
+
+def package_manifest(native_targets, *, remote_artifacts=None, include_reader=False):
+    targets = [BRIDGE, *sorted(native_targets)]
     dependencies = json.dumps(targets)
     if len(targets) > 1:
         dependencies = '[\n' + ''.join(f'        "{name}",\n' for name in targets) + '      ]'
+    player = '.library(name: "KirinoPlayer", targets: ["KirinoPlayer"])'
+    products = f'[{player}]'
+    if include_reader:
+        targets.append(READER)
+        names = [READER, *reader_dependencies(native_targets)]
+        reader = f'.library(name: "{READER}", targets: {json.dumps(names)})'
+        if len(reader) > 94:
+            items = ''.join(f'        "{name}",\n' for name in names)
+            reader = f'.library(\n      name: "{READER}",\n      targets: [\n{items}      ])'
+        products = f'[\n    {player},\n    {reader},\n  ]'
     if remote_artifacts is None:
         binaries = '\n'.join(f'    .binaryTarget(\n'
                              f'      name: "{name}",\n'
@@ -296,7 +344,7 @@ import PackageDescription
 let package = Package(
   name: "KirinoPlayer",
   platforms: [.macOS("15.4"), .iOS("18.4")],
-  products: [.library(name: "KirinoPlayer", targets: ["KirinoPlayer"])],
+  products: {products},
   targets: [
 {binaries}
     .target(
@@ -316,7 +364,7 @@ def generate(args):
         if destination not in DESTINATIONS or destination in bindings:
             raise ValueError(f'unknown or repeated destination: {destination}')
         prefix = Path(path).resolve()
-        manifest_hash = verify_prefix(prefix, destination)
+        manifest_hash = verify_prefix(prefix, destination, media_extension=destination.startswith('macos-'))
         identity = json.loads((prefix / 'manifest.json').read_text())['identity']
         if identity['lock']['dependencies'] != lock['dependencies']:
             raise ValueError(f'dependency lock mismatch: {destination}')
@@ -331,10 +379,15 @@ def generate(args):
         raise ValueError('output and build root must not overlap')
     state = source_archive.snapshot(ROOT)
     input_paths = {str(file.relative_to(ROOT))
-                   for folder in ['core', 'apple/Sources', 'dependencies', 'docs']
+                   for folder in ['core', 'apple/Sources', 'dependencies', 'docs', 'extensions/media-reader']
                    for file in (ROOT / folder).rglob('*')
                    if (file.is_file() or file.is_symlink()) and '__pycache__' not in file.parts}
-    input_paths.add('packaging/local-package.md')
+    input_paths.update(['packaging/local-package.md', 'packaging/REBUILD.md', 'CMakeLists.txt',
+                        'examples/apple-player/package-extension.yml', 'examples/apple-player/PackageFormatReader.m',
+                        'examples/apple-player/format-reader.yml', 'examples/apple-player/transport-preview.yml',
+                        'extensions/transport-preview/PreviewViewController.swift',
+                        'extensions/transport-preview/transport-preview.entitlements',
+                        'scripts/build_package.sh'])
     input_paths.update([SDK_VERSION_FILE, 'scripts/apple_package.py', 'scripts/apple_consumer.py',
                         'scripts/dependencies.py', 'scripts/source_archive.py',
                         'scripts/sdk_inventory.py', 'scripts/sdk_sbom.py', 'scripts/verify_arib_gaiji_table.py'])
@@ -378,13 +431,20 @@ def generate(args):
                 command += ['-framework', merge_macos_frameworks(
                     macos_frameworks, root / 'macos-universal', log)]
             run([*command, '-output', artifacts / f'{target}.xcframework'], log)
+        mac_roots = {d: root / d for d in bindings if d.startswith('macos-')}
+        if mac_roots:
+            build_reader(mac_roots, artifacts / f'{READER}.xcframework', log)
         for framework in artifacts.rglob('*.framework'):
+            if framework.stem == READER:
+                continue  # A static framework contains an ar archive, not a signable dylib.
             run(['codesign', '--force', '--sign', '-', '--timestamp=none', framework], log)
         shutil.copytree(ROOT / 'apple/Sources/KirinoPlayer', stage / 'Sources/KirinoPlayer')
-        (stage / 'Package.swift').write_text(package_manifest(native_targets))
+        (stage / 'Package.swift').write_text(package_manifest(native_targets, include_reader=bool(mac_roots)))
         shutil.copy2(ROOT / 'LICENSE', stage / 'LICENSE')
         shutil.copytree(ROOT / 'dependencies', stage / 'Provenance/dependencies')
         shutil.copytree(ROOT / 'docs', stage / 'Provenance/docs')
+        (stage / 'Provenance/packaging').mkdir()
+        shutil.copyfile(ROOT / 'packaging/REBUILD.md', stage / 'Provenance/packaging/REBUILD.md')
         shutil.copyfile(ROOT / 'packaging/local-package.md', stage / 'README.md')
         records = {}
         for destination, (prefix, manifest_hash, identity) in bindings.items():

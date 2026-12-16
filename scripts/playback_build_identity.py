@@ -47,12 +47,19 @@ def source_identity(root, folders):
     return {'revision': revision, 'dirty': dirty, 'inputsSHA256': hash_files(root, files)}
 
 
-def generate(root, sample, library, native_files, dependency, configuration, *, sample_inputs=None):
+def generate(root, sample, library, native_files, dependency, configuration, *, sample_inputs=None,
+             reader_extensions=None):
     if configuration != 'Debug':
         return None
     sample_identity = source_identity(root, [sample])
     if sample_inputs is not None:
         sample_identity['inputsSHA256'] = hash_files(sample_inputs, input_files([sample_inputs]))
+    if reader_extensions is not None:
+        # XcodeGen creates the registration plists after this resource is written.
+        digest = hashlib.sha256(bytes.fromhex(sample_identity['inputsSHA256']))
+        digest.update(b'\0reader-extensions\0')
+        digest.update(b'\0'.join(name.encode() for name in sorted(set(reader_extensions))))
+        sample_identity['inputsSHA256'] = digest.hexdigest()
     # A selected editable package is hashed as it is, without changing provenance.
     library_root = root if library.is_relative_to(root) else library
     library_identity = source_identity(library_root, [library / 'Sources', library / 'Package.swift'])

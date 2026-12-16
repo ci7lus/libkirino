@@ -312,8 +312,8 @@ def main():
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error('--jobs must be positive')
-    if args.app_extension and args.destination != 'macos-arm64':
-        parser.error('--app-extension requires macos-arm64')
+    if args.app_extension and DESTINATIONS[args.destination][0] != 'macosx':
+        parser.error('--app-extension requires a macOS destination')
     try:
         build(args)
     except (ValueError, OSError, subprocess.SubprocessError) as error:

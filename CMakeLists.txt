@@ -391,6 +391,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     extensions/media-reader/cursor_navigation.mm
     extensions/media-reader/format_reader.mm
     extensions/media-reader/track_reader.mm)
+  if(KIRINO_PACKAGE_ARCHIVES)
+    target_compile_definitions(kirino_media_reader PRIVATE KIRINO_READER_LIBRARY)
+  endif()
   target_include_directories(kirino_media_reader PUBLIC extensions/media-reader
     PRIVATE core/src apple/Sources/KirinoAppleBridge apple/Sources/KirinoAppleBridge/include)
   set_target_properties(kirino_media_reader PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON OBJCXX_EXTENSIONS OFF)
@@ -466,6 +469,9 @@ if(BUILD_TESTING)
     add_test(NAME media_extension_reader COMMAND media_extension_reader_tests
       "${CMAKE_CURRENT_BINARY_DIR}/media-reader-short.ts")
     set_tests_properties(media_extension_reader PROPERTIES FIXTURES_REQUIRED media_reader_inputs TIMEOUT 30)
+    add_test(NAME media_extension_reader_format_selection COMMAND media_extension_reader_tests
+      "${CMAKE_CURRENT_BINARY_DIR}/media-reader-short.ts" format-selection)
+    set_tests_properties(media_extension_reader_format_selection PROPERTIES FIXTURES_REQUIRED media_reader_inputs TIMEOUT 30)
     add_test(NAME media_extension_reader_head COMMAND media_extension_reader_tests
       "${CMAKE_CURRENT_BINARY_DIR}/media-reader-long.ts" head)
     set_tests_properties(media_extension_reader_head PROPERTIES FIXTURES_REQUIRED media_reader_inputs TIMEOUT 30)

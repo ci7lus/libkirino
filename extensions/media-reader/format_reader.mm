@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #import "format_reader.h"
+#import "KirinoMediaReader.h"
 #import "cursor_navigation.h"
 #import "reader_session.h"
 #import "track_reader.h"
@@ -631,7 +632,10 @@ bool same_first_samples(const Recording &head, const Recording &replay) {
 } // namespace
 
 struct ReadOperation::State {
-  State(MEByteSource *input, int64_t file_length) : source(input), length(file_length) {
+  const RecordingFormats formats;
+
+  State(MEByteSource *input, int64_t file_length, RecordingFormats formats)
+      : formats(formats), source(input), length(file_length) {
     windows.reserve(max_recording_windows);
     for (auto &track : anchors)
       track.reserve(max_track_anchors);
@@ -773,6 +777,7 @@ WindowLoad ReadOperation::acquire(WindowRequest request, bool is_head) try {
     return {nullptr, error()};
   }
   request.mix_checkpoints = state_.mix_checkpoints;
+  request.formats = state_.formats;
   WindowResult result{KIRINO_OK, {}, {}};
   if (request.byte_offset && request.identity && request.identity->mmt_timeline_origin_us)
     result.status = input.verify_prefix();
@@ -858,8 +863,8 @@ WindowLoad ReadOperation::acquire(WindowRequest request, bool is_head) try {
   return {nullptr, media_error(MEErrorAllocationFailure, @"allocation-failure")};
 }
 
-ReaderSession::ReaderSession(MEByteSource *source, int64_t length)
-    : state_(std::make_shared<ReadOperation::State>(source, length)) {}
+ReaderSession::ReaderSession(MEByteSource *source, int64_t length, RecordingFormats formats)
+    : state_(std::make_shared<ReadOperation::State>(source, length, formats)) {}
 
 ReaderSession::~ReaderSession() { state_->slot->cancel(); }
 
@@ -954,11 +959,8 @@ using namespace kirino::media_reader;
 
 @end
 
-@implementation KirinoFormatReaderExtension
-
-- (id<MEFormatReader>)formatReaderWithByteSource:(MEByteSource *)source
-                                         options:(MEFormatReaderInstantiationOptions *)options
-                                           error:(NSError **)error {
+id<MEFormatReader> KirinoCreateMediaReader(MEByteSource *source, KirinoMediaReaderFormat format,
+                                           NSError **error) {
   const auto length = source.fileLength;
   if (!source || length <= 0) {
     if (error)
@@ -966,9 +968,25 @@ using namespace kirino::media_reader;
                                      : media_error(MEErrorUnsupportedFeature, @"unknown-length");
     return nil;
   }
+  RecordingFormats formats;
+  switch (format) {
+  case KirinoMediaReaderFormatAutomatic:
+    formats = RecordingFormats::all;
+    break;
+  case KirinoMediaReaderFormatTransportStream:
+    formats = RecordingFormats::transport;
+    break;
+  case KirinoMediaReaderFormatMMT:
+    formats = RecordingFormats::mmts;
+    break;
+  default:
+    if (error)
+      *error = media_error(MEErrorInvalidParameter, @"format");
+    return nil;
+  }
   try {
     return [[KirinoFormatReader alloc]
-        initWithSession:std::make_shared<ReaderSession>(source, length)];
+        initWithSession:std::make_shared<ReaderSession>(source, length, formats)];
   } catch (const std::bad_alloc &) {
     if (error)
       *error = media_error(MEErrorAllocationFailure, @"allocation-failure");
@@ -976,4 +994,14 @@ using namespace kirino::media_reader;
   }
 }
 
+#ifndef KIRINO_READER_LIBRARY
+@implementation KirinoFormatReaderExtension
+
+- (id<MEFormatReader>)formatReaderWithByteSource:(MEByteSource *)source
+                                         options:(MEFormatReaderInstantiationOptions *)options
+                                           error:(NSError **)error {
+  return KirinoCreateMediaReader(source, KirinoMediaReaderFormatAutomatic, error);
+}
+
 @end
+#endif

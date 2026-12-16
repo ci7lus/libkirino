@@ -124,7 +124,7 @@ class SourceArchiveTests(unittest.TestCase):
             prefix.mkdir()
             lock = json.loads((root / 'dependencies/lock.json').read_text())
             (prefix / 'manifest.json').write_text(json.dumps({
-                'identity': {'destination': 'macos-arm64', 'lock': lock}, 'files': []}))
+                'identity': {'destination': 'macos-arm64', 'application_extension_safe': True, 'lock': lock}, 'files': []}))
             args = argparse.Namespace(prefix=[f'macos-arm64={prefix}'], output=root / 'package',
                                       build_root=root / 'build', jobs=1)
             with patch.object(apple_package, 'ROOT', root), patch.object(apple_consumer, 'ROOT', root):
@@ -175,7 +175,7 @@ class SourceArchiveTests(unittest.TestCase):
             prefix.mkdir()
             lock = json.loads((root / 'dependencies/lock.json').read_text())
             (prefix / 'manifest.json').write_text(json.dumps({
-                'identity': {'destination': 'macos-arm64', 'lock': lock}, 'files': []}))
+                'identity': {'destination': 'macos-arm64', 'application_extension_safe': True, 'lock': lock}, 'files': []}))
             args = argparse.Namespace(prefix=[f'macos-arm64={prefix}'], output=root / 'package',
                                       build_root=root / 'build', jobs=1)
             for name, target in [('apple/Sources/KirinoAppleBridge/extra.mm', root / 'value.cpp'),
@@ -204,6 +204,15 @@ class SourceArchiveTests(unittest.TestCase):
             readme.write_text('# KirinoPlayer\n')
             manifest['files']['packaging/local-package.md'] = {
                 'sha256': hashlib.sha256(readme.read_bytes()).hexdigest(), 'mode': 0o644}
+            for name in ['packaging/REBUILD.md', 'CMakeLists.txt', 'examples/apple-player/package-extension.yml',
+                         'examples/apple-player/PackageFormatReader.m',
+                         'examples/apple-player/format-reader.yml', 'examples/apple-player/transport-preview.yml',
+                         'extensions/transport-preview/PreviewViewController.swift',
+                         'extensions/transport-preview/transport-preview.entitlements', 'scripts/build_package.sh']:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('build input\n')
+                manifest['files'][name] = {'sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'mode': 0o644}
             for name in ['apple_package.py', 'apple_consumer.py', 'dependencies.py', 'source_archive.py',
                          'sdk_inventory.py', 'sdk_sbom.py', 'verify_arib_gaiji_table.py']:
                 path = root / 'scripts' / name
@@ -216,7 +225,7 @@ class SourceArchiveTests(unittest.TestCase):
             prefix.mkdir()
             lock = json.loads((root / 'dependencies/lock.json').read_text())
             (prefix / 'manifest.json').write_text(json.dumps({
-                'identity': {'destination': 'macos-arm64', 'lock': lock}, 'files': []}))
+                'identity': {'destination': 'macos-arm64', 'application_extension_safe': True, 'lock': lock}, 'files': []}))
             (root / 'value.cpp').write_text('int value() { return 43; }\n')
             def stop_build(*args, sbom):
                 self.assertTrue((root / '.local/cache/ffmpeg-test.tar.xz').is_file(), 'Retrieve corresponding sources before native build')

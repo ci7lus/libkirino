@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#import "KirinoMediaReader.h"
 #include "annex_b.hpp"
 #include "check.hpp"
 #import "cursor_navigation.h"
@@ -1117,6 +1118,60 @@ void test_mmt_positioned_mix() {
   }
 }
 
+void test_format_selection(NSData *ts) {
+  auto open_format = [](NSData *data, KirinoMediaReaderFormat format) {
+    auto *source = [[TestByteSource alloc] initWithBytes:data mode:ReadMode::inline_read];
+    NSError *error = nil;
+    auto reader = KirinoCreateMediaReader((MEByteSource *)source, format, &error);
+    CHECK(reader && !error);
+    return reader;
+  };
+  auto reject = [&](NSData *data, KirinoMediaReaderFormat format) {
+    auto reader = open_format(data, format);
+    NSError *error = nil;
+    CHECK(!await<MEFileInfo *>(
+        [&](auto completion) { [reader loadFileInfoWithCompletionHandler:completion]; }, &error));
+    check_error(error, MEErrorUnsupportedFeature);
+    check_reason(error, @"unsupported");
+  };
+  auto *source = [[TestByteSource alloc] initWithBytes:ts mode:ReadMode::inline_read];
+  NSError *error = nil;
+  CHECK(!KirinoCreateMediaReader((MEByteSource *)source, static_cast<KirinoMediaReaderFormat>(99),
+                                 &error));
+  check_error(error, MEErrorInvalidParameter);
+  CHECK_EQ(source.bytesRead, 0u);
+
+  NSData *mmt = mmt_pcm_fixture();
+  reject(mmt, KirinoMediaReaderFormatTransportStream);
+  for (auto format : {KirinoMediaReaderFormatMMT, KirinoMediaReaderFormatAutomatic}) {
+    auto readers = tracks(open_format(mmt, format));
+    CHECK_EQ(readers.count, 2u);
+    CHECK_EQ(CMFormatDescriptionGetMediaSubType(first(readers[0]).currentSampleFormatDescription),
+             kCMVideoCodecType_HEVC);
+    auto audio = at(readers[1], CMTimeMake(1, 1));
+    CHECK_EQ(CMFormatDescriptionGetMediaSubType(audio.currentSampleFormatDescription),
+             kAudioFormatLinearPCM);
+  }
+
+  CHECK_EQ(ts.length % 188, 0u);
+  for (size_t stride : {188, 192, 204}) {
+    auto *bytes = [NSMutableData data];
+    for (size_t i = 0; i < ts.length; i += 188) {
+      if (stride == 192)
+        [bytes increaseLengthBy:4];
+      [bytes appendBytes:static_cast<const uint8_t *>(ts.bytes) + i length:188];
+      if (stride == 204)
+        [bytes increaseLengthBy:16];
+    }
+    reject(bytes, KirinoMediaReaderFormatMMT);
+    for (auto format : {KirinoMediaReaderFormatTransportStream, KirinoMediaReaderFormatAutomatic}) {
+      auto readers = tracks(open_format(bytes, format));
+      CHECK(readers.count > 0);
+      CHECK(first(readers[0]).currentSampleFormatDescription);
+    }
+  }
+}
+
 void test_mmt_pcm() {
   auto *source = [[TestByteSource alloc] initWithBytes:mmt_pcm_fixture()
                                                   mode:ReadMode::inline_read];
@@ -2112,6 +2167,10 @@ int main(int argc, const char *argv[]) {
       CHECK(bytes.length > 4096);
       if (argc == 3) {
         const std::string_view codec(argv[2]);
+        if (codec == "format-selection") {
+          test_format_selection(bytes);
+          return 0;
+        }
         if (codec == "hevc-vbv-long") {
           test_hevc_vbv_seek(bytes, 364);
           test_hevc_vbv_seek(bytes, 411);

@@ -3,7 +3,12 @@ set -eu
 
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 
-prefix_root=.local/prefix/video-owned
+package_prefix() {
+  case "$1" in
+    macos-*) echo ".local/prefix/package-media-extension/$1" ;;
+    *) echo ".local/prefix/video-owned/$1" ;;
+  esac
+}
 destinations=$(python3 - <<'PY'
 import sys
 
@@ -15,7 +20,9 @@ PY
 )
 
 for destination in $destinations; do
-  prefix="$prefix_root/$destination"
+  prefix=$(package_prefix "$destination")
+  set --
+  case "$destination" in macos-*) set -- --app-extension ;; esac
   if python3 - "$prefix" "$destination" <<'PY'
 from pathlib import Path
 import sys
@@ -25,7 +32,7 @@ from apple_consumer import verify_prefix
 
 prefix, destination = Path(sys.argv[1]), sys.argv[2]
 try:
-    verify_prefix(prefix, destination)
+    verify_prefix(prefix, destination, media_extension=destination.startswith('macos-'))
 except (FileNotFoundError, ValueError) as error:
     print(f'Rebuilding missing or stale {destination} dependencies: {error}', file=sys.stderr)
     if not prefix.resolve().is_relative_to(Path.cwd().resolve() / '.local'):
@@ -39,7 +46,7 @@ PY
     status=$?
     [ "$status" -eq 10 ] || exit "$status"
     rm -rf "$prefix"
-    python3 scripts/dependencies.py build --destination "$destination" --prefix "$prefix" --verify
+    python3 scripts/dependencies.py build --destination "$destination" --prefix "$prefix" --verify "$@"
   fi
 done
 
@@ -47,7 +54,7 @@ rm -rf .local/packages/KirinoPlayer
 
 set --
 for destination in $destinations; do
-  set -- "$@" --prefix "$destination=$prefix_root/$destination"
+  set -- "$@" --prefix "$destination=$(package_prefix "$destination")"
 done
 python3 scripts/apple_package.py "$@" \
   --output .local/packages/KirinoPlayer \

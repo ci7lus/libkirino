@@ -6,7 +6,7 @@
 
 Xcodeで`https://github.com/ci7lus/libkirino.git`をパッケージ依存関係に追加し、公開されているタグのバージョンを選びます。アプリのターゲットに`KirinoPlayer`製品を追加してください。SwiftPMはXCFrameworkのZIPをタグの`Package.swift`に記載されたチェックサムと照合します。  
 手動で導入する場合は、同じリリースから`KirinoPlayer-<タグ>.zip`と`SHA256SUMS`を取得します。`shasum -a 256`でZIPのSHA-256を求め、対応する行と照合してください。ZIPを展開し、`KirinoPlayer`ディレクトリをXcodeのローカルパッケージとして追加します。  
-SDKに同梱する`CorrespondingSource.tar.xz`は、リリースの`KirinoPlayer-<タグ>-Source.tar.xz`からも取得できます。展開した`libkirino-source/packaging/REBUILD.md`に、SDKの再ビルド手順と、変更した依存ライブラリをアプリに組み込む方法があります。
+macOSのMediaExtensionには同じパッケージの[`KirinoMediaReader`](../guides/media-reader.md)を使います。SDKに同梱する`CorrespondingSource.tar.xz`は、リリースの`KirinoPlayer-<タグ>-Source.tar.xz`からも取得できます。展開した`libkirino-source/packaging/REBUILD.md`に、SDKの再ビルド手順と、[変更したFFmpegでアプリと拡張を再リンクする手順](../../packaging/REBUILD.md#relink-reader)があります。
 
 ## GitHub Actionsで公開する
 

@@ -56,18 +56,26 @@ bool same_layout(const KirinoFrame &a, const KirinoFrame &b) {
 }
 } // namespace
 
-bool InverseTelecine::clean(telecine::Phase pattern) const {
+InverseTelecine::Cycle InverseTelecine::inspect(telecine::Phase pattern) const {
+  if (pattern == telecine::Phase::none)
+    return Cycle::invalid;
+  auto cycle = pattern == expected ? Cycle::restore : Cycle::fallback;
+  const bool bottom = frames.front()->view.field_order == KIRINO_FIELD_BOTTOM_FIRST;
   size_t i = 0;
   for (size_t n = 0; n < 4; ++n) {
     const auto count = telecine::inputs(pattern, n);
     TelecineImage a, b;
     if (!a.read(*frames[i]) || (count == 2 && !b.read(*frames[i + 1])) ||
-        !telecine::clean(a.picture(), count == 2 ? b.picture() : a.picture(),
-                         frames[i]->view.field_order == KIRINO_FIELD_BOTTOM_FIRST))
-      return false;
+        !telecine::clean(a.picture(), count == 2 ? b.picture() : a.picture(), bottom))
+      return Cycle::invalid;
+    // A local level mismatch can spoil the weave without breaking the
+    // repeat pattern. Fall back for this cycle only, keeping the phase.
+    if (cycle == Cycle::restore && count == 2 &&
+        telecine::striped(a.picture(), b.picture(), bottom))
+      cycle = Cycle::fallback;
     i += count;
   }
-  return true;
+  return cycle;
 }
 
 bool InverseTelecine::bind_clocks(telecine::Phase pattern) {
@@ -123,17 +131,17 @@ void InverseTelecine::push(Frame frame, size_t max_bytes) {
   const auto &first = frames.front()->view.pts;
   start = CMTimeMake(first.value, first.timescale);
   auto end = CMTimeAdd(start, CMTimeMultiply(film_duration(), 4));
-  if (pattern == Phase::none || !CMTIME_IS_NUMERIC(end) || !CMTIME_IS_NUMERIC(next) ||
-      CMTIME_HAS_BEEN_ROUNDED(end) || CMTIME_HAS_BEEN_ROUNDED(next) ||
-      CMTimeCompare(end, next) != 0 || !clean(pattern)) {
+  const bool aligned = CMTIME_IS_NUMERIC(end) && CMTIME_IS_NUMERIC(next) &&
+                       !CMTIME_HAS_BEEN_ROUNDED(end) && !CMTIME_HAS_BEEN_ROUNDED(next) &&
+                       CMTimeCompare(end, next) == 0;
+  const auto cycle = aligned ? inspect(pattern) : Cycle::invalid;
+  if (cycle == Cycle::invalid) {
     expected = Phase::none;
     remaining = 1;
     std::rotate(differences.begin(), differences.begin() + 1, differences.end());
     return;
   }
-  // Acquire the first cycle at the requested fallback rate. Require the
-  // same phase again before combining any fields.
-  restoring = pattern == expected && bind_clocks(pattern);
+  restoring = cycle == Cycle::restore && bind_clocks(pattern);
   remaining = restoring ? 4 : 5;
   expected = pattern;
 }

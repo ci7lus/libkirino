@@ -91,6 +91,41 @@ inline const uint8_t *row(const Picture &a, const Picture &b, bool bottom_first,
   return p.data + y * p.stride;
 }
 
+// A small mismatch between two fields can stripe an entire compression block
+// without producing a single high-contrast edge. Look for the same polarity
+// on at least three quarters of an 8x8 luma block. Ignore stationary detail.
+inline bool striped(const Picture &a, const Picture &b, bool bottom_first) {
+  constexpr int block = 8;
+  constexpr int required = block * block * 3 / 4;
+  const auto &p = a.planes[0], &q = b.planes[0];
+  for (int y = 0; y + block <= p.height; y += block) {
+    const int end = std::min(y + block, p.height - 2);
+    for (int x = 0; x + block <= p.width; x += block) {
+      std::array<int, 2> bright{};
+      for (int r = std::max(y, 2); r < end; ++r) {
+        if (std::max(bright[0], bright[1]) + (end - r) * block < required)
+          break;
+        auto top = row(a, b, bottom_first, 0, r - 2);
+        auto above = row(a, b, bottom_first, 0, r - 1);
+        auto center = row(a, b, bottom_first, 0, r);
+        auto below = row(a, b, bottom_first, 0, r + 1);
+        auto bottom = row(a, b, bottom_first, 0, r + 2);
+        for (int c = x; c < x + block; ++c) {
+          if (std::abs(p.data[r * p.stride + c] - q.data[r * q.stride + c]) < 8)
+            continue;
+          if (std::min({top[c], center[c], bottom[c]}) - std::max(above[c], below[c]) >= 10)
+            ++bright[r % 2];
+          else if (std::min(above[c], below[c]) - std::max({top[c], center[c], bottom[c]}) >= 10)
+            ++bright[1 - r % 2];
+        }
+      }
+      if (std::max(bright[0], bright[1]) >= required)
+        return true;
+    }
+  }
+  return false;
+}
+
 // Reject a proposed weave with locally alternating bright/dark scanlines.
 // Requiring the pattern on consecutive lines avoids rejecting a single edge.
 inline bool clean(const Picture &a, const Picture &b, bool bottom_first) {

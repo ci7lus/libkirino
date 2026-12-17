@@ -41,7 +41,8 @@ private:
   size_t remaining = 0;
   bool restoring = false;
 
-  bool clean(telecine::Phase) const;
+  enum class Cycle { invalid, fallback, restore };
+  Cycle inspect(telecine::Phase) const;
   bool bind_clocks(telecine::Phase);
 };
 

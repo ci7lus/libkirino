@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "check.hpp"
 #include "decode/telecine.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <vector>
@@ -49,7 +50,31 @@ struct Cycle {
   }
 };
 
+void faint_combing(bool bff, bool nv12) {
+  Image a, b;
+  a.set(0, 0, bff, nv12);
+  b.set(0, 0, bff, nv12);
+  // Combining two locally flat but different levels creates fine stripes.
+  // The same pattern in both sources is stationary picture detail.
+  auto patch = [](Image &image, int even, int odd) {
+    const auto &p = image.picture.planes[0];
+    for (int y = 6; y < 18; ++y)
+      std::fill_n(image.storage[0].data() + y * p.stride + 16, 8, y % 2 ? odd : even);
+  };
+  patch(a, 120, 120);
+  patch(b, 130, 130);
+  CHECK(clean(a.picture, b.picture, bff));
+  CHECK(striped(a.picture, b.picture, bff));
+  CHECK(striped(b.picture, a.picture, bff));
+  patch(b, 122, 122);
+  CHECK(!striped(a.picture, b.picture, bff));
+  patch(a, 120, 130);
+  patch(b, 120, 130);
+  CHECK(!striped(a.picture, b.picture, bff));
+}
+
 void exercise(bool bff, bool nv12) {
+  faint_combing(bff, nv12);
   Cycle two({0, 0, 1, 1, 1, 2, 2, 3, 3, 3}, bff, nv12);
   Cycle three({0, 0, 0, 1, 1, 2, 2, 2, 3, 3}, bff, nv12);
   CHECK(two.detect() == Phase::two_three);

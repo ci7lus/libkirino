@@ -194,11 +194,11 @@ void faint_motion(bool bottom, bool long_first) {
        {Case::stable, Case::faint, Case::opposite, Case::discontinuous, Case::overlay}) {
     InverseTelecine queue;
     size_t restored = 0;
-    for (int n = 0; n < 10; ++n) {
+    for (size_t n = 0; n < 10; ++n) {
       const auto &ids = n < 5 && test == Case::opposite ? opposite : fields;
       int first = ids[2 * n], last = ids[2 * n + 1];
       bool faint = n >= 5 || test == Case::faint;
-      auto f = input(n, faint ? 0 : first, faint ? 0 : last, bottom, false);
+      auto f = input(int(n), faint ? 0 : first, faint ? 0 : last, bottom, false);
       if (faint) {
         for (int y = 0; y < height; ++y) {
           auto line = f->native->data[0] + y * f->native->linesize[0];
@@ -218,6 +218,31 @@ void faint_motion(bool bottom, bool long_first) {
     }
     CHECK_EQ(restored, test == Case::stable ? 4u : 0u);
   }
+}
+
+void faint_stripes(bool bottom, bool long_first) {
+  // The third cycle has a small brightness step between the two inputs
+  // that would be woven together. The cadence itself never changes.
+  const auto fields = film(long_first);
+  InverseTelecine queue;
+  size_t consumed = 0;
+  for (size_t n = 0; n < 20; ++n) {
+    auto f = input(int(n), fields[2 * n], fields[2 * n + 1], bottom, false);
+    if (n >= 10 && n < 15) {
+      size_t split = long_first ? 11 : 12;
+      for (int y = 6; y < 18; ++y)
+        std::fill_n(f->native->data[0] + y * f->native->linesize[0] + 16, 8,
+                    n <= split ? 120 : 130);
+    }
+    queue.push(std::move(f), 128 << 20);
+    while (queue.ready()) {
+      auto picture = queue.front();
+      CHECK_EQ(picture.last != nullptr, (consumed >= 5 && consumed < 10) || consumed >= 15);
+      consumed += picture.inputs;
+      queue.pop();
+    }
+  }
+  CHECK_EQ(consumed, 20u);
 }
 
 void boundaries() {
@@ -284,8 +309,10 @@ int main() {
               restore(bottom, hardware, long_first, offset);
       mixed_cadence();
       for (bool bottom : {false, true})
-        for (bool long_first : {false, true})
+        for (bool long_first : {false, true}) {
           faint_motion(bottom, long_first);
+          faint_stripes(bottom, long_first);
+        }
       boundaries();
     } catch (const std::exception &e) {
       std::cerr << e.what() << '\n';

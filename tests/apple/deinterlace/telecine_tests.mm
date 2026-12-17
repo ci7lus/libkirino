@@ -3,6 +3,7 @@
 #include "check.hpp"
 #include "inverse_telecine.hpp"
 #include "pixel_buffer.hpp"
+#include <algorithm>
 #include <array>
 #include <iostream>
 #include <vector>
@@ -183,6 +184,42 @@ void mixed_cadence() {
   CHECK_EQ(pictures, 28u);
 }
 
+void faint_motion(bool bottom, bool long_first) {
+  // A narrow moving feature gives a mean field difference of 0.2. It can
+  // confirm the preceding phase, but cannot establish a phase by itself.
+  enum class Case { stable, faint, opposite, discontinuous, overlay };
+  const auto fields = film(long_first);
+  const auto opposite = film(!long_first);
+  for (auto test :
+       {Case::stable, Case::faint, Case::opposite, Case::discontinuous, Case::overlay}) {
+    InverseTelecine queue;
+    size_t restored = 0;
+    for (int n = 0; n < 10; ++n) {
+      const auto &ids = n < 5 && test == Case::opposite ? opposite : fields;
+      int first = ids[2 * n], last = ids[2 * n + 1];
+      bool faint = n >= 5 || test == Case::faint;
+      auto f = input(n, faint ? 0 : first, faint ? 0 : last, bottom, false);
+      if (faint) {
+        for (int y = 0; y < height; ++y) {
+          auto line = f->native->data[0] + y * f->native->linesize[0];
+          int id = (y % 2 == bottom) ? first : last;
+          std::fill_n(line, 2, 128 + 8 * id);
+          if (test == Case::overlay && y < 4)
+            std::fill_n(line + 4 * n, 4, 224);
+        }
+      }
+      if (test == Case::discontinuous && n >= 5)
+        ++f->view.format_id;
+      queue.push(std::move(f), 128 << 20);
+      while (queue.ready()) {
+        restored += queue.front().last != nullptr;
+        queue.pop();
+      }
+    }
+    CHECK_EQ(restored, test == Case::stable ? 4u : 0u);
+  }
+}
+
 void boundaries() {
   auto fields = film(false);
   for (int event = 0; event < 10; ++event) {
@@ -246,6 +283,9 @@ int main() {
             for (bool hardware : {false, true})
               restore(bottom, hardware, long_first, offset);
       mixed_cadence();
+      for (bool bottom : {false, true})
+        for (bool long_first : {false, true})
+          faint_motion(bottom, long_first);
       boundaries();
     } catch (const std::exception &e) {
       std::cerr << e.what() << '\n';

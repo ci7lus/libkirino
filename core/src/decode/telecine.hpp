@@ -59,7 +59,7 @@ inline Difference compare(const Picture &a, const Picture &b, bool bottom_first)
 
 // AA BB BC CD DD repeats temporal fields 4 and 9. AA AB BC CC DD
 // repeats 2 and 7. Require evidence of motion in all other comparisons.
-inline Phase phase(const std::array<Difference, 4> &differences) {
+inline Phase phase(const std::array<Difference, 4> &differences, Phase expected) {
   for (auto candidate : {Phase::two_three, Phase::three_two}) {
     const size_t first = candidate == Phase::two_three ? 2 : 0;
     double repeat = 0, distinct = 255;
@@ -70,7 +70,10 @@ inline Phase phase(const std::array<Difference, 4> &differences) {
       else
         distinct = std::min(distinct, field.difference);
     }
-    if (repeat <= 8 && distinct > 2 * repeat + 0.5)
+    // Slow motion can nearly disappear in the picture-wide mean. Only lower
+    // the noise margin for the same phase on consecutive complete cycles.
+    const double margin = candidate == expected ? 0.1 : 0.5;
+    if (repeat <= 8 && distinct > 2 * repeat + margin)
       return candidate;
   }
   return Phase::none;

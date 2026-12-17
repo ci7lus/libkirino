@@ -41,11 +41,11 @@ struct Cycle {
       frames[i].set(sequence[2 * i], sequence[2 * i + 1], bottom, nv12);
   }
 
-  Phase detect() const {
+  Phase detect(Phase expected = Phase::none) const {
     std::array<Difference, 4> comparisons;
     for (size_t i = 0; i < comparisons.size(); ++i)
       comparisons[i] = compare(frames[i].picture, frames[i + 1].picture, bottom);
-    return phase(comparisons);
+    return phase(comparisons, expected);
   }
 };
 
@@ -86,6 +86,7 @@ void exercise(bool bff, bool nv12) {
     for (int j = 0; j < 6; ++j)
       repeated.storage[c][offset + j] ^= 128;
     CHECK(two.detect() == Phase::none);
+    CHECK(two.detect(Phase::two_three) == Phase::none);
     for (int j = 0; j < 6; ++j)
       repeated.storage[c][offset + j] ^= 128;
   }

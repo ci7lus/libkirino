@@ -119,7 +119,7 @@ void InverseTelecine::push(Frame frame, size_t max_bytes) {
   if (remaining || frames.size() < 5)
     return;
 
-  auto pattern = telecine::phase(differences);
+  auto pattern = telecine::phase(differences, expected);
   const auto &first = frames.front()->view.pts;
   start = CMTimeMake(first.value, first.timescale);
   auto end = CMTimeAdd(start, CMTimeMultiply(film_duration(), 4));

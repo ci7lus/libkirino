@@ -176,9 +176,12 @@ actor PiPVideoBranch {
       _ = await output.flushPictureInPicture()
     }
   }
+  static let maximumWidth = 3840
+  static let maximumHeight = 2160
+  private static let minimumBurnInHeight = 720
   /// PiP shows video up to 3840×2160. Larger video is refused rather than reduced.
   static func supports(_ pixel: CVPixelBuffer) -> Bool {
-    CVPixelBufferGetWidth(pixel) <= 3840 && CVPixelBufferGetHeight(pixel) <= 2160
+    CVPixelBufferGetWidth(pixel) <= maximumWidth && CVPixelBufferGetHeight(pixel) <= maximumHeight
   }
   func offerSeed(_ media: OwnedMedia, scope: PresentationScope, stationary: Bool = false) async {
     defer { media.releasePiPStaging() }
@@ -373,7 +376,7 @@ actor PiPVideoBranch {
     else { return }
     let token = revision
     let target: CaptionTarget
-    do { target = try Self.captionTarget(source.pixelBuffer) } catch {
+    do { target = try captionTarget(source.pixelBuffer) } catch {
       lastFailure = Self.failure(error)
       return
     }
@@ -563,7 +566,7 @@ actor PiPVideoBranch {
     }
     let target: CaptionTarget
     do {
-      target = try Self.captionTarget(pixel)
+      target = try captionTarget(pixel)
     } catch {
       media.releasePiPStaging()
       lastFailure = Self.failure(error)
@@ -673,7 +676,7 @@ actor PiPVideoBranch {
         observed: observed, captions: nil, captionObservation: nil, lease: source.lease)
       let target: CaptionTarget
       do {
-        target = try Self.captionTarget(source.pixelBuffer)
+        target = try captionTarget(source.pixelBuffer)
       } catch {
         lastFailure = Self.failure(error)
         return
@@ -693,17 +696,25 @@ actor PiPVideoBranch {
     }
     await capacity(active && (running.count < limits.maxPiPInFlight || pending == nil))
   }
-  private static func captionTarget(_ pixel: CVPixelBuffer) throws -> CaptionTarget {
+  private func captionTarget(_ pixel: CVPixelBuffer) throws -> CaptionTarget {
     let (numerator, denominator) = try ImageVideoMetadata.pixelAspectRatio(pixel)
-    // The compositor maps this square-pixel canvas back to the complete coded buffer.
-    // Clean aperture cropping and the original SAR remain properties of the video sample.
+    let width = CVPixelBufferGetWidth(pixel)
+    let height = CVPixelBufferGetHeight(pixel)
+    // Fix the output size for the whole burn-in interval, including gaps between cues.
+    // Round the SAR-adjusted width once, to an even number of luma pixels for 4:2:0.
+    let minimum = Self.minimumBurnInHeight
+    if burnsCaptions, height < minimum {
+      let pairs =
+        (Double(width) * Double(numerator) * Double(minimum)
+        / (2 * Double(height) * Double(denominator))).rounded()
+      guard pairs >= 1, pairs <= Double(Self.maximumWidth / 2) else {
+        throw YUVCompositionFailure.resourceLimit
+      }
+      return CaptionTarget(pixelWidth: Int32(pairs) * 2, pixelHeight: Int32(minimum))
+    }
     let layout = try ImageOutputLayout.make(
-      width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel),
-      sarNumerator: numerator, sarDenominator: denominator)
-    let target = CaptionTarget(
-      pixelWidth: Int32(layout.width), pixelHeight: Int32(layout.height))
-    guard target.isValid else { throw YUVCompositionFailure.resourceLimit }
-    return target
+      width: width, height: height, sarNumerator: numerator, sarDenominator: denominator)
+    return CaptionTarget(pixelWidth: Int32(layout.width), pixelHeight: Int32(layout.height))
   }
   private func launch() {
     while active, running.count < limits.maxPiPInFlight, let job = pending {
@@ -781,7 +792,7 @@ actor PiPVideoBranch {
           }
           let video = try await compositor.compose(
             sample: source.sample,
-            identity: job.identity, captions: receipt)
+            identity: job.identity, captions: receipt, target: job.plan.target)
           if let tracedActivation {
             traceHandover(
               "composeEnd", activation: tracedActivation, pts: job.identity.pts.cmTime,

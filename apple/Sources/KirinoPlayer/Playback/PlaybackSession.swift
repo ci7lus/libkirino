@@ -1802,7 +1802,7 @@ public actor PlaybackSession {
   }
   /// About 0.27 s at 60 frames per second. Borrowed frames ahead, the retained history
   /// and jobs stay within the PiP budget's 32 owners; burned-in captions keep the
-  /// in-flight bound because each frame carries two full copies.
+  /// in-flight bound for the saved source and the composition destination.
   private var pipLeadFrames: Int { pictureInPictureCaptions == .off ? 16 : 0 }
   private var pipTransition: (id: UUID, enabled: Bool)?
   private var pipReady = true

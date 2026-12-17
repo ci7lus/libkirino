@@ -37,8 +37,9 @@ public struct PresentationScope: Sendable, Equatable {
 
 public struct VideoSampleIdentity: Sendable, Equatable, Hashable, Codable {
   public let serial: UInt64
+  /// For a restored film picture, the first decoded frame that supplied a field.
   public let decodedFrameSerial: UInt64
-  /// Zero for a picture that was not deinterlaced. Otherwise the 1-based output within
+  /// Zero for a progressive or restored film picture. Otherwise the 1-based output within
   /// its decoded frame: 1 and 2 per field, 1 per frame.
   public let outputIndex: UInt8
 }

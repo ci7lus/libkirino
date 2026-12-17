@@ -64,6 +64,8 @@ typedef enum {
 typedef struct {
   KirinoAppleDeinterlaceAlgorithm algorithm;
   KirinoAppleDeinterlaceOutput output;
+  /* Recover 24000/1001 film only on a stable 3:2 cadence. Off by default. */
+  bool inverse_telecine;
 } KirinoAppleDeinterlace;
 
 typedef struct {
@@ -129,7 +131,8 @@ typedef struct {
   size_t byte_count;
   /* Worker-scoped video identity, stable through offer retries. Audio is zero.
    * Output index is 0 for a picture that was not deinterlaced, otherwise its
-   * 1-based output within the decoded frame: 1 and 2 per field, 1 per frame. */
+   * 1-based output within the decoded frame: 1 and 2 per field, 1 per frame.
+   * A restored film picture has index 0 and identifies the first input used. */
   uint64_t video_sample_serial, video_frame_serial;
   uint8_t video_output_index;
   KirinoSourcePosition source_position;

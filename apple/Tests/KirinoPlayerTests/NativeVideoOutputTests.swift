@@ -34,7 +34,7 @@ private final class NativeOutputDriver {
   private var pressureCopies: [CMSampleBuffer] = []
   init(
     _ fixture: String, maxKDBytes: Int? = nil,
-    packetCount: Int = 0, deinterlace: DeinterlaceMode = .init()
+    packetCount: Int = 0, deinterlace: DeinterlaceMode = .init(), seek: CMTime? = nil
   ) async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent()
@@ -50,6 +50,13 @@ private final class NativeOutputDriver {
     var config = KirinoAppleWorkerConfig()
     config.video_budget = budget
     config.deinterlace = deinterlace.native
+    if let seek {
+      config.start_mode = KIRINO_APPLE_START_RECORDING_SEEK
+      config.seek_target.kind = KIRINO_APPLE_SEEK_MEDIA_TIME
+      config.seek_target.media_time = KirinoTime(
+        value: seek.value, timescale: seek.timescale, epoch: 0, valid: true)
+      config.seek_preroll_milliseconds = 2000
+    }
     config.decode.video_path = KIRINO_DECODE_SOFTWARE
     if let maxKDBytes { config.max_kd_bytes = maxKDBytes }
     config.max_packet_count = packetCount
@@ -136,6 +143,64 @@ private final class NativeOutputDriver {
 }
 
 final class NativeVideoOutputTests: XCTestCase, @unchecked Sendable {
+  func testInverseTelecineKeepsAudioAndTrimsRestoredPicturesAtSeek() async throws {
+    let baseline = try await NativeOutputDriver("telecine")
+    try baseline.drain()
+    let target = CMTime(value: 2500, timescale: 1000)
+    for algorithm in DeinterlaceMode.Algorithm.allCases {
+      let mode = DeinterlaceMode(algorithm, inverseTelecine: true)
+      let full = try await NativeOutputDriver("telecine", deinterlace: mode)
+      try full.drain()
+      XCTAssertEqual(full.records.filter { !$0.video }, baseline.records.filter { !$0.video })
+      let video = full.records.filter(\.video)
+      let sought = try await NativeOutputDriver("telecine", deinterlace: mode, seek: target)
+      try sought.drain()
+      let first = try XCTUnwrap(sought.records.first(where: \.video))
+      XCTAssertLessThanOrEqual(first.pts, target)
+      XCTAssertGreaterThan(CMTimeAdd(first.pts, first.duration), target)
+      XCTAssertEqual(first.duration, CMTime(value: 1001, timescale: 24000))
+      XCTAssertEqual(first.index, 0)
+      let original = try XCTUnwrap(video.first { $0.pts == first.pts })
+      XCTAssertEqual(first.offset, original.offset)
+      XCTAssertTrue(sought.view.video_drained && sought.view.audio_drained)
+    }
+  }
+
+  func testInverseTelecineRetriesTheSamePictureWhenOutputStorageIsFull() async throws {
+    let mode = DeinterlaceMode(.bwdif, inverseTelecine: true)
+    let baseline = try await NativeOutputDriver("telecine", deinterlace: mode)
+    try baseline.drain()
+    let driver = try await NativeOutputDriver("telecine", deinterlace: mode)
+    var held: CMSampleBuffer?
+    for _ in 0..<512 {
+      try driver.step { sample in
+        if CMSampleBufferGetDuration(sample) == CMTime(value: 1001, timescale: 24000),
+          driver.view.pending_video_input, driver.view.video_packet_count == 0
+        {
+          held = sample
+          try driver.holdCapacity(using: sample)
+        }
+      }
+      if held != nil { break }
+    }
+    XCTAssertNotNil(held)
+    let bytes = driver.view.input_bytes
+    try withExtendedLifetime(held) {
+      for _ in 0..<3 {
+        try driver.step(audio: false)
+        XCTAssertFalse(driver.view.did_work)
+        XCTAssertTrue(driver.view.pending_video_input)
+        XCTAssertEqual(driver.view.video_packet_count, 0)
+        XCTAssertEqual(driver.view.input_bytes, bytes)
+      }
+    }
+    held = nil
+    driver.releasePressure()
+    try driver.drain()
+    XCTAssertEqual(driver.records.filter(\.video), baseline.records.filter(\.video))
+    XCTAssertEqual(driver.records.filter { !$0.video }, baseline.records.filter { !$0.video })
+  }
+
   func testBWDIFReleasesInputsOutsideTheInterpolationWindow() async throws {
     // The fixture has 60 pictures, more than the driver's 34 image slots.
     let driver = try await NativeOutputDriver(

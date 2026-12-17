@@ -7,11 +7,12 @@ import XCTest
 
 @testable import KirinoPlayer
 
-private struct NativeVideo {
+private struct NativeVideo: Equatable {
   let pts, end: CMTime
   let frame: UInt64
   let index: UInt8
   let evenLines, oddLines: Data
+  let hasClock: Bool
 }
 @OutputActor private final class VideoDurations {
   var values: [CMTime] = []
@@ -73,11 +74,14 @@ final class DeinterlaceModeTests: XCTestCase, @unchecked Sendable {
           let sample = try XCTUnwrap(kirino_apple_media_sample(media))
           let pts = CMSampleBufferGetPresentationTimeStamp(sample)
           let (even, odd) = try luma(sample)
+          var proof: OpaquePointer?
+          XCTAssertEqual(kirino_apple_media_detach_clock_proof(media, &proof), KIRINO_OK)
+          if let proof { kirino_owned_clock_proof_release(proof) }
           result.append(
             NativeVideo(
               pts: pts, end: CMTimeAdd(pts, CMSampleBufferGetDuration(sample)),
               frame: view.video_frame_serial, index: view.video_output_index,
-              evenLines: even, oddLines: odd))
+              evenLines: even, oddLines: odd, hasClock: proof != nil))
         }
       }
       if status == KIRINO_END { return result }
@@ -154,14 +158,67 @@ final class DeinterlaceModeTests: XCTestCase, @unchecked Sendable {
     }
   }
 
+  func testInverseTelecineRestoresOnlyCompleteLockedCycles() async throws {
+    XCTAssertFalse(DeinterlaceMode().inverseTelecine)
+    XCTAssertFalse(KirinoAppleDeinterlace().inverse_telecine)
+    let filmDuration = CMTime(value: 1001, timescale: 24000)
+    for algorithm in DeinterlaceMode.Algorithm.allCases {
+      for output in DeinterlaceMode.Output.allCases {
+        let plain = DeinterlaceMode(algorithm, output: output)
+        let mode = DeinterlaceMode(algorithm, output: output, inverseTelecine: true)
+        XCTAssertTrue(mode.native.inverse_telecine)
+        let reference = try await videos("telecine", plain.native)
+        let frames = try await videos("telecine", mode.native)
+        let rate = output == .perField ? 2 : 1
+        XCTAssertEqual(reference.count, 94 * rate)
+        XCTAssertEqual(frames.count, 9 * rate + 68)
+        XCTAssertEqual(frames.first?.pts, reference.first?.pts)
+        XCTAssertEqual(frames.last?.end, reference.last?.end)
+        XCTAssertEqual(frames.filter { $0.index == 0 }.count, 68)
+        for (a, b) in zip(frames, frames.dropFirst()) {
+          XCTAssertEqual(a.end, b.pts)
+        }
+        let restored = frames.filter { $0.index == 0 }
+        XCTAssertGreaterThan(reference.filter(\.hasClock).count, 0)
+        XCTAssertEqual(restored.filter(\.hasClock).count, restored.count)
+        for (n, frame) in restored.enumerated() {
+          XCTAssertEqual(CMTimeSubtract(frame.end, frame.pts), filmDuration)
+          XCTAssertEqual(frame.frame, UInt64(6 + (n / 4) * 5 + [0, 1, 2, 4][n % 4]))
+        }
+        // Even and odd lines come from their actual source fields, including
+        // the one reconstructed picture that spans two decoded inputs.
+        if output == .perField {
+          for (n, frame) in restored.enumerated() {
+            let i = (Int(frame.frame) - 1) * 2
+            XCTAssertEqual(frame.evenLines, reference[i + (n % 4 == 2 ? 2 : 0)].evenLines)
+            XCTAssertEqual(frame.oddLines, reference[i + 1].oddLines)
+          }
+        }
+      }
+    }
+  }
+
+  func testInverseTelecineLeavesNonFilmOutputUnchanged() async throws {
+    for algorithm in DeinterlaceMode.Algorithm.allCases {
+      for output in DeinterlaceMode.Output.allCases {
+        for name in ["audio-delivery-interlaced", "t07-progressive-in-interlaced"] {
+          let reference = try await videos(name, DeinterlaceMode(algorithm, output: output).native)
+          let mode = DeinterlaceMode(algorithm, output: output, inverseTelecine: true)
+          let actual = try await videos(name, mode.native)
+          XCTAssertEqual(actual, reference, "\(algorithm) \(output) \(name)")
+        }
+      }
+    }
+  }
+
   func testUnknownNativeModeFailsOpen() async throws {
     let unknown = [
       KirinoAppleDeinterlace(
         algorithm: KirinoAppleDeinterlaceAlgorithm(rawValue: 9),
-        output: KIRINO_APPLE_DEINTERLACE_PER_FIELD),
+        output: KIRINO_APPLE_DEINTERLACE_PER_FIELD, inverse_telecine: false),
       KirinoAppleDeinterlace(
         algorithm: KIRINO_APPLE_DEINTERLACE_YADIF,
-        output: KirinoAppleDeinterlaceOutput(rawValue: 7)),
+        output: KirinoAppleDeinterlaceOutput(rawValue: 7), inverse_telecine: true),
     ]
     for mode in unknown {
       let (status, worker, input) = try await open("p3-interlaced", mode)
@@ -185,12 +242,13 @@ final class DeinterlaceModeTests: XCTestCase, @unchecked Sendable {
   }
 
   @OutputActor func testSessionModeAppliesAcrossRecordingSeek() async throws {
-    let cases: [(DeinterlaceMode.Output, CMTime)] = [
-      (.perField, CMTime(value: 1001, timescale: 60000)),
-      (.perFrame, CMTime(value: 1001, timescale: 30000)),
+    let cases: [(DeinterlaceMode.Output, Bool, CMTime)] = [
+      (.perField, false, CMTime(value: 1001, timescale: 60000)),
+      (.perFrame, false, CMTime(value: 1001, timescale: 30000)),
+      (.perField, true, CMTime(value: 1001, timescale: 24000)),
     ]
     for algorithm in DeinterlaceMode.Algorithm.allCases {
-      for (output, frameDuration) in cases {
+      for (output, inverseTelecine, frameDuration) in cases {
         let backend = FakeOutput()
         backend.autoComplete = true
         let durations = VideoDurations()
@@ -199,32 +257,38 @@ final class DeinterlaceModeTests: XCTestCase, @unchecked Sendable {
           backend?.currentTime = CMSampleBufferGetPresentationTimeStamp(sample)
           durations.values.append(CMSampleBufferGetDuration(sample))
         }
-        let mode = DeinterlaceMode(algorithm, output: output)
+        let mode = DeinterlaceMode(algorithm, output: output, inverseTelecine: inverseTelecine)
         let session = PlaybackSession(
           output: AppleOutput(backend: backend),
           workerFactory: { MediaWorker(deinterlace: mode) })
-        _ = try await session.prepare(
-          PlaybackSourceContext(.file(fixture("audio-delivery-interlaced"))))
+        let name = inverseTelecine ? "telecine" : "audio-delivery-interlaced"
+        _ = try await session.prepare(PlaybackSourceContext(.file(fixture(name))))
         try await session.play()
-        await waitForVideo(durations, after: 0)
+        await waitForVideo(durations, matching: frameDuration, after: 0)
         await session.pause()
         let beforeSeek = durations.values.count
         _ = try await session.seek(
           toElapsed: PlaybackTime(value: 1000, timescale: 1000), mode: .exact)
-        await waitForVideo(durations, after: beforeSeek)
+        await waitForVideo(durations, matching: frameDuration, after: beforeSeek)
         await session.stop()
-        XCTAssertGreaterThan(beforeSeek, 0, "\(algorithm) \(output)")
-        XCTAssertGreaterThan(
-          durations.values.count, beforeSeek, "\(algorithm) \(output) after seek")
+        XCTAssertTrue(durations.values.prefix(beforeSeek).contains(frameDuration), "\(mode)")
         XCTAssertTrue(
-          durations.values.allSatisfy { CMTimeCompare($0, frameDuration) == 0 },
-          "\(algorithm) \(output) \(durations.values.prefix(4))")
+          durations.values.dropFirst(beforeSeek).contains(frameDuration), "\(mode) after seek")
+        if !inverseTelecine {
+          XCTAssertTrue(
+            durations.values.allSatisfy { CMTimeCompare($0, frameDuration) == 0 },
+            "\(algorithm) \(output) \(durations.values.prefix(4))")
+        }
       }
     }
   }
 
-  @OutputActor private func waitForVideo(_ durations: VideoDurations, after count: Int) async {
+  @OutputActor private func waitForVideo(
+    _ durations: VideoDurations, matching duration: CMTime, after count: Int
+  ) async {
     let deadline = ContinuousClock.now + .seconds(3)
-    while durations.values.count <= count, ContinuousClock.now < deadline { await Task.yield() }
+    while !durations.values.dropFirst(count).contains(duration), ContinuousClock.now < deadline {
+      await Task.yield()
+    }
   }
 }

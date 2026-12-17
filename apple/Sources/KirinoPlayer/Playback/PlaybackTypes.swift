@@ -232,9 +232,15 @@ public struct DeinterlaceMode: Sendable, Hashable {
   public enum Output: Sendable, Hashable, CaseIterable { case perField, perFrame }
   public let algorithm: Algorithm
   public let output: Output
-  public init(_ algorithm: Algorithm = .yadif, output: Output = .perField) {
+  /// Restore 24000/1001 progressive pictures per second only during stable
+  /// 3:2 pulldown. Otherwise use the selected algorithm and output rate.
+  public let inverseTelecine: Bool
+  public init(
+    _ algorithm: Algorithm = .yadif, output: Output = .perField, inverseTelecine: Bool = false
+  ) {
     self.algorithm = algorithm
     self.output = output
+    self.inverseTelecine = inverseTelecine
   }
   var native: KirinoAppleDeinterlace {
     let algorithm =
@@ -247,7 +253,8 @@ public struct DeinterlaceMode: Sendable, Hashable {
       case .perField: KIRINO_APPLE_DEINTERLACE_PER_FIELD
       case .perFrame: KIRINO_APPLE_DEINTERLACE_PER_FRAME
       }
-    return KirinoAppleDeinterlace(algorithm: algorithm, output: output)
+    return KirinoAppleDeinterlace(
+      algorithm: algorithm, output: output, inverse_telecine: inverseTelecine)
   }
 }
 

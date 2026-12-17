@@ -207,6 +207,28 @@ def generate_capture_color_fixtures(tool, output):
                        check=True, timeout=30)
 
 
+def generate_telecine(tool, output):
+    # Four distinct originals per five interlaced inputs, followed by an
+    # incomplete cycle. All three planes move. No external film is needed.
+    width, height = 320, 240
+    fields = [i for i in range(76) for _ in range(2 + i % 2)]
+    raw = bytearray()
+    for n in range(0, 188, 2):
+        for p in range(3):
+            w, h = (width, height) if p == 0 else (width // 2, height // 2)
+            pair = [bytes(24 + ((x + i * 7 + p * 17) // 12 % 6) * 34 for x in range(w))
+                    for i in fields[n:n + 2]]
+            raw.extend((pair[0] + pair[1]) * (h // 2))
+    subprocess.run([tool, '-v', 'error', '-nostdin', '-y',
+                    '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', '320x240',
+                    '-r', '30000/1001', '-i', 'pipe:0',
+                    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=3.14',
+                    '-vf', 'setfield=tff,setsar=4/3', '-flags', '+ilme+ildct',
+                    '-c:v', 'mpeg2video', '-threads:v', '1', '-q:v', '3', '-bf', '2',
+                    '-g', '12', '-c:a', 'aac', '-ac', '2', '-f', 'mpegts',
+                    output / 'telecine.ts'], input=raw, check=True, timeout=20)
+
+
 def generate(capture_color_only=False):
     tool = shutil.which('ffmpeg')
     if not tool:
@@ -216,6 +238,7 @@ def generate(capture_color_only=False):
     generate_capture_color_fixtures(tool, output)
     if capture_color_only:
         return
+    generate_telecine(tool, output)
     base = output / 'avc-stereo.ts'
     # One-second C1 base inputs, reproducible on a fresh checkout. AAC padding
     # is intentionally retained by TS; the decoder asserts49152 samples.

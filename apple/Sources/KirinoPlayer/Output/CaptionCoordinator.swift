@@ -148,6 +148,10 @@ actor CaptionCoordinator {
     var selection: UInt64 = 0
     var render: UInt64 = 0
     var font: UInt64 = 0
+
+    func missingState(for component: PlaybackTrackID?) -> CaptionDisplayState {
+      component == nil && settings.component == .automatic ? .unobserved : .pending
+    }
   }
   private let admission = CaptionRasterAdmission()
   private let budget: CaptionBudget?
@@ -307,11 +311,10 @@ actor CaptionCoordinator {
       {
         document = nil
       }
-      let missing: CaptionDisplayState =
-        component != nil || config.settings.component != .automatic ? .pending : .unobserved
       var state: CaptionDisplayState =
         !config.settings.visible
-        ? .hidden : failure != nil ? .failed : document?.state ?? missing
+        ? .hidden
+        : failure != nil ? .failed : document?.state ?? config.missingState(for: component)
       let geometry = geometries[output] ?? .pending
       if config.settings.visible {
         switch geometry {
@@ -553,8 +556,7 @@ extension CaptionCoordinator {
         ? .hidden
         : failure != nil
           ? .failed
-          : document?.state
-            ?? (component != nil ? .pending : .unobserved)
+          : document?.state ?? config.missingState(for: component)
       let key = CaptionRequestKey(
         source: catalog.sourceID, observation: catalog.observation,
         scope: scope, epoch: time.epoch, component: component, plane: plane,

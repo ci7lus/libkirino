@@ -1105,7 +1105,13 @@ actor PiPVideoBranch {
         stamp: stamp, evidence: evidence))
     if includeCaptions {
       if frame.captionsEnabled {
-        candidate.useCaption(frame.video.captions, stamp: stamp)
+        // Use the selection that produced this frame, even if settings have since changed.
+        let withoutComponents = Set(
+          frame.results.compactMap { result in
+            result.key.component == nil && result.state == .unobserved ? result.key.plane : nil
+          })
+        candidate.useCaption(
+          frame.video.captions, stamp: stamp, withoutComponents: withoutComponents)
       } else {
         candidate.captionStatus = .absent
       }

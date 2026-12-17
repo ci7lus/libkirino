@@ -531,6 +531,45 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
       XCTAssertTrue(rendered.first { $0.key.plane == .caption }?.image === image)
     }
   }
+  @OutputActor func testPiPCaptureDistinguishesClearedCaptionsFromMissingData() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-clearing")
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    backend.onPiPVideoSample = { [weak backend] sample in backend?.pipDisplayedSample = sample }
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.flush(at: .zero, epoch: 8))
+    let captions = CaptionCoordinator(apply: { _ in })
+    let branch = PiPVideoBranch(output: output, captions: captions)
+    await branch.setEnabled(true)
+    let scope = PresentationScope(sourceID: catalog.sourceID, generation: 4, epoch: 8)
+    let captionScope = CaptionScope(generation: 4, revision: 0)
+    let request = ImageCaptureRequest(framePolicy: .displayedOnly)
+    // The caption is cleared at 2.5 s. This stream carries no superimpose track.
+    func capture(_ serial: Int, with data: CaptionTimeline?) async throws -> ImageCaptureCandidate {
+      let input = try media(
+        UInt64(serial), time: 2.5 + Double(serial) / 2, catalog: catalog, timeline: timeline)
+      await branch.offer(
+        input, scope: scope, captionScope: captionScope, timeline: data, catalog: catalog)
+      try await wait {
+        await branch.pump()
+        return backend.pipVideoPTS.count == serial
+      }
+      let (candidate, _) = try await branch.capture(
+        request, scope: scope, nativeEpoch: input.nativeEpoch, track: input.trackID, selection: 0)
+      return candidate
+    }
+    let cleared = try await capture(1, with: timeline)
+    XCTAssertEqual(cleared.captionStatus, .absent)
+    XCTAssertEqual(cleared.captions?.caption.state, .absent)
+    XCTAssertEqual(cleared.captions?.superimpose.state, .unobserved)
+
+    let pending = try await capture(2, with: nil)
+    XCTAssertEqual(pending.captionStatus, .unavailable(.captionUnobserved))
+    _ = await captions.setSettings(
+      .init(component: .specified(.fixture(999))), plane: .superimpose)
+    let specified = try await capture(3, with: timeline)
+    XCTAssertEqual(specified.captionStatus, .unavailable(.captionUnobserved))
+  }
   @OutputActor func testPiPCaptionsUseSquarePixelsFromEachDecodedSample() async throws {
     let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
     let backend = FakeOutput()

@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MPL-2.0
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+
+namespace kirino::telecine {
+// Equal-sized 8-bit 4:2:0 pictures. Width is in bytes, so an interleaved
+// chroma plane has the same width as luma. Padding never participates.
+struct Plane {
+  const uint8_t *data;
+  int stride, width, height;
+};
+
+struct Picture {
+  std::array<Plane, 3> planes;
+  size_t count;
+};
+
+enum class Phase { none, two_three, three_two };
+
+struct Field {
+  double difference = 0;
+  bool local_motion = false;
+};
+
+using Difference = std::array<Field, 2>;
+
+// Compare fields of the same parity once per new input. A small animated
+// overlay can be invisible in the mean even when its edge moves every field.
+inline Difference compare(const Picture &a, const Picture &b, bool bottom_first) {
+  Difference result{};
+  for (size_t i = 0; i < a.count; ++i) {
+    const auto &p = a.planes[i], &q = b.planes[i];
+    for (int parity = 0; parity < 2; ++parity) {
+      auto &field = result[parity ^ bottom_first];
+      uint64_t sum = 0;
+      for (int y = parity; y < p.height; y += 2) {
+        auto left = p.data + y * p.stride;
+        auto right = q.data + y * q.stride;
+        for (int x = 0; x < p.width; x += 16) {
+          unsigned edges = 0;
+          for (int k = x; k < std::min(x + 16, p.width); ++k) {
+            int delta = std::abs(left[k] - right[k]);
+            sum += delta;
+            edges += delta > 48;
+          }
+          field.local_motion |= edges >= 4;
+        }
+      }
+      auto mean = double(sum) / (p.width * (p.height / 2));
+      field.difference = std::max(field.difference, mean);
+    }
+  }
+  return result;
+}
+
+// AA BB BC CD DD repeats temporal fields 4 and 9. AA AB BC CC DD
+// repeats 2 and 7. Require evidence of motion in all other comparisons.
+inline Phase phase(const std::array<Difference, 4> &differences) {
+  for (auto candidate : {Phase::two_three, Phase::three_two}) {
+    const size_t first = candidate == Phase::two_three ? 2 : 0;
+    double repeat = 0, distinct = 255;
+    for (size_t i = 0; i < 8; ++i) {
+      const auto &field = differences[i / 2][i % 2];
+      if (i == first || i == first + 5)
+        repeat = std::max(repeat, field.local_motion ? 255.0 : field.difference);
+      else
+        distinct = std::min(distinct, field.difference);
+    }
+    if (repeat <= 8 && distinct > 2 * repeat + 0.5)
+      return candidate;
+  }
+  return Phase::none;
+}
+
+// Three pictures have both original fields in one input. Only the middle
+// split picture needs the later field of a and the earlier field of b.
+inline size_t inputs(Phase pattern, size_t output) {
+  return (pattern == Phase::two_three ? output == 2 : output == 1) ? 2 : 1;
+}
+
+inline const uint8_t *row(const Picture &a, const Picture &b, bool bottom_first, size_t plane,
+                          int y) {
+  const auto &p = ((y % 2 == bottom_first) ? b : a).planes[plane];
+  return p.data + y * p.stride;
+}
+
+// Reject a proposed weave with locally alternating bright/dark scanlines.
+// Requiring the pattern on consecutive lines avoids rejecting a single edge.
+inline bool clean(const Picture &a, const Picture &b, bool bottom_first) {
+  for (size_t i = 0; i < a.count; ++i) {
+    const auto &p = a.planes[i];
+    for (int y = 1; y + 2 < p.height; ++y) {
+      const auto *u = row(a, b, bottom_first, i, y - 1);
+      const auto *v = row(a, b, bottom_first, i, y);
+      const auto *w = row(a, b, bottom_first, i, y + 1);
+      const auto *z = row(a, b, bottom_first, i, y + 2);
+      int streak = 0;
+      for (int x = 0; x < p.width; ++x) {
+        int d = v[x] - w[x];
+        if ((d > 32 && v[x] - u[x] > 32 && z[x] - w[x] > 32) ||
+            (d < -32 && u[x] - v[x] > 32 && w[x] - z[x] > 32)) {
+          if (++streak >= 4)
+            return false;
+        } else {
+          streak = 0;
+        }
+      }
+    }
+  }
+  return true;
+}
+} // namespace kirino::telecine

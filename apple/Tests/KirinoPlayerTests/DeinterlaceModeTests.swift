@@ -198,6 +198,30 @@ final class DeinterlaceModeTests: XCTestCase, @unchecked Sendable {
     }
   }
 
+  func testBWDIFInterpolatesSingleFrameAfterFilm() async throws {
+    let source = try await videos("telecine-tail", DeinterlaceMode(.bwdif).native)
+    let first = try XCTUnwrap(source.dropLast().last)
+    let second = try XCTUnwrap(source.last)
+    for output in DeinterlaceMode.Output.allCases {
+      let mode = DeinterlaceMode(.bwdif, output: output, inverseTelecine: true)
+      let frames = try await videos("telecine-tail", mode.native)
+      let tail = frames.suffix(output == .perField ? 2 : 1)
+      let film = try XCTUnwrap(frames.dropLast(tail.count).last)
+      let image = try XCTUnwrap(tail.first)
+      XCTAssertEqual(film.index, 0)
+      XCTAssertEqual(film.end, image.pts)
+      XCTAssertEqual(image.pts, first.pts)
+      XCTAssertEqual(tail.last?.end, second.end)
+      XCTAssertEqual(image.index, 1)
+      XCTAssertEqual(image.evenLines, first.evenLines)
+      XCTAssertNotEqual(image.oddLines, second.oddLines)
+      if output == .perField {
+        XCTAssertEqual(tail.last?.index, 2)
+        XCTAssertEqual(tail.last?.oddLines, second.oddLines)
+      }
+    }
+  }
+
   func testInverseTelecineLeavesNonFilmOutputUnchanged() async throws {
     for algorithm in DeinterlaceMode.Algorithm.allCases {
       for output in DeinterlaceMode.Output.allCases {

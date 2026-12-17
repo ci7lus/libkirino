@@ -110,7 +110,10 @@ void reset_discards_second_field() {
   CHECK_EQ(fresh.size(), 2u);
   for (auto &output : fresh)
     CHECK_EQ(kd_output_view(output.get())->epoch, 2u);
-  check_line(kd_output_view(fresh[0].get())->buffer, 132, 176);
+  // The new epoch has only one picture. Its first output must interpolate
+  // from the retained lines (80, 176 and two outer zeros) on both planes.
+  check_line(kd_output_view(fresh[0].get())->buffer, 158, 158);
+  check_line(kd_output_view(fresh[1].get())->buffer, 132, 176);
   check_line(kd_output_view(retained.get())->buffer, 0, 0);
 }
 } // namespace

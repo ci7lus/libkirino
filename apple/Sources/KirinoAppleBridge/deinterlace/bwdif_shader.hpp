@@ -14,7 +14,7 @@ template<typename Reader>
 inline int interpolate(thread const Reader &image, int y, int height,
                        bool second, bool hasPrevious, bool hasNext) {
     if (y < 0 || y >= height) return 0;
-    if (height == 1 || (!hasPrevious && !hasNext && !second)) return image.read(0, y);
+    if (height == 1) return image.read(0, y);
 
     const int edge = min(y, height - 1 - y);
     const int above = y == 0 ? 1 : y - 1;

@@ -222,6 +222,27 @@ final class DeinterlaceModeTests: XCTestCase, @unchecked Sendable {
     }
   }
 
+  func testProgressivePicturesAfterFilmRestoreInterpolationHistory() async throws {
+    for algorithm in DeinterlaceMode.Algorithm.allCases {
+      for output in DeinterlaceMode.Output.allCases {
+        let plain = DeinterlaceMode(algorithm, output: output)
+        let mode = DeinterlaceMode(algorithm, output: output, inverseTelecine: true)
+        let reference = try await videos("telecine-transition", plain.native)
+        let frames = try await videos("telecine-transition", mode.native)
+        // Last restored picture, four progressive pictures, then interlaced video.
+        XCTAssertEqual(frames.last { $0.frame == 20 }?.index, 0)
+        XCTAssertEqual(frames.filter { (21...24).contains($0.frame) }.map(\.index), [0, 0, 0, 0])
+        XCTAssertEqual(frames.first { $0.frame == 25 }?.index, 1)
+        let tail = frames.filter { $0.frame >= 21 }
+        let expected = reference.filter { $0.frame >= 21 }
+        XCTAssertEqual(tail.count, expected.count)
+        for (image, original) in zip(tail, expected) {
+          XCTAssertEqual(image, original, "\(algorithm) \(output), frame \(image.frame)")
+        }
+      }
+    }
+  }
+
   func testInverseTelecineLeavesNonFilmOutputUnchanged() async throws {
     for algorithm in DeinterlaceMode.Algorithm.allCases {
       for output in DeinterlaceMode.Output.allCases {

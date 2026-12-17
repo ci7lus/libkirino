@@ -1404,8 +1404,9 @@ struct KirinoAppleWorker {
       return KIRINO_INVALID_DATA;
     // A film cycle starts after every fallback output has been emitted. Never
     // interpolate across it, or expose the new cadence ahead of the old one.
-    const bool kd_bypass = film || (view.field_order == KIRINO_FIELD_PROGRESSIVE &&
-                                    (!kd || kd_image != kd_image_of(view)));
+    const bool progressive_bypass =
+        view.field_order == KIRINO_FIELD_PROGRESSIVE && kd_image != kd_image_of(view);
+    const bool kd_bypass = film || progressive_bypass;
     if (kd_bypass && kd && !kd_ended) {
       if (!kd_draining) {
         auto status = kd_drain(kd.get());
@@ -1421,8 +1422,11 @@ struct KirinoAppleWorker {
       kd.reset();
       intervals.clear();
       kd_draining = kd_ended = kd_format_reset = false;
-      kd_image.reset();
     }
+    // Keep only the format across film. Same-format progressive pictures
+    // can then seed a fresh history for the next interlaced picture.
+    if (progressive_bypass)
+      kd_image.reset();
     auto convert_input = !kd_bypass && kd_config.method.algorithm == KD_ALGORITHM_BWDIF
                              ? kirino::apple::copy_bwdif_input
                              : kirino_apple_video_converter_copy_pixel_buffer;

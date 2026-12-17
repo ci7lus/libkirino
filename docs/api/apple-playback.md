@@ -108,7 +108,7 @@ TSのサービス識別情報が一致し、対応するコンポーネントタ
 
 | 設定 | 字幕画像の寸法 |
 | --- | --- |
-| `.video`（既定） | 通常出力へ渡す映像の全体を正方画素に換算した寸法。映像出力の最小高さで拡大した場合は、拡大後の寸法を使います。 |
+| `.video`（既定） | デコードした映像全体を正方画素に換算した寸法。 |
 | `.display` | `CaptionDisplayBinding`で接続したビューのポイント寸法に表示倍率を掛けた寸法。描画に必要な映像やビューの寸法がそろうまで待ちます。 |
 | `.fixed(CaptionTarget)` | アプリが指定する整数ピクセルのキャンバスと、その中の映像領域。 |
 
@@ -130,7 +130,7 @@ PiPで字幕を焼き込むと、PiPの出力寸法と各フレームの時刻�
 
 ## 映像の表示と色
 
-`setMinimumVideoHeight(_:)`は、通常出力の最小映像高さを指定します。`nil`で無効にし、整数では1以上2160以下を受け付けます。設定できるのはソースを準備していない`.idle`状態だけで、それ以外では`PlaybackFailure.invalidState`、範囲外では`.invalidValue`を投げます。  
+通常表示の映像バッファーはデコード時の寸法に保たれます。[字幕出力](#caption-output)で`.display`を選ぶと、表示領域の寸法に合わせて字幕が描画されます。  
 `setSDRDisplayMapping(_:)`では、HDRを表示できない画面でHLG映像を通常表示する方法を選びます。  
 既定の`.system`ではOSがトーンマッピングを行います。`.fixedCurve`では、画像取得の`.sdr`と同じ固定カーブで、映像レイヤーに渡す前にHLGを8ビットSDRへ変換します。  
 画面の判定には`CaptionDisplayBinding`で接続したビューを使い、潜在的なEDRヘッドルームが1ならSDRと判定します。macOSでは`maximumPotentialExtendedDynamicRangeColorComponentValue`、iOSでは`potentialEDRHeadroom`を参照します。  

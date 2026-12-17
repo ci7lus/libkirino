@@ -159,26 +159,4 @@ final class NativeLimitDetailTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(outcome.limit.kind, KIRINO_MEDIA_VIDEO)
     XCTAssertEqual(outcome.limit.reason, KIRINO_DECODE_RESOURCE_LIMIT.rawValue)
   }
-
-  func testScaledFrameReportsItsSizeAndKeepsTheConversionOperation() async throws {
-    var raw: OpaquePointer?
-    var policy = KirinoVideoLimits(
-      max_image_bytes: 32 * 1024 * 1024, max_bytes: 224 * 1024 * 1024, max_images: 34)
-    XCTAssertEqual(kirino_video_budget_create(&policy, &raw), KIRINO_OK)
-    let images = try XCTUnwrap(raw)
-    defer { kirino_video_budget_release(images) }
-    let outcome = try await run("p3-video-only.ts") {
-      $0.video_budget = images
-      $0.minimum_video_height = 2160
-      $0.decode.max_frame_bytes = 1024 * 1024
-    }
-    XCTAssertEqual(outcome.status, KIRINO_LIMIT)
-    XCTAssertEqual(outcome.failure.operation, KIRINO_APPLE_FAILURE_FRAME_CONVERSION)
-    XCTAssertEqual(outcome.limit.budget, KIRINO_APPLE_BUDGET_FRAME_BYTES)
-    XCTAssertEqual(outcome.limit.kind, KIRINO_MEDIA_VIDEO)
-    XCTAssertTrue(outcome.limit.limit_valid && outcome.limit.requested_valid)
-    XCTAssertFalse(outcome.limit.used_valid)
-    XCTAssertEqual(outcome.limit.limit, 1024 * 1024)
-    XCTAssertGreaterThan(outcome.limit.requested, outcome.limit.limit)
-  }
 }

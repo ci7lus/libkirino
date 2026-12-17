@@ -13,7 +13,7 @@ struct PlaybackLimits: Sendable {
   let maxCaptionGPUBytes = 128 * 1024 * 1024
   let maxMediaBytes: Int
   /// Shared native video storage for one session: decoder backing,
-  /// conversion, scaling and every retained copy. This is the memory bound.
+  /// conversion and every retained copy. This is the memory bound.
   /// The pending total admits two 8K image envelopes per lane and retained
   /// output three; neither is scaled to the stream. A 10-bit 8K frame is
   /// smaller than an envelope, so output retains four of them: the displayed

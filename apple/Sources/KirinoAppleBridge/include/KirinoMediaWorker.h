@@ -4,7 +4,6 @@
 #include "KirinoCaptions.h"
 #include "KirinoFrameBridge.h"
 #include "KirinoInputBridge.h"
-#include "KirinoVideoScaler.h"
 #include "kirino/commercial.h"
 #include "kirino/mmt_application_presentation.h"
 #ifdef __cplusplus
@@ -88,7 +87,6 @@ typedef struct {
   KirinoAppleDeinterlace deinterlace;
   size_t max_video_packet_bytes, max_audio_packet_bytes, max_packet_count;
   KirinoCaptionBudget *caption_budget; /* Borrowed at open; worker retains. */
-  uint32_t minimum_video_height;       /* Zero preserves decoded output dimensions. */
   KirinoVideoBudget *video_budget; /* Borrowed at open; one scope retained across worker output. */
   /* Borrowed; must outlive the worker. Fed the decoded audio of an MPEG-2 TS
    * source. An MMT source never feeds it. */

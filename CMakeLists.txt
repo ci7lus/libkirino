@@ -624,9 +624,7 @@ if(BUILD_TESTING)
     add_executable(hevc_output_tests tests/core/hevc_output_tests.mm
       apple/Sources/KirinoAppleBridge/frame_bridge.mm
       apple/Sources/KirinoAppleBridge/video_backing.mm
-      apple/Sources/KirinoAppleBridge/video_color.mm
-      apple/Sources/KirinoAppleBridge/video_scaler.mm
-      apple/Sources/KirinoAppleBridge/video_scale_layout.mm)
+      apple/Sources/KirinoAppleBridge/video_color.mm)
     target_include_directories(hevc_output_tests PRIVATE tests/support core/src apple/Sources/KirinoAppleBridge/include)
     target_compile_options(hevc_output_tests PRIVATE -std=c++20 -fobjc-arc)
     target_link_libraries(hevc_output_tests PRIVATE kirino_core decoder_entry_probe FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil

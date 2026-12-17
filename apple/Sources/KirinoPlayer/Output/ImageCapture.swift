@@ -177,7 +177,7 @@ enum ImageCapture {
       if Task.isCancelled { throw ImageCaptureFailure.cancelled }
       let pixel = source.pixelBuffer
       let interpretation = try ImageVideoMetadata.resolveColor(source.sample)
-      let (numerator, denominator) = try ImageVideoMetadata.pixelAspectRatio(pixel)
+      let (sourceMetadata, numerator, denominator) = try ImageVideoMetadata.read(pixel)
       let (color, encoding) = request.plan(transfer: interpretation.transfer)
       let customConversion = interpretation.transfer == 11 || color == .sRGBMappedFromPQ
       guard let description = CMSampleBufferGetFormatDescription(source.sample) else {
@@ -191,7 +191,6 @@ enum ImageCapture {
       guard aperture.minX.isFinite, aperture.minY.isFinite, bounds.contains(aperture) else {
         throw ImageCaptureFailure.invalidRequest
       }
-      let (sourceMetadata, sourceAperture) = try ImageVideoMetadata.sourceMetadata(source.sample)
       ImageVideoMetadata.apply(interpretation, to: pixel)
       let layout = try ImageOutputLayout.make(
         aperture: aperture,
@@ -328,7 +327,7 @@ enum ImageCapture {
           pixelWidth: layout.width, pixelHeight: layout.height,
           sourceVideoMetadata: sourceMetadata,
           colorInterpretation: interpretation,
-          cleanAperture: sourceAperture, outputColor: color), captions: source.captions)
+          cleanAperture: aperture, outputColor: color), captions: source.captions)
     }
   }
   static func copy(

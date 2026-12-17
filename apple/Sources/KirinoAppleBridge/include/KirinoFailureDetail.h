@@ -26,8 +26,8 @@ typedef enum {
   KIRINO_APPLE_BUDGET_QUEUED_RUNS,     /* runs waiting behind the active one */
   KIRINO_APPLE_BUDGET_REPLAY_PACKET,   /* one packet larger than the replay bound */
   KIRINO_APPLE_BUDGET_RECOVERY_TARGET, /* video over budget with no run to recover */
-  KIRINO_APPLE_BUDGET_FRAME_BYTES,     /* decoded, converted or scaled frame size */
-  KIRINO_APPLE_BUDGET_IMAGE_BOUND,     /* image bound of the video budget or scaler */
+  KIRINO_APPLE_BUDGET_FRAME_BYTES,     /* decoded or converted frame size */
+  KIRINO_APPLE_BUDGET_IMAGE_BOUND,     /* image bound of the video budget */
   KIRINO_APPLE_BUDGET_DEINTERLACE,     /* deinterlacer pending bound */
   KIRINO_APPLE_BUDGET_CODEC_RECOVERY, /* recovery after INVALID_DATA; KirinoAppleCodecRecoveryLimit */
   KIRINO_APPLE_BUDGET_INPUT,          /* input read bound; KirinoAppleInputLimit */

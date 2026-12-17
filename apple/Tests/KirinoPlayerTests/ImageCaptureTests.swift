@@ -100,20 +100,6 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
       XCTAssertEqual($0 as? ImageCaptureFailure, .limit)
     }
   }
-  func testCaptureOriginBelongsToSampleNotLatestCatalog() throws {
-    let scaler = try TestVideoScaler(height: 540)
-    let first = try XCTUnwrap(scaler.copy(videoScaleSample(width: 320, height: 180)))
-    let next = try XCTUnwrap(scaler.copy(videoScaleSample(width: 320, height: 240)))
-    var oldOrigin = KirinoAppleVideoSourceMetadata()
-    var newOrigin = KirinoAppleVideoSourceMetadata()
-    XCTAssertEqual(kirino_apple_video_source_metadata(first, &oldOrigin), KIRINO_OK)
-    XCTAssertEqual(kirino_apple_video_source_metadata(next, &newOrigin), KIRINO_OK)
-    XCTAssertEqual(oldOrigin.video.height, 180)
-    XCTAssertEqual(newOrigin.video.height, 240)
-    scaler.destroy()
-    XCTAssertEqual(kirino_apple_video_source_metadata(first, &oldOrigin), KIRINO_OK)
-    XCTAssertEqual(oldOrigin.video.height, 180)
-  }
   private func source(
     width: Int = 64, height: Int = 48, sar: (Int, Int) = (1, 1),
     budget: PresentationBudget = PresentationBudget(),

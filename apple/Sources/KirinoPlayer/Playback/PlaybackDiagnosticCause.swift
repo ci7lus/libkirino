@@ -59,9 +59,9 @@ public enum PlaybackBudget: Sendable, Equatable {
   case replayPacket
   /// Video over budget with no run to recover into.
   case recoveryTarget
-  /// A decoded, converted or scaled frame larger than the media bound.
+  /// A decoded or converted frame larger than the media bound.
   case frameBytes
-  /// The image bound of the shared video budget or the scaler.
+  /// The image bound of the shared video budget.
   case imageBound
   /// The deinterlacer's pending bound.
   case deinterlace

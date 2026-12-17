@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "../probes/bs4k8k/video_surface_evidence.hpp"
 #include "KirinoFrameBridge.h"
-#include "KirinoVideoScaler.h"
 #include "decoder_entry_probe.h"
 #include "hevc_fixture.hpp"
 #include <thread>
@@ -368,18 +367,7 @@ int main(int argc, char **argv) {
     CHECK_EQ(evidence.gpu, 6u);
     CHECK_EQ(evidence.valid, fixture.primaries == 9 && fixture.transfer > 0 ? 6u : 0u);
     auto source = evidence.presentation.front();
-    KirinoAppleVideoScaler *scaler = nullptr;
-    CHECK_EQ(kirino_apple_video_scaler_create(std::min(fixture.height, 2160),
-                                              kirino_video_default_limits().max_image_bytes, budget,
-                                              &scaler),
-             KIRINO_OK);
-    CMSampleBufferRef passthrough = nullptr;
     size_t bytes = 0;
-    CHECK_EQ(kirino_apple_video_scaler_copy(scaler, source, &passthrough, &bytes, nullptr),
-             KIRINO_OK);
-    CHECK_EQ(passthrough, source);
-    CFRelease(passthrough);
-    kirino_apple_video_scaler_destroy(scaler);
     CMSampleBufferRef copy = nullptr;
     CHECK_EQ(kirino_apple_copy_video_sample(
                  source, nullptr, CVPixelBufferGetDataSize(CMSampleBufferGetImageBuffer(source)),

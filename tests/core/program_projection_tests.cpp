@@ -594,6 +594,35 @@ static void owned_native_extent_and_presentation_epochs() {
   kirino_program_projection_release(out);
 }
 
+static void film_clock_requires_contiguous_inputs() {
+  using namespace kirino::timing;
+  auto analysis = analysis_clock();
+  Stream stream;
+  stream.headers();
+  stream.pcr(900000);
+  stream.pes(904500);
+  stream.pes(907503);
+  stream.pcr(909000);
+  feed(analysis.get(), stream);
+  auto clock = snapshot_clock(analysis.get());
+  CHECK_EQ(clock->evidence.size(), 2u);
+  const KirinoTime first{0, 90000, 7, true}, step{3003, 90000, 7, true};
+  auto left = bind_packet_clock(clock->evidence[0], first, step, 7);
+  auto right = bind_packet_clock(clock->evidence[1], step, step, 7);
+  const KirinoTime film{1001, 24000, 7, true};
+  CHECK(!bind_media_clock(left, first, film, 7));
+  auto proof = bind_film_clock(left, right, false, first, film);
+  CHECK(proof);
+  CHECK_EQ(proof->origin, clock->evidence[0]);
+  CHECK(bind_media_clock(proof, first, film, 7, 42));
+  CHECK(!bind_film_clock(left, nullptr, false, first, film));
+  CHECK(!bind_film_clock(right, left, false, first, film));
+  CHECK(!bind_film_clock(left, right, false, first, {1, 10, 7, true}));
+  CHECK(!bind_film_clock(left, right, false, first, {1001, 24000, 8, true}));
+  auto partial = bind_media_clock(left, first, {30, 1000, 7, true}, 7);
+  CHECK(!bind_film_clock(partial, right, false, first, film));
+}
+
 static void continuous_pts_history_preserves_recent_program_evidence() {
   KirinoAnalysisConfig config{};
   config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
@@ -877,7 +906,8 @@ int main() {
     seek_requires_new_clock_evidence();
     readded_service_requires_fresh_pf_observation();
     owned_native_extent_and_presentation_epochs();
-    std::cout << "program_projection: 21/21 passed\n";
+    film_clock_requires_contiguous_inputs();
+    std::cout << "program_projection: 22/22 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

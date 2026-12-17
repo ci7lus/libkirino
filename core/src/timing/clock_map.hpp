@@ -154,6 +154,12 @@ bind_packet_clock(std::shared_ptr<const KirinoClockEvidence>, KirinoTime pts, Ki
 std::shared_ptr<const KirinoClockEvidence>
 bind_media_clock(std::shared_ptr<const KirinoClockEvidence>, KirinoTime pts, KirinoTime duration,
                  uint64_t native_epoch, uint64_t presentation_epoch = 0, bool exact_frame = false);
+// A restored 3:2 picture spans parts of two successive presentation intervals.
+// Keep the provenance of the first input supplying pixels for this picture.
+std::shared_ptr<const KirinoClockEvidence>
+bind_film_clock(const std::shared_ptr<const KirinoClockEvidence> &left,
+                const std::shared_ptr<const KirinoClockEvidence> &right, bool use_right,
+                KirinoTime pts, KirinoTime duration);
 KirinoClockStamp evidence_stamp(const std::shared_ptr<const KirinoClockEvidence> &);
 KirinoClockPointView project_clock(const KirinoClockEvidence &, const IntervalState *,
                                    std::optional<int64_t> at = {});

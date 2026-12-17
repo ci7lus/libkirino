@@ -20,7 +20,7 @@ typedef struct {
 } KDFrame;
 
 /* Each algorithm selects a backend. */
-typedef enum { KD_ALGORITHM_YADIF } KDAlgorithm;
+typedef enum { KD_ALGORITHM_YADIF, KD_ALGORITHM_BWDIF } KDAlgorithm;
 
 /* Outputs for one interlaced input. Progressive input always produces one
  * output covering its own interval. */

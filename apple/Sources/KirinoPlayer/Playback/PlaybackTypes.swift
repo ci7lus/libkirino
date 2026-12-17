@@ -219,7 +219,12 @@ public enum PlaybackEvent: Sendable, Equatable {
 }
 /// How interlaced video becomes progressive output. Progressive video is unaffected.
 public struct DeinterlaceMode: Sendable, Hashable {
-  public enum Algorithm: Sendable, Hashable, CaseIterable { case yadif }
+  public enum Algorithm: Sendable, Hashable, CaseIterable {
+    /// VideoToolbox YADIF. This is the default.
+    case yadif
+    /// Motion-adaptive BWDIF for 8-bit SDR video on Metal.
+    case bwdif
+  }
   /// `perField` outputs one picture per field, 59.94 Hz from 1080i. `perFrame` outputs
   /// one picture per frame, built from its first field, 29.97 Hz from 1080i. It runs the
   /// deinterlacer and presents half as many pictures. Each output covers its own
@@ -235,6 +240,7 @@ public struct DeinterlaceMode: Sendable, Hashable {
     let algorithm =
       switch algorithm {
       case .yadif: KIRINO_APPLE_DEINTERLACE_YADIF
+      case .bwdif: KIRINO_APPLE_DEINTERLACE_BWDIF
       }
     let output =
       switch output {

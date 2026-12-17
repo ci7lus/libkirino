@@ -49,7 +49,10 @@ typedef struct {
   uint64_t track_revision;
 } KirinoAppleSeekStart;
 
-typedef enum { KIRINO_APPLE_DEINTERLACE_YADIF } KirinoAppleDeinterlaceAlgorithm;
+typedef enum {
+  KIRINO_APPLE_DEINTERLACE_YADIF,
+  KIRINO_APPLE_DEINTERLACE_BWDIF
+} KirinoAppleDeinterlaceAlgorithm;
 
 typedef enum {
   KIRINO_APPLE_DEINTERLACE_PER_FIELD,

@@ -307,6 +307,10 @@ static std::optional<KDMethod> kd_method(KirinoAppleDeinterlace mode) {
   switch (mode.algorithm) {
   case KIRINO_APPLE_DEINTERLACE_YADIF:
     algorithm = KD_ALGORITHM_YADIF;
+    break;
+  case KIRINO_APPLE_DEINTERLACE_BWDIF:
+    algorithm = KD_ALGORITHM_BWDIF;
+    break;
   }
   switch (mode.output) {
   case KIRINO_APPLE_DEINTERLACE_PER_FIELD:

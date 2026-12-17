@@ -78,6 +78,7 @@ bool known(const KDMethod &method) {
   bool algorithm = false, rate = false;
   switch (method.algorithm) {
   case KD_ALGORITHM_YADIF:
+  case KD_ALGORITHM_BWDIF:
     algorithm = true;
   }
   switch (method.rate) {

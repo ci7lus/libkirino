@@ -34,7 +34,7 @@ private final class NativeOutputDriver {
   private var pressureCopies: [CMSampleBuffer] = []
   init(
     _ fixture: String, maxKDBytes: Int? = nil,
-    packetCount: Int = 0
+    packetCount: Int = 0, deinterlace: DeinterlaceMode = .init()
   ) async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent()
@@ -49,6 +49,7 @@ private final class NativeOutputDriver {
     var source = native.source
     var config = KirinoAppleWorkerConfig()
     config.video_budget = budget
+    config.deinterlace = deinterlace.native
     config.decode.video_path = KIRINO_DECODE_SOFTWARE
     if let maxKDBytes { config.max_kd_bytes = maxKDBytes }
     config.max_packet_count = packetCount
@@ -113,8 +114,8 @@ private final class NativeOutputDriver {
   }
   func releasePressure() { pressureCopies.removeAll() }
   func releaseOnePressureImage() { pressureCopies.removeLast() }
-  func drain() throws {
-    for _ in 0..<8192 {
+  func drain(maxSteps: Int = 8192) throws {
+    for _ in 0..<maxSteps {
       try step()
       if status == KIRINO_END { return }
     }
@@ -135,6 +136,16 @@ private final class NativeOutputDriver {
 }
 
 final class NativeVideoOutputTests: XCTestCase, @unchecked Sendable {
+  func testBWDIFReleasesInputsOutsideTheInterpolationWindow() async throws {
+    // The fixture has 60 pictures, more than the driver's 34 image slots.
+    let driver = try await NativeOutputDriver(
+      "audio-delivery-interlaced", deinterlace: .init(.bwdif))
+    try driver.drain(maxSteps: 512)
+    let video = driver.records.filter(\.video)
+    XCTAssertEqual(Set(video.map(\.frame)).count, 60)
+    XCTAssertEqual(video.count, 120)
+  }
+
   func testProgressiveFormatTransitionBypassesTheExistingSmallKDAllowance() async throws {
     let driver = try await NativeOutputDriver(
       "t06-progressive-transition", maxKDBytes: 1024 * 1024)

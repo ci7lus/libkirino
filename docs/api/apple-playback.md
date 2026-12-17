@@ -25,20 +25,17 @@ await session.stop()
 セッションとネイティブのデマルチプレクサーは、同じ制限時間を使います。  
 読み取りバイト数とメモリーにはそれぞれ上限があり、復帰処理の上限は5秒です。HTTP録画のシーク開始と時刻検索には`connectionTimeout`を使います。  
 セッションが所有するHTTP入力では、制限時間が60秒を超える場合、リクエストの無通信タイムアウトを延長します。短い場合はセッションの制限時間を使います。  
-再生の継続時間には上限を設けません。呼び出し側が渡した`LiveInputSession`は元の通信設定で動作し、再生セッション自身の準備には前述の時間制限が適用されます。  
-`PlaybackSession(deinterlace: DeinterlaceMode(output: .perFrame))`は、インターレースの1フレームにつき1枚の画像を出力します。  
-既定の`DeinterlaceMode()`では、YADIFがフィールドごとに出力するため、1080iを59.94 Hzで再生します。  
-`.perFrame`ではYADIFがフレームの最初のフィールドから画像を作り、フレームの全期間にわたって表示するため、1080iは29.97 Hzになります。  
-タイムスタンプや音声・映像の同期は変わりません。どちらのモードでもプログレッシブ映像には影響しません。  
-モードはセッションごとに固定され、録画のシーク、`pause()`後のライブ再接続、DVRを含め、そのセッションが開くすべての再生に適用されます。  
-モードを変更するには新しいセッションを作成してください。プラットフォームごとの既定値は設けていないため、アプリが選択します。
+再生の継続時間には上限を設けません。呼び出し側が渡した`LiveInputSession`は元の通信設定で動作し、再生セッション自身の準備には前述の時間制限が適用されます。
+
+<a name="deinterlace"></a>
+
+`PlaybackSession`を作成するときに、`DeinterlaceMode`でデインタレースの方式と出力頻度を個別に指定できます。macOSとiOSの既定値はYADIF（`.yadif`）とフィールドごとの出力（`.perField`）です。  
+BWDIF（`.bwdif`）を選ぶと、前後のフィールドでの動きと上下の走査線の差に応じて、欠けた走査線がMetalで補間されます。対象はフィールド順が分かる8ビットSDR映像です。どちらの方式でもプログレッシブ映像は補間されません。  
+`.perFrame`では1フレームにつき、最初のフィールドを基にした画像が1枚出力されます。毎秒59.94フィールドの1080i映像は`.perField`で59.94 Hz、`.perFrame`で29.97 Hzになります。出力頻度を変えても各フレームの表示区間と音声との同期は変わりません。  
+選んだ設定は録画のシーク、`pause()`後のライブ再接続、DVRを含め、そのセッションでのすべての再生に適用されます。設定を変更するには新しいセッションを作成してください。
 
 ```swift
-#if os(iOS)
-let deinterlace = DeinterlaceMode(output: .perFrame)
-#else
-let deinterlace = DeinterlaceMode()
-#endif
+let deinterlace = DeinterlaceMode(.bwdif, output: .perFrame)
 let session = await PlaybackSession(connectionTimeout: .seconds(60), deinterlace: deinterlace)
 ```
 

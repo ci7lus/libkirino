@@ -95,5 +95,39 @@ kernel void field_image(texture2d<float, access::read> previous [[texture(0)]],
     }
     output.write(result, p);
 }
+
+struct PlanarWindow {
+    device const uchar *previous;
+    device const uchar *current;
+    device const uchar *next;
+    uint offset, width;
+
+    int read(int delta, int y) const {
+        const uint i = offset + width * y;
+        return int((delta == 0 ? current : delta < 0 ? previous : next)[i]);
+    }
+};
+
+kernel void planar_field_image(device const uchar *previous [[buffer(1)]],
+                               device const uchar *current [[buffer(2)]],
+                               device const uchar *next [[buffer(3)]],
+                               texture2d<float, access::write> output [[texture(3)]],
+                               constant uint4 &field [[buffer(0)]],
+                               uint2 p [[thread_position_in_grid]]) {
+    const uint width = output.get_width(), height = output.get_height();
+    if (p.x >= width || p.y >= height) return;
+    float4 result(0.0f);
+    for (uint c = 0; c < field.w; ++c) {
+        // One luma plane followed by two quarter-sized chroma planes.
+        const uint base = field.w == 1 ? 0 : (4 + c) * width * height;
+        PlanarWindow image{previous, current, next, base + p.x, width};
+        const int code = field.x == 2 || (p.y & 1u) == field.x
+                       ? image.read(0, p.y)
+                       : interpolate(image, int(p.y), int(height), field.y != 0,
+                                     (field.z & 1u) != 0, (field.z & 2u) != 0);
+        result[c] = float(code) / 255.0f;
+    }
+    output.write(result, p);
+}
 )msl";
 } // namespace kd

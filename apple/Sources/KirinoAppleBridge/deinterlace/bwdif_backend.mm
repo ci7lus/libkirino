@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "backend_internal.hpp"
 #include "bwdif_shader.hpp"
+#include "planar.hpp"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <array>
@@ -20,6 +21,7 @@ using Pixel = Owner<CVPixelBufferRef>;
 struct Picture {
   Pixel pixel;
   KDFieldOrder order = KD_UNKNOWN;
+  id<MTLBuffer> planes = nil;
   // A texture cache can keep the pixel buffer's allocator and its image
   // reservation alive even after a flush. Retire it with the picture.
   Owner<CVMetalTextureCacheRef> cache{};
@@ -51,38 +53,53 @@ struct Picture {
 };
 
 // The pipeline is immutable. A seek discards the window, not the compiled program.
-id<MTLComputePipelineState> pipeline() {
-  static id<MTLComputePipelineState> state = []() -> id<MTLComputePipelineState> {
-    auto device = MTLCreateSystemDefaultDevice();
-    auto library = [device newLibraryWithSource:[NSString stringWithUTF8String:bwdif_source]
-                                        options:nil
-                                          error:nil];
-    auto function = [library newFunctionWithName:@"field_image"];
+id<MTLComputePipelineState> pipeline(bool planar) {
+  static id<MTLLibrary> library = []() -> id<MTLLibrary> {
+    auto source = [kd::device() newLibraryWithSource:[NSString stringWithUTF8String:bwdif_source]
+                                             options:nil
+                                               error:nil];
+    if (!source)
+      throw std::runtime_error("BWDIF Metal library unavailable");
+    return source;
+  }();
+  auto compile = [](NSString *name) -> id<MTLComputePipelineState> {
+    auto function = [library newFunctionWithName:name];
     if (!function)
       throw std::runtime_error("BWDIF Metal function unavailable");
-    auto compiled = [device newComputePipelineStateWithFunction:function error:nil];
+    auto compiled = [library.device newComputePipelineStateWithFunction:function error:nil];
     if (!compiled)
       throw std::runtime_error("BWDIF Metal pipeline unavailable");
     return compiled;
-  }();
+  };
+  if (planar) {
+    static auto state = compile(@"planar_field_image");
+    return state;
+  }
+  static auto state = compile(@"field_image");
   return state;
 }
 
 class Renderer {
+  id<MTLComputePipelineState> state;
   id<MTLCommandQueue> queue;
   Owner<CVPixelBufferPoolRef> pool;
 
 public:
   explicit Renderer(CVPixelBufferRef source) {
-    auto device = pipeline().device;
+    auto format = CVPixelBufferGetPixelFormatType(source);
+    state = pipeline(planar(format));
+    auto device = state.device;
     queue = [device newCommandQueue];
     if (!queue)
       throw std::runtime_error("BWDIF Metal resources unavailable");
+    if (planar(format))
+      format = format == kCVPixelFormatType_420YpCbCr8PlanarFullRange
+                   ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                   : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     NSDictionary *attributes = @{
       (__bridge NSString *)kCVPixelBufferWidthKey : @(CVPixelBufferGetWidth(source)),
       (__bridge NSString *)kCVPixelBufferHeightKey : @(CVPixelBufferGetHeight(source)),
-      (__bridge NSString *)
-      kCVPixelBufferPixelFormatTypeKey : @(CVPixelBufferGetPixelFormatType(source)),
+      (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(format),
       (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{},
       (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey : @YES
     };
@@ -109,27 +126,36 @@ public:
     auto encoder = [command computeCommandEncoder];
     if (!encoder)
       return false;
-    [encoder setComputePipelineState:pipeline()];
+    [encoder setComputePipelineState:state];
     const unsigned available = (before.pixel ? 1u : 0u) | (after ? 2u : 0u);
     auto device = queue.device;
+    if (current.planes) {
+      [encoder setBuffer:before.planes ?: current.planes offset:0 atIndex:1];
+      [encoder setBuffer:current.planes offset:0 atIndex:2];
+      [encoder setBuffer:after ? after->planes : current.planes offset:0 atIndex:3];
+    }
     for (unsigned p = 0; p < 2; ++p) {
-      auto center = current.plane(device, p, MTLTextureUsageShaderRead);
-      auto previous = before.pixel ? before.plane(device, p, MTLTextureUsageShaderRead) : center;
-      auto next = after ? after->plane(device, p, MTLTextureUsageShaderRead) : center;
-      if (!previous || !center || !next) {
-        [encoder endEncoding];
-        return false;
+      if (!current.planes) {
+        auto center = current.plane(device, p, MTLTextureUsageShaderRead);
+        auto previous = before.pixel ? before.plane(device, p, MTLTextureUsageShaderRead) : center;
+        auto next = after ? after->plane(device, p, MTLTextureUsageShaderRead) : center;
+        if (!previous || !center || !next) {
+          [encoder endEncoding];
+          return false;
+        }
+        [encoder setTexture:previous atIndex:0];
+        [encoder setTexture:center atIndex:1];
+        [encoder setTexture:next atIndex:2];
       }
-      [encoder setTexture:previous atIndex:0];
-      [encoder setTexture:center atIndex:1];
-      [encoder setTexture:next atIndex:2];
       for (unsigned i = 0; i < count; ++i) {
         auto output = result[i].plane(device, p, MTLTextureUsageShaderWrite);
         if (!output) {
           [encoder endEncoding];
           return false;
         }
-        const unsigned parity = (current.order == KD_BOTTOM_FIRST) ^ i;
+        // Progressive pictures only need a planar-to-NV12 write.
+        const unsigned parity =
+            current.order == KD_PROGRESSIVE ? 2 : (current.order == KD_BOTTOM_FIRST) ^ i;
         const uint32_t field[] = {parity, i, available, p + 1};
         [encoder setBytes:field length:sizeof(field) atIndex:0];
         [encoder setTexture:output atIndex:3];
@@ -188,11 +214,18 @@ public:
     if (draining)
       return KD_INVALID;
     auto buffer = input.buffer;
-    if (!CVPixelBufferGetIOSurface(buffer) || CVPixelBufferGetPlaneCount(buffer) != 2 ||
-        CVPixelBufferGetWidthOfPlane(buffer, 0) != CVPixelBufferGetWidth(buffer) ||
-        CVPixelBufferGetHeightOfPlane(buffer, 0) != CVPixelBufferGetHeight(buffer) ||
-        CVPixelBufferGetWidthOfPlane(buffer, 1) != CVPixelBufferGetWidth(buffer) / 2 ||
-        CVPixelBufferGetHeightOfPlane(buffer, 1) != CVPixelBufferGetHeight(buffer) / 2)
+    id<MTLBuffer> planes = nil;
+    if (planar(CVPixelBufferGetPixelFormatType(buffer))) {
+      planes = planar_buffer(buffer);
+      const auto width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer);
+      if (!planes || planes.device != kd::device() || CVPixelBufferGetPlaneCount(buffer) != 3 ||
+          width > 7680 || height > 4320 || planes.length != width * height * 3 / 2)
+        return KD_UNSUPPORTED;
+    } else if (!CVPixelBufferGetIOSurface(buffer) || CVPixelBufferGetPlaneCount(buffer) != 2 ||
+               CVPixelBufferGetWidthOfPlane(buffer, 0) != CVPixelBufferGetWidth(buffer) ||
+               CVPixelBufferGetHeightOfPlane(buffer, 0) != CVPixelBufferGetHeight(buffer) ||
+               CVPixelBufferGetWidthOfPlane(buffer, 1) != CVPixelBufferGetWidth(buffer) / 2 ||
+               CVPixelBufferGetHeightOfPlane(buffer, 1) != CVPixelBufferGetHeight(buffer) / 2)
       return KD_UNSUPPORTED;
     Owner<CFDictionaryRef> current(copy_signature(buffer));
     if (signature) {
@@ -206,7 +239,7 @@ public:
     } else {
       signature = std::move(current);
     }
-    pending.push_back({Pixel(CVPixelBufferRetain(buffer)), input.order});
+    pending.push_back({Pixel(CVPixelBufferRetain(buffer)), input.order, planes});
     return KD_OK;
   }
 
@@ -219,12 +252,12 @@ public:
       return draining ? KD_END : KD_AGAIN;
     auto &current = pending.front();
     Pixel first;
-    if (current.order == KD_PROGRESSIVE) {
+    if (current.order == KD_PROGRESSIVE && !current.planes) {
       first = share(current.pixel.get());
       if (!first)
         return KD_FAILED;
     } else {
-      if (pending.size() == 1 && !draining)
+      if (current.order != KD_PROGRESSIVE && pending.size() == 1 && !draining)
         return KD_AGAIN;
       if (!renderer)
         renderer = std::make_unique<Renderer>(current.pixel.get());

@@ -1,6 +1,6 @@
 set(deinterlace "${PROJECT_SOURCE_DIR}/apple/Sources/KirinoAppleBridge/deinterlace")
 
-foreach(case IN ITEMS lifecycle cadence format backend bwdif)
+foreach(case IN ITEMS lifecycle cadence format backend bwdif planar)
   set(test deinterlace_${case})
   set(target ${test}_tests)
   add_executable(${target} ${case}_tests.mm frame_factory.mm "${deinterlace}/processor.mm")
@@ -16,6 +16,13 @@ foreach(case IN ITEMS lifecycle cadence format backend bwdif)
       "${deinterlace}/backend.mm" "${deinterlace}/ffmpeg_backend.mm" "${deinterlace}/bwdif_backend.mm")
     target_link_libraries(${target} PRIVATE FFmpeg::avfilter FFmpeg::avutil "-framework Metal")
     set_tests_properties(${test} PROPERTIES LABELS acceptance)
+  endif()
+  if(case STREQUAL "planar")
+    set(bridge "${PROJECT_SOURCE_DIR}/apple/Sources/KirinoAppleBridge")
+    target_sources(${target} PRIVATE "${bridge}/frame_bridge.mm" "${bridge}/bwdif_input.mm"
+      "${bridge}/video_backing.mm" "${bridge}/video_color.mm")
+    target_include_directories(${target} PRIVATE "${bridge}" "${bridge}/include" "${PROJECT_SOURCE_DIR}/core/src")
+    target_link_libraries(${target} PRIVATE kirino_core FFmpeg::swscale "-framework CoreGraphics" "-framework IOSurface")
   endif()
 endforeach()
 

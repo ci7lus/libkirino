@@ -622,6 +622,7 @@ if(BUILD_TESTING)
   if(APPLE)
     enable_language(OBJCXX)
     add_executable(hevc_output_tests tests/core/hevc_output_tests.mm
+      apple/Sources/KirinoAppleBridge/bwdif_input.mm
       apple/Sources/KirinoAppleBridge/frame_bridge.mm
       apple/Sources/KirinoAppleBridge/video_backing.mm
       apple/Sources/KirinoAppleBridge/video_color.mm)

@@ -146,6 +146,16 @@ final class NativeVideoOutputTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(video.count, 120)
   }
 
+  func testBWDIFCachesAtMostThreePlanarInputs() async throws {
+    let driver = try await NativeOutputDriver(
+      "audio-delivery-interlaced", deinterlace: .init(.bwdif))
+    try driver.drain(maxSteps: 512)
+    XCTAssertEqual(driver.usage.cache_images, 3)
+    // Three packed 4:2:0 inputs including allocation padding, without the converter's NV12 pool.
+    XCTAssertGreaterThanOrEqual(driver.usage.cache_bytes, 3 * 320 * 240 * 3 / 2)
+    XCTAssertLessThan(driver.usage.cache_bytes, 3 * 256 * 1024)
+  }
+
   func testProgressiveFormatTransitionBypassesTheExistingSmallKDAllowance() async throws {
     let driver = try await NativeOutputDriver(
       "t06-progressive-transition", maxKDBytes: 1024 * 1024)
@@ -191,9 +201,13 @@ final class NativeVideoOutputTests: XCTestCase, @unchecked Sendable {
     }
   }
   func testBlockedKDOfferResumesWithoutLosingAField() async throws {
-    let baseline = try await NativeOutputDriver("audio-delivery-interlaced")
+    try await checkBlockedKDOffer(.init(.yadif))
+    try await checkBlockedKDOffer(.init(.bwdif))
+  }
+  private func checkBlockedKDOffer(_ mode: DeinterlaceMode) async throws {
+    let baseline = try await NativeOutputDriver("audio-delivery-interlaced", deinterlace: mode)
     try baseline.drain()
-    let blocked = try await NativeOutputDriver("audio-delivery-interlaced")
+    let blocked = try await NativeOutputDriver("audio-delivery-interlaced", deinterlace: mode)
     var held: Unmanaged<CMSampleBuffer>?
     for _ in 0..<4096 {
       try blocked.step(onVideo: {

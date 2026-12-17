@@ -2,9 +2,11 @@
 #include "KirinoMediaWorker.h"
 #include "api/frame_internal.hpp"
 #include "api/status_boundary.hpp"
+#include "bwdif_input.hpp"
 #include "codec_recovery.hpp"
 #include "decode/video_budget.hpp"
 #include "deinterlace/kirino_deinterlace.h"
+#include "deinterlace/planar.hpp"
 #include "demux/demux_internal.hpp"
 #include "limit_detail.hpp"
 #include "si/si_internal.hpp"
@@ -1413,13 +1415,16 @@ struct KirinoAppleWorker {
       kd_draining = kd_ended = kd_format_reset = false;
       kd_image.reset();
     }
-    auto status = adopt_conversion_limit(kirino_apple_video_converter_copy_pixel_buffer(
-        video_converter.get(), frame, &pending_pixel, &failure));
+    auto convert_input = !kd_bypass && kd_config.method.algorithm == KD_ALGORITHM_BWDIF
+                             ? kirino::apple::copy_bwdif_input
+                             : kirino_apple_video_converter_copy_pixel_buffer;
+    auto status = adopt_conversion_limit(
+        convert_input(video_converter.get(), frame, &pending_pixel, &failure));
     if (status == KIRINO_AGAIN)
       conversion_retry = true;
     if (status != KIRINO_OK)
       return status;
-    if (const auto bytes = CVPixelBufferGetDataSize(pending_pixel); bytes > media_limit) {
+    if (const auto bytes = kd::input_bytes(pending_pixel); bytes > media_limit) {
       CVPixelBufferRelease(pending_pixel);
       pending_pixel = nullptr;
       return exceed(KIRINO_APPLE_BUDGET_FRAME_BYTES, KIRINO_MEDIA_VIDEO, media_limit, {}, bytes);
@@ -1955,7 +1960,7 @@ struct KirinoAppleWorker {
           return KIRINO_AGAIN;
         }
         if (status != KD_OK)
-          return kd_result(status, CVPixelBufferGetDataSize(pending_video.buffer));
+          return kd_result(status, kd::input_bytes(pending_video.buffer));
         ++work_revision;
         intervals.push_back(pending_interval);
         CVPixelBufferRelease(pending_pixel);

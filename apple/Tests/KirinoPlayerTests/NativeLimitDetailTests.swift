@@ -143,13 +143,19 @@ final class NativeLimitDetailTests: XCTestCase, @unchecked Sendable {
   }
 
   func testDeinterlacerReportsItsPendingByteBound() async throws {
-    let outcome = try await run("group3-1080i.ts") { $0.max_kd_bytes = 1 }
-    XCTAssertEqual(outcome.status, KIRINO_LIMIT)
-    XCTAssertEqual(outcome.limit.budget, KIRINO_APPLE_BUDGET_DEINTERLACE)
-    XCTAssertEqual(outcome.limit.kind, KIRINO_MEDIA_VIDEO)
-    XCTAssertTrue(outcome.limit.limit_valid && outcome.limit.requested_valid)
-    XCTAssertEqual(outcome.limit.limit, 1)
-    XCTAssertGreaterThanOrEqual(outcome.limit.requested, 1920 * 1080 * 3 / 2)
+    for mode in [DeinterlaceMode(.yadif), DeinterlaceMode(.bwdif)] {
+      let outcome = try await run("group3-1080i.ts") {
+        $0.decode.video_path = KIRINO_DECODE_SOFTWARE
+        $0.deinterlace = mode.native
+        $0.max_kd_bytes = 1
+      }
+      XCTAssertEqual(outcome.status, KIRINO_LIMIT)
+      XCTAssertEqual(outcome.limit.budget, KIRINO_APPLE_BUDGET_DEINTERLACE)
+      XCTAssertEqual(outcome.limit.kind, KIRINO_MEDIA_VIDEO)
+      XCTAssertTrue(outcome.limit.limit_valid && outcome.limit.requested_valid)
+      XCTAssertEqual(outcome.limit.limit, 1)
+      XCTAssertGreaterThanOrEqual(outcome.limit.requested, 1920 * 1080 * 3 / 2)
+    }
   }
 
   func testDecoderFrameBoundReportsTheDecoderReason() async throws {

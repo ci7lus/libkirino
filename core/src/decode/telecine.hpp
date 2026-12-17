@@ -91,13 +91,57 @@ inline const uint8_t *row(const Picture &a, const Picture &b, bool bottom_first,
   return p.data + y * p.stride;
 }
 
+enum class Fields { both, earlier, later };
+
+// Find where the level mismatch ends, even when a block straddles an edge.
+// Compare jumps within each field, never between lines of different parity.
+// Bound the search to one more block and cap the influence of sharp edges.
+inline int boundary_cost(const Plane &p, const Plane &q, bool bottom_first, int x, int y) {
+  int cost = 0;
+  auto squared = [](int delta) {
+    int d = std::min(std::abs(delta), 32);
+    return d * d;
+  };
+  auto trace = [&](int c, int r, int dx, int dy) {
+    auto earlier = [&](int u, int v) { return p.data[(v + !bottom_first) * p.stride + u]; };
+    auto later = [&](int u, int v) { return q.data[(v + bottom_first) * q.stride + u]; };
+    int a = earlier(c, r), b = later(c, r);
+    if (std::abs(a - b) < 8)
+      return;
+    for (int distance = 0; distance < 8; distance += dy ? 2 : 1) {
+      c += dx;
+      r += dy;
+      if (c < 0 || c >= p.width || r < 0 || r + 1 >= p.height)
+        break;
+      int next_a = earlier(c, r), next_b = later(c, r);
+      if ((a > b ? next_a - next_b : next_b - next_a) < 8) {
+        cost += squared(a - next_a) - squared(b - next_b);
+        break;
+      }
+      a = next_a;
+      b = next_b;
+    }
+  };
+  for (int r = y; r < y + 8; r += 2) {
+    trace(x, r, -1, 0);
+    trace(x + 7, r, 1, 0);
+  }
+  for (int c = x; c < x + 8; ++c) {
+    trace(c, y, 0, -2);
+    trace(c, y + 6, 0, 2);
+  }
+  return cost;
+}
+
 // A small mismatch between two fields can stripe an entire compression block
-// without producing a single high-contrast edge. Look for the same polarity
-// on at least three quarters of an 8x8 luma block. Ignore stationary detail.
-inline bool striped(const Picture &a, const Picture &b, bool bottom_first) {
+// without producing a single high-contrast edge. Combine the evidence from all
+// affected blocks, breaking ties in presentation order.
+inline Fields choose(const Picture &a, const Picture &b, bool bottom_first) {
   constexpr int block = 8;
   constexpr int required = block * block * 3 / 4;
   const auto &p = a.planes[0], &q = b.planes[0];
+  bool striped = false;
+  int64_t cost = 0;
   for (int y = 0; y + block <= p.height; y += block) {
     const int end = std::min(y + block, p.height - 2);
     for (int x = 0; x + block <= p.width; x += block) {
@@ -119,11 +163,34 @@ inline bool striped(const Picture &a, const Picture &b, bool bottom_first) {
             ++bright[1 - r % 2];
         }
       }
-      if (std::max(bright[0], bright[1]) >= required)
-        return true;
+      if (std::max(bright[0], bright[1]) >= required) {
+        striped = true;
+        cost += boundary_cost(p, q, bottom_first, x, y);
+      }
     }
   }
-  return false;
+  if (!striped)
+    return Fields::both;
+  return cost <= 0 ? Fields::earlier : Fields::later;
+}
+
+// Retain stationary detail. A single matching sample can occur by chance
+// in a moving area, so compare its vertical neighbours as well.
+inline void interpolate(const Plane &kept, const Plane &other, int y, uint8_t *dst, int step) {
+  const int upper = y == 0 ? 1 : y - 1;
+  const int lower = y + 1 == kept.height ? y - 1 : y + 1;
+  auto above = kept.data + upper * kept.stride;
+  auto below = kept.data + lower * kept.stride;
+  auto current = kept.data + y * kept.stride;
+  auto woven = other.data + y * other.stride;
+  auto other_above = other.data + upper * other.stride;
+  auto other_below = other.data + lower * other.stride;
+  for (int x = 0; x < kept.width; ++x) {
+    auto value = woven[x];
+    if (current[x] != value || above[x] != other_above[x] || below[x] != other_below[x])
+      value = std::clamp(value, std::min(above[x], below[x]), std::max(above[x], below[x]));
+    dst[x * step] = value;
+  }
 }
 
 // Reject a proposed weave with locally alternating bright/dark scanlines.

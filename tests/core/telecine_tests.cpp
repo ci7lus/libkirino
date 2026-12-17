@@ -64,17 +64,59 @@ void faint_combing(bool bff, bool nv12) {
   patch(a, 120, 120);
   patch(b, 130, 130);
   CHECK(clean(a.picture, b.picture, bff));
-  CHECK(striped(a.picture, b.picture, bff));
-  CHECK(striped(b.picture, a.picture, bff));
+  CHECK(choose(a.picture, b.picture, bff) != Fields::both);
+  CHECK(choose(b.picture, a.picture, bff) != Fields::both);
   patch(b, 122, 122);
-  CHECK(!striped(a.picture, b.picture, bff));
+  CHECK(choose(a.picture, b.picture, bff) == Fields::both);
   patch(a, 120, 130);
   patch(b, 120, 130);
-  CHECK(!striped(a.picture, b.picture, bff));
+  CHECK(choose(a.picture, b.picture, bff) == Fields::both);
+}
+
+void field_choice(bool bff, bool nv12) {
+  Image a, b;
+  a.set(0, 0, bff, nv12);
+  b.set(0, 0, bff, nv12);
+  const auto &p = a.picture.planes[0];
+  const auto &q = b.picture.planes[0];
+  for (int y = 0; y < height; ++y) {
+    std::fill_n(a.storage[0].data() + y * p.stride, width, 118);
+    std::fill_n(b.storage[0].data() + y * q.stride, width, 118);
+  }
+  // Neither edge of the damaged area lies on the detection grid.
+  for (int y = 2; y < 18; ++y)
+    std::fill_n(a.storage[0].data() + y * p.stride + 3, 16, 130);
+  CHECK(choose(a.picture, b.picture, bff) == Fields::later);
+  CHECK(choose(b.picture, a.picture, bff) == Fields::earlier);
+  // A larger mismatch on the right edge must also participate.
+  for (int y = 22; y < 34; ++y)
+    std::fill_n(b.storage[0].data() + y * q.stride + width - 8, 8, 96);
+  CHECK(choose(a.picture, b.picture, bff) == Fields::earlier);
+  CHECK(choose(b.picture, a.picture, bff) == Fields::later);
+  for (int y = 6; y < 18; ++y)
+    std::fill_n(a.storage[0].data() + y * p.stride + 8, 8, 176);
+  CHECK(!clean(a.picture, b.picture, bff));
+}
+
+void missing_lines() {
+  const uint8_t pixels[] = {80, 30, 120, 230, 90, 70, 124, 28};
+  const Plane p{pixels, 2, 2, 4};
+  const uint8_t woven[] = {110, 50, 0, 110, 50, 0, 110, 50, 0, 110, 50, 0};
+  const Plane q{woven, 3, 2, 4};
+  std::array<uint8_t, 4> dst{};
+  interpolate(p, q, 0, dst.data(), 2);
+  CHECK(dst[0] == 120 && dst[2] == 230);
+  interpolate(p, q, 1, dst.data() + 1, 2);
+  CHECK(dst[0] == 120 && dst[1] == 90 && dst[2] == 230 && dst[3] == 50);
+  interpolate(p, q, 3, dst.data(), 1);
+  CHECK(dst[0] == 90 && dst[1] == 70);
+  interpolate(p, p, 1, dst.data(), 1);
+  CHECK(dst[0] == 120 && dst[1] == 230);
 }
 
 void exercise(bool bff, bool nv12) {
   faint_combing(bff, nv12);
+  field_choice(bff, nv12);
   Cycle two({0, 0, 1, 1, 1, 2, 2, 3, 3, 3}, bff, nv12);
   Cycle three({0, 0, 0, 1, 1, 2, 2, 2, 3, 3}, bff, nv12);
   CHECK(two.detect() == Phase::two_three);
@@ -119,6 +161,7 @@ void exercise(bool bff, bool nv12) {
 } // namespace
 
 int main() {
+  missing_lines();
   for (bool bottom : {false, true})
     for (bool nv12 : {false, true})
       exercise(bottom, nv12);

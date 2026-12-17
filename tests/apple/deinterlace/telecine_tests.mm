@@ -16,17 +16,33 @@ uint8_t sample(int id, int plane, int x, int y) {
   return uint8_t(24 + (id * 53 + plane * 29 + x + y / 4) % 192);
 }
 
-void fill(uint8_t *data, int stride, int p, bool nv12, bool bottom, int first, int last) {
+enum class Patch { none, flat, damaged };
+constexpr std::array<uint8_t, 3> background{120, 82, 155};
+
+void fill(uint8_t *data, int stride, int p, bool nv12, bool bottom, int first, int last,
+          Patch patch) {
   for (int y = 0; y < (p ? height / 2 : height); ++y) {
     int id = (y % 2 == bottom) ? first : last;
     for (int x = 0; x < (p && !nv12 ? width / 2 : width); ++x) {
       const bool uv = p && nv12;
-      data[y * stride + x] = sample(id, uv ? 1 + x % 2 : p, uv ? x / 2 : x, y);
+      int component = uv ? 1 + x % 2 : p;
+      int col = uv ? x / 2 : x;
+      auto value = sample(id, component, col, y);
+      if (patch != Patch::none) {
+        int u = p ? 2 * col : col;
+        int v = p ? 2 * y : y;
+        if (u >= 8 && u < 32 && v < 24)
+          value = background[component];
+        if (patch == Patch::damaged && u >= 16 && u < 24 && v >= 6 && v < 18)
+          value += 14;
+      }
+      data[y * stride + x] = value;
     }
   }
 }
 
-InverseTelecine::Frame input(int n, int first, int last, bool bottom, bool hardware) {
+InverseTelecine::Frame input(int n, int first, int last, bool bottom, bool hardware,
+                             Patch patch = Patch::none) {
   InverseTelecine::Frame f(new KirinoFrame, kirino_frame_release);
   auto &v = f->view;
   v.kind = KIRINO_MEDIA_VIDEO;
@@ -62,7 +78,7 @@ InverseTelecine::Frame input(int n, int first, int last, bool bottom, bool hardw
     CHECK_EQ(CVPixelBufferLockBaseAddress(pixel, 0), kCVReturnSuccess);
     for (int p = 0; p < 2; ++p)
       fill(static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixel, p)),
-           int(CVPixelBufferGetBytesPerRowOfPlane(pixel, p)), p, true, bottom, first, last);
+           int(CVPixelBufferGetBytesPerRowOfPlane(pixel, p)), p, true, bottom, first, last, patch);
     CHECK_EQ(CVPixelBufferUnlockBaseAddress(pixel, 0), kCVReturnSuccess);
   } else {
     v.pixel_format = KIRINO_PIXEL_YUV420P;
@@ -77,7 +93,7 @@ InverseTelecine::Frame input(int n, int first, int last, bool bottom, bool hardw
       f->native->data[p] = buf->data;
       f->native->linesize[p] = stride;
       f->planes[p] = {buf->data, buf->size, stride};
-      fill(buf->data, stride, p, false, bottom, first, last);
+      fill(buf->data, stride, p, false, bottom, first, last, patch);
     }
   }
   return f;
@@ -220,29 +236,56 @@ void faint_motion(bool bottom, bool long_first) {
   }
 }
 
-void faint_stripes(bool bottom, bool long_first) {
-  // The third cycle has a small brightness step between the two inputs
-  // that would be woven together. The cadence itself never changes.
+void faint_stripes(bool bottom, bool long_first, bool damage_earlier, bool hardware) {
+  // Only the split picture of cycle three would weave a bright patch
+  // into a flat background. The repeated fields still match.
   const auto fields = film(long_first);
   InverseTelecine queue;
-  size_t consumed = 0;
+  KirinoAppleVideoConverter *converter = nullptr;
+  CHECK_EQ(kirino_apple_video_converter_create(nullptr, &converter), KIRINO_OK);
+  size_t consumed = 0, restored = 0;
+  const size_t split = long_first ? 11 : 12;
   for (size_t n = 0; n < 20; ++n) {
-    auto f = input(int(n), fields[2 * n], fields[2 * n + 1], bottom, false);
-    if (n >= 10 && n < 15) {
-      size_t split = long_first ? 11 : 12;
-      for (int y = 6; y < 18; ++y)
-        std::fill_n(f->native->data[0] + y * f->native->linesize[0] + 16, 8,
-                    n <= split ? 120 : 130);
-    }
-    queue.push(std::move(f), 128 << 20);
+    auto patch = Patch::none;
+    if (n >= 10 && n < 15)
+      patch = (n <= split) == damage_earlier ? Patch::damaged : Patch::flat;
+    queue.push(input(int(n), fields[2 * n], fields[2 * n + 1], bottom, hardware, patch), 128 << 20);
     while (queue.ready()) {
       auto picture = queue.front();
-      CHECK_EQ(picture.last != nullptr, (consumed >= 5 && consumed < 10) || consumed >= 15);
+      CHECK_EQ(picture.last != nullptr, consumed >= 5);
+      if (picture.last) {
+        CHECK_EQ(CMTimeCompare(picture.pts, CMTimeAdd(CMTimeMake(90000 + 5 * 3003, 90000),
+                                                      CMTimeMake(1001 * restored, 24000))),
+                 0);
+        ++restored;
+      }
+      if (consumed == split) {
+        CHECK_EQ(picture.inputs, 2u);
+        CVPixelBufferRef pixel = nullptr;
+        CHECK_EQ(
+            kirino::apple::copy_film(converter, *picture.first, *picture.last, &pixel, nullptr),
+            KIRINO_OK);
+        CHECK_EQ(CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly),
+                 kCVReturnSuccess);
+        for (int plane = 0; plane < 2; ++plane) {
+          auto data =
+              static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixel, plane));
+          auto stride = CVPixelBufferGetBytesPerRowOfPlane(pixel, plane);
+          for (int y = 8 >> plane; y < (16 >> plane); ++y)
+            for (int x = 16; x < 24; ++x)
+              CHECK_EQ(data[y * stride + x], background[plane ? 1 + x % 2 : 0]);
+        }
+        CHECK_EQ(CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly),
+                 kCVReturnSuccess);
+        CVPixelBufferRelease(pixel);
+      }
       consumed += picture.inputs;
       queue.pop();
     }
   }
   CHECK_EQ(consumed, 20u);
+  CHECK_EQ(restored, 12u);
+  kirino_apple_video_converter_destroy(converter);
 }
 
 void boundaries() {
@@ -311,7 +354,9 @@ int main() {
       for (bool bottom : {false, true})
         for (bool long_first : {false, true}) {
           faint_motion(bottom, long_first);
-          faint_stripes(bottom, long_first);
+          for (bool damage_earlier : {false, true})
+            for (bool hardware : {false, true})
+              faint_stripes(bottom, long_first, damage_earlier, hardware);
         }
       boundaries();
     } catch (const std::exception &e) {

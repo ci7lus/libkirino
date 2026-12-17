@@ -72,7 +72,8 @@ public:
   }
 };
 
-// Assemble the two original fields directly in the presentation buffer.
+// Assemble one film picture directly in the presentation buffer. Only
+// split pictures can require a choice between two different inputs.
 inline KirinoStatus weave(CVPixelBufferRef out, const KirinoFrame &a, const KirinoFrame &b,
                           KirinoAppleFailureDetail *failure) {
   TelecineImage first, second;
@@ -81,17 +82,29 @@ inline KirinoStatus weave(CVPixelBufferRef out, const KirinoFrame &a, const Kiri
     return KIRINO_IO_ERROR;
   const auto &left = first.picture();
   const auto &right = &a == &b ? left : second.picture();
+  const bool bottom = a.view.field_order == KIRINO_FIELD_BOTTOM_FIRST;
+  const auto fields = &a == &b ? telecine::Fields::both : telecine::choose(left, right, bottom);
   auto cv = CVPixelBufferLockBaseAddress(out, 0);
   if (cv != kCVReturnSuccess)
     return pixel_failure(failure, cv, KIRINO_IO_ERROR);
-  const bool bottom = a.view.field_order == KIRINO_FIELD_BOTTOM_FIRST;
   for (size_t i = 0; i < 2; ++i) {
     auto *dst = static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(out, i));
     auto stride = CVPixelBufferGetBytesPerRowOfPlane(out, i);
+    const bool planar = i == 1 && left.count == 3;
     for (int y = 0; y < left.planes[i].height; ++y) {
-      auto *src = telecine::row(left, right, bottom, i, y);
-      if (i == 1 && left.count == 3) {
-        auto *cr = telecine::row(left, right, bottom, 2, y);
+      const bool later = y % 2 == bottom;
+      const bool repair =
+          fields != telecine::Fields::both && later != (fields == telecine::Fields::later);
+      const auto &source = later ? right : left;
+      const auto &plane = source.planes[i];
+      auto *src = plane.data + y * plane.stride;
+      if (repair) {
+        const auto &kept = later ? left : right;
+        telecine::interpolate(kept.planes[i], plane, y, dst, planar ? 2 : 1);
+        if (planar)
+          telecine::interpolate(kept.planes[2], source.planes[2], y, dst + 1, 2);
+      } else if (planar) {
+        auto *cr = source.planes[2].data + y * source.planes[2].stride;
         for (int x = 0; x < a.view.width / 2; ++x) {
           dst[2 * x] = src[x];
           dst[2 * x + 1] = cr[x];

@@ -228,6 +228,32 @@ void seek_and_retained_outputs() {
   CHECK_EQ(memory.references, 1);
 }
 
+void seek_keeps_reacquired_program() {
+  fixture::MemorySource memory(acceptance_bytes("byte-seek-vbr.ts"));
+  auto demux = open(memory, 1);
+  KirinoTime actual{};
+  CHECK_EQ(kirino_demux_seek(demux.get(), {4, 1, 0, true}, &actual), KIRINO_OK);
+  // A timestamp search probes positions beyond the landing point. Once playback
+  // has reacquired the PMT, passing a probe offset must not roll back the catalog.
+  bool reacquired = false;
+  for (int i = 0; i < 80; ++i) {
+    KirinoPacket *raw = nullptr;
+    CHECK_EQ(kirino_demux_next(demux.get(), &raw), KIRINO_OK);
+    Packet packet(raw, kirino_packet_release);
+    KirinoAcquisitionSummary summary{};
+    CHECK_EQ(kirino_demux_query_analysis(demux.get(), &summary), KIRINO_OK);
+    KirinoMediaCatalog *catalog = nullptr;
+    CHECK_EQ(kirino_demux_media_catalog(demux.get(), &catalog), KIRINO_OK);
+    const auto observation = kirino_media_catalog_view(catalog)->observation;
+    kirino_media_catalog_release(catalog);
+    CHECK_EQ(observation.source.value, summary.observation.source.value);
+    if (reacquired)
+      CHECK_EQ(observation.acquisition_epoch, summary.observation.acquisition_epoch);
+    reacquired = observation.acquisition_epoch == summary.observation.acquisition_epoch;
+  }
+  CHECK(reacquired);
+}
+
 void reacquire_program_after_search() {
   for (auto outcome : {KIRINO_OK, KIRINO_LIMIT, KIRINO_CANCELLED}) {
     fixture::MemorySource memory(acceptance_bytes("duration-vbr.ts"));
@@ -864,6 +890,7 @@ int main() {
     byte_seek_uses_physical_coordinates();
     byte_seek_observes_underlying_failure();
     seek_and_retained_outputs();
+    seek_keeps_reacquired_program();
     reacquire_program_after_search();
     cancel_and_nonseekable();
     missing_metadata_is_bounded();

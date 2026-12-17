@@ -45,7 +45,6 @@ private struct ImageCaptureProbeReport: Encodable {
   let session = await PlaybackSession()
   var held: [CapturedImage] = []
   do {
-    try await session.setMinimumVideoHeight(options.minimumVideoHeight)
     let service = options.serviceID.map { PlaybackServiceSelector.ts(serviceID: $0) } ?? .automatic
     let catalog = try await session.prepare(
       PlaybackSourceContext(.file(options.fixture)), service: service)
@@ -60,9 +59,13 @@ private struct ImageCaptureProbeReport: Encodable {
       let hdrEncoding: HDRImageEncoding? = encoding == nil ? nil : .heif(quality: 1)
       let started = DispatchTime.now().uptimeNanoseconds
       let captured = try await session.captureImage(
-        .init(sdrVideo: encoding, hdrVideo: .preserve(hdrEncoding)))
+        .init(
+          minimumOutputHeight: options.minimumOutputHeight, sdrVideo: encoding,
+          hdrVideo: .preserve(hdrEncoding)))
       let captureDuration = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
-      guard captured.metadata.identity.sampleID != nil else {
+      guard captured.metadata.identity.sampleID != nil,
+        captured.image.height >= (options.minimumOutputHeight ?? 1)
+      else {
         throw NSError(domain: "ImageCaptureProbe", code: 1)
       }
       if let data = captured.encodedData {

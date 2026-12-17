@@ -772,7 +772,8 @@ actor PiPVideoBranch {
           let receipt = AppliedCaptionSnapshot(
             scope: job.plan.results[0].key.scope,
             sequence: 0, results: results, position: job.identity.pts,
-            output: .pictureInPicture, identity: job.identity)
+            output: .pictureInPicture, identity: job.identity,
+            geometry: .init(target: job.plan.target, presentation: .init()))
           if let tracedActivation {
             traceHandover(
               "composeBegin", activation: tracedActivation, pts: job.identity.pts.cmTime,

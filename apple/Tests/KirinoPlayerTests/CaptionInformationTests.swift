@@ -29,9 +29,10 @@ final class CaptionInformationTests: XCTestCase, @unchecked Sendable {
     plane: CaptionPlane = .caption, state: CaptionDisplayState = .available,
     scope: CaptionScope = CaptionScope(generation: 1, revision: 1),
     width: Int32 = 960, height: Int32 = 540, fonts: CaptionFontSettings = .init(),
-    at time: PlaybackTime = .init(value: 3000, timescale: 1000)
+    at time: PlaybackTime = .init(value: 3000, timescale: 1000),
+    fixture: String = "p5-two-planes"
   ) async throws -> CaptionRenderResult {
-    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline(fixture)
     let component = try XCTUnwrap(
       CaptionSettings().selectedComponent(in: catalog, plane: plane))
     let doc = try XCTUnwrap(

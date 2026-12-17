@@ -28,12 +28,26 @@ struct ImageOutputLayout {
       width: outputWidth, height: height, rowBytes: outputWidth * 4,
       byteCount: outputWidth * height * 4)
   }
-  static func make(aperture: CGRect, sarNumerator: UInt64, sarDenominator: UInt64) throws -> Self {
+  static func make(
+    aperture: CGRect, sarNumerator: UInt64, sarDenominator: UInt64,
+    minimumOutputHeight: Int? = nil
+  ) throws -> Self {
     guard aperture.width > 0, aperture.height > 0, aperture.width.isFinite,
       aperture.height.isFinite
     else { throw ImageCaptureFailure.invalidRequest }
     guard aperture.width <= 8192, aperture.height <= 8192 else {
       throw ImageCaptureFailure.limit
+    }
+    if let minimumOutputHeight, CGFloat(minimumOutputHeight) > aperture.height.rounded() {
+      guard sarNumerator > 0, sarDenominator > 0 else { throw ImageCaptureFailure.invalidRequest }
+      // Apply SAR and the export scale before rounding, including for anamorphic SD.
+      let width =
+        (aperture.width * Double(sarNumerator) * Double(minimumOutputHeight)
+        / (aperture.height * Double(sarDenominator))).rounded()
+      guard width.isFinite, width <= 8192 else { throw ImageCaptureFailure.limit }
+      return try make(
+        width: max(1, Int(width)), height: minimumOutputHeight,
+        sarNumerator: 1, sarDenominator: 1)
     }
     if aperture.width.rounded() == aperture.width {
       return try make(

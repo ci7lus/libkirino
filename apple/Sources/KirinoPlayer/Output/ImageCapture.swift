@@ -99,15 +99,33 @@ enum ImageCapture {
   static func redrawCaptions(
     for source: DisplayImageSource, request: ImageCaptureRequest, coordinator: CaptionCoordinator
   ) async throws -> CaptionRaster? {
-    guard request.includeCaptions, source.output == .normal,
-      let receipt = source.captions, receipt.image != nil
+    guard request.includeCaptions, let receipt = source.captions, receipt.image != nil
     else { return nil }
-    let geometry = CaptionResolutionResolver.resolve(
-      resolution: .video, fit: .fit, video: CaptionVideoGeometry.read(source.sample), display: nil)
-    guard case .ready(let video) = geometry else {
-      throw geometry == .failed(.limit) ? ImageCaptureFailure.limit : .invalidRequest
+    guard let video = CaptionVideoGeometry.read(source.sample) else {
+      throw ImageCaptureFailure.invalidRequest
     }
-    guard receipt.geometry?.target != video.target else { return nil }
+    let layout = try ImageOutputLayout.make(
+      aperture: video.aperture, sarNumerator: video.sarNumerator,
+      sarDenominator: video.sarDenominator, minimumOutputHeight: request.minimumOutputHeight)
+    // Captions are positioned relative to the entire coded picture. Apply the same
+    // magnification as the visible aperture without moving the origin of the caption plane.
+    let target: CaptionTarget
+    if CGFloat(layout.height) > video.aperture.height.rounded() {
+      let width = (Double(video.width) * Double(layout.width) / video.aperture.width).rounded()
+      let height = (Double(video.height) * Double(layout.height) / video.aperture.height).rounded()
+      guard width <= CGFloat(CaptionTarget.maxSide), height <= CGFloat(CaptionTarget.maxSide)
+      else { throw ImageCaptureFailure.limit }
+      target = CaptionTarget(pixelWidth: Int32(width), pixelHeight: Int32(height))
+      guard target.isValid else { throw ImageCaptureFailure.limit }
+    } else {
+      let geometry = CaptionResolutionResolver.resolve(
+        resolution: .video, fit: .fit, video: video, display: nil)
+      guard case .ready(let resolved) = geometry else {
+        throw geometry == .failed(.limit) ? ImageCaptureFailure.limit : .invalidRequest
+      }
+      target = resolved.target
+    }
+    guard receipt.geometry?.target != target else { return nil }
 
     do {
       var images: [CaptionImage] = []
@@ -115,12 +133,12 @@ enum ImageCapture {
         guard let document = plane.document else { throw ImageCaptureFailure.encodingFailed }
         images.append(
           try await coordinator.renderImage(
-            document: document, target: video.target, fonts: plane.fonts))
+            document: document, target: target, fonts: plane.fonts))
       }
       guard let image = CaptionImage(combining: images) else {
         throw ImageCaptureFailure.encodingFailed
       }
-      return (image, video.target)
+      return (image, target)
     } catch PlaybackFailure.limit {
       throw ImageCaptureFailure.limit
     } catch is CancellationError {
@@ -177,7 +195,8 @@ enum ImageCapture {
       ImageVideoMetadata.apply(interpretation, to: pixel)
       let layout = try ImageOutputLayout.make(
         aperture: aperture,
-        sarNumerator: numerator, sarDenominator: denominator)
+        sarNumerator: numerator, sarDenominator: denominator,
+        minimumOutputHeight: request.minimumOutputHeight)
       let capacity = encoding == nil ? 0 : ImageEncoder.capacity(for: layout)
       try source.lease.adjust(
         to: CVPixelBufferGetDataSize(pixel) + layout.byteCount
@@ -209,6 +228,18 @@ enum ImageCapture {
         customConversion
         ? try CaptureSDRColorConverter.image(for: pixel, color: interpretation)
         : CIImage(cvPixelBuffer: pixel)
+      let crop = CGRect(
+        x: aperture.minX, y: bounds.height - aperture.maxY,
+        width: aperture.width, height: aperture.height)
+      let outputBounds = CGRect(x: 0, y: 0, width: layout.width, height: layout.height)
+      let zoomX = Double(layout.width) / crop.width
+      let zoomY = Double(layout.height) / crop.height
+      image = image.cropped(to: crop).clampedToExtent()
+        .transformed(by: CGAffineTransform(translationX: -crop.minX, y: -crop.minY))
+        .transformed(by: CGAffineTransform(scaleX: zoomX, y: zoomY))
+        .cropped(to: outputBounds)
+      // Composite in final pixels so the caption raster never passes through the
+      // lower resolution of the decoded frame.
       if request.includeCaptions, let captions = captionRaster?.image ?? source.captions?.image,
         captions.size.width > 0,
         captions.size.height > 0
@@ -225,8 +256,8 @@ enum ImageCapture {
             y: -(bounds.height - captions.size.height * scale) / (2 * scale),
             width: squareWidth / scale, height: bounds.height / scale)
         }
-        let scaleX = bounds.width / videoRect.width
-        let scaleY = bounds.height / videoRect.height
+        let scaleX = bounds.width * zoomX / videoRect.width
+        let scaleY = bounds.height * zoomY / videoRect.height
         for region in captions.regions {
           let overlay = CIImage(cgImage: region.image, options: [.colorSpace: sRGB])
             .transformed(
@@ -236,20 +267,13 @@ enum ImageCapture {
             )
             .transformed(
               by: CGAffineTransform(
-                translationX: (region.rect.minX - videoRect.minX) * scaleX,
-                y: bounds.height - (region.rect.maxY - videoRect.minY) * scaleY))
+                translationX: (region.rect.minX - videoRect.minX) * scaleX - crop.minX * zoomX,
+                y: (bounds.height - crop.minY) * zoomY - (region.rect.maxY - videoRect.minY)
+                  * scaleY))
           image = overlay.composited(over: image)
         }
       }
-      let crop = CGRect(
-        x: aperture.minX, y: bounds.height - aperture.maxY,
-        width: aperture.width, height: aperture.height)
-      image = image.cropped(to: crop)
-        .transformed(by: CGAffineTransform(translationX: -crop.minX, y: -crop.minY))
-        .transformed(
-          by: CGAffineTransform(
-            scaleX: Double(layout.width) / crop.width,
-            y: Double(layout.height) / crop.height))
+      image = image.cropped(to: outputBounds)
       let context = CIContext(options: [
         .cacheIntermediates: false,
         .workingColorSpace: working, .outputColorSpace: colorSpace,

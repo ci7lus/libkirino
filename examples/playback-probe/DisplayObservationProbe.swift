@@ -22,9 +22,6 @@ private struct DisplayObservationProbeReport: Encodable {
 @MainActor func runPresentationScenario(
   options: Options, show: (PlaybackSession) -> NSWindow
 ) async -> Bool {
-  if options.scenario == "minimum-video-height" {
-    return await runMinimumVideoHeightProbe(options: options, show: show)
-  }
   if options.scenario == "captions" {
     return await runCaptionProbe(options: options, show: show)
   }

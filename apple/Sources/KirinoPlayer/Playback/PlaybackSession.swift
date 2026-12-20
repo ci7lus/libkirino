@@ -43,6 +43,38 @@ private final class PlaybackEventSubscribers: @unchecked Sendable {
   deinit { for subscriber in values.values { subscriber.finish() } }
 }
 
+// Each monitor task owns its waiter. Cancelling the task interrupts either wait.
+private final class PlaybackMonitorWaiter {
+  #if os(macOS)
+    private var timer: DispatchSourceTimer?
+    private lazy var ticks = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+
+    private func videoTimer() -> DispatchSourceTimer {
+      if let timer { return timer }
+      let timer = DispatchSource.makeTimerSource(
+        flags: .strict, queue: .global(qos: .userInitiated))
+      timer.setEventHandler { [continuation = ticks.continuation] in continuation.yield() }
+      timer.activate()
+      self.timer = timer
+      return timer
+    }
+
+    deinit { timer?.cancel() }
+  #endif
+
+  func wait(_ interval: PlaybackMonitorInterval) async throws {
+    #if os(macOS)
+      if interval.protectsVideoDeadline {
+        videoTimer().schedule(deadline: .now() + .milliseconds(interval.milliseconds))
+        var iterator = ticks.stream.makeAsyncIterator()
+        guard await iterator.next() != nil else { throw CancellationError() }
+        return
+      }
+    #endif
+    try await Task.sleep(for: .milliseconds(interval.milliseconds))
+  }
+}
+
 public actor PlaybackSession {
   #if DEBUG
     private var videoDiagnosticState = SessionVideoDiagnostics()
@@ -4812,11 +4844,12 @@ public actor PlaybackSession {
     }
     guard timer == nil else { return }
     let id = UUID()
-    let initial = monitorMilliseconds
+    let initial = monitorInterval
     let task = Task { [weak self] in
+      let waiter = PlaybackMonitorWaiter()
       var interval = initial
       while !Task.isCancelled {
-        do { try await Task.sleep(for: .milliseconds(interval)) } catch { break }
+        do { try await waiter.wait(interval) } catch { break }
         guard !Task.isCancelled, let next = await self?.monitorStep(id: id) else { break }
         interval = next
       }
@@ -4829,20 +4862,20 @@ public actor PlaybackSession {
     state == .playing && startup == .running && seeking == nil
       && !outputRecovering && !pipEnabled && pipTransition == nil && !holdingFrozen
   }
-  private var monitorMilliseconds: Int {
-    guard steadyPlayback else { return limits.monitorMilliseconds }
+  private var monitorInterval: PlaybackMonitorInterval {
+    guard steadyPlayback else { return .init(milliseconds: limits.monitorMilliseconds) }
     guard normalActivity == .active, pending.first(.video) != nil else {
-      return limits.steadyMonitorMilliseconds
+      return .init(milliseconds: limits.steadyMonitorMilliseconds)
     }
     return limits.steadyMonitorInterval(
       videoLead: CMTimeSubtract(videoSupply.submittedEnd, positionClock.cmTime),
       rate: playbackRate)
   }
 
-  private func monitorStep(id: UUID) async -> Int? {
+  private func monitorStep(id: UUID) async -> PlaybackMonitorInterval? {
     guard timer?.id == id, shouldMonitor else { return nil }
     _ = await pump()
-    return timer?.id == id && shouldMonitor ? monitorMilliseconds : nil
+    return timer?.id == id && shouldMonitor ? monitorInterval : nil
   }
 
   private func monitorFinished(id: UUID) {

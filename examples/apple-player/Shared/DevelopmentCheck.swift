@@ -109,12 +109,9 @@ enum DevelopmentCheck {
   }
 
   private static func capture(_ session: PlaybackSession, stage: String) async throws {
-    let height = ProcessInfo.processInfo.environment["KIRINO_CONSUMER_MINIMUM_OUTPUT_HEIGHT"]
-    if let height, Int(height) == nil { throw ImageCaptureFailure.invalidRequest }
     let image = try await session.captureImage(
       .init(
-        includeCaptions: false, minimumOutputHeight: height.flatMap(Int.init),
-        sdrVideo: .heif(quality: 0.9),
+        includeCaptions: false, sdrVideo: .heif(quality: 0.9),
         hdrVideo: .preserve(.heif(quality: 0.9))))
     guard let data = image.encodedData else { throw ImageCaptureFailure.encodingFailed }
     let file = URL.documentsDirectory.appending(path: "validation-capture-\(stage).heic")

@@ -8,10 +8,10 @@ import XCTest
 
 @testable import KirinoPlayer
 
-/// Follows BT.2020/HLG video through the presentation outputs: PiP composition, the
-/// minimum-height scaler, image capture and the SDR display mapping. HLG keeps its colour
-/// description and HDR static metadata on every derived HLG sample, captions are placed at
-/// the BT.2408 reference white, and the fixed SDR curve is applied once at most.
+/// Follows BT.2020/HLG video through the presentation outputs: PiP composition, image
+/// capture and the SDR display mapping. HLG keeps its colour description and HDR static
+/// metadata on every derived HLG sample, captions are placed at the BT.2408 reference white,
+/// and the fixed SDR curve is applied once at most.
 final class HDRPresentationTests: XCTestCase, @unchecked Sendable {
   /// BT.2408 reference white (203 cd/m² on a 1000 cd/m² display) is the 75% HLG signal.
   private static let referenceWhiteSignal = 0.75

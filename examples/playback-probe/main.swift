@@ -84,8 +84,7 @@ struct Options {
     guard
       [
         "playback", "live-pause", "captions", "display-observation", "image-capture",
-        "broadcast-data", "broadcast-observation", "dvr",
-        "commercial-skip",
+        "broadcast-data", "broadcast-observation", "dvr", "commercial-skip",
       ].contains(
         scenario)
     else {

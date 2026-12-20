@@ -38,7 +38,7 @@ struct KirinoAppleVideoConverter {
 
   SwsContext *scaler = nullptr;
   CVPixelBufferPoolRef pool = nullptr;
-  std::optional<StorageKey> key;
+  std::optional<StorageKey> key, planar_key;
   kirino::apple::BwdifInputs planar;
 
   std::shared_ptr<kirino::decode::VideoBudgetState> images;
@@ -53,7 +53,16 @@ struct KirinoAppleVideoConverter {
   ~KirinoAppleVideoConverter() { reset(); }
 
   void reset() {
+    release_planar();
+    release_pool();
+  }
+
+  void release_planar() {
     planar = {};
+    planar_key.reset();
+  }
+
+  void release_pool() {
     sws_freeContext(scaler);
     scaler = nullptr;
     workspace.reset();
@@ -64,11 +73,26 @@ struct KirinoAppleVideoConverter {
     key.reset();
   }
 
+  // Inverse telecine alternates restored pictures with wrapped or planar
+  // inputs of the same stream. Keep each storage while the stream can use it.
+  void keep(const StorageKey &conversion, const std::optional<StorageKey> &planar_input) {
+    if (key && key != conversion)
+      release_pool();
+    if (planar_key &&
+        (planar_key->width != conversion.width || planar_key->height != conversion.height ||
+         planar_key->source_format != conversion.source_format ||
+         (planar_input && planar_key != planar_input)))
+      release_planar();
+  }
+
   void select(const StorageKey &requested) {
-    if (key != requested) {
-      reset();
-      key = requested;
-    }
+    keep(requested, std::nullopt);
+    key = requested;
+  }
+
+  void select_planar(const StorageKey &conversion, const StorageKey &requested) {
+    keep(conversion, requested);
+    planar_key = requested;
   }
 
   KirinoStatus acquire(CVPixelBufferRef *out, KirinoAppleFailureDetail *failure) {
@@ -301,11 +325,22 @@ static KirinoStatus copy_pixel_buffer(KirinoAppleVideoConverter *converter,
   auto result = kirino::api::boundary([&] {
     @autoreleasepool {
       CFGuard<CVPixelBufferRef> pixel;
+      OSType format = v.bit_depth == 10 ? (v.colour_range == KIRINO_RANGE_FULL
+                                               ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+                                               : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+                                        : (v.colour_range == KIRINO_RANGE_FULL
+                                               ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                                               : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+      auto source = v.hardware ? reinterpret_cast<CVPixelBufferRef>(native->data[3]) : nullptr;
+      if (v.hardware && !source)
+        return KIRINO_UNSUPPORTED;
+      if (source)
+        format = CVPixelBufferGetPixelFormatType(source);
+      const KirinoAppleVideoConverter::StorageKey conversion{v.width, v.height, native->format,
+                                                             format};
       if (v.hardware && (!film_end || frame == film_end)) {
-        if (converter->key)
-          converter->reset();
-        auto source = reinterpret_cast<CVPixelBufferRef>(native->data[3]);
-        auto surface = source ? CVPixelBufferGetIOSurface(source) : nullptr;
+        converter->keep(conversion, std::nullopt);
+        auto surface = CVPixelBufferGetIOSurface(source);
         if (!surface)
           return KIRINO_UNSUPPORTED;
         auto wrapped =
@@ -315,21 +350,13 @@ static KirinoStatus copy_pixel_buffer(KirinoAppleVideoConverter *converter,
         CVBufferPropagateAttachments(source, pixel.value);
       } else if (bwdif && native->format == AV_PIX_FMT_YUV420P && v.bit_depth == 8 &&
                  v.width % 2 == 0 && v.height % 2 == 0 && v.colour_transfer != 18) {
-        converter->select({v.width, v.height, native->format, kCVPixelFormatType_420YpCbCr8Planar});
+        converter->select_planar(
+            conversion, {v.width, v.height, native->format, kCVPixelFormatType_420YpCbCr8Planar});
         auto status = converter->planar.copy(*frame, converter->images, &pixel.value, failure);
         if (status != KIRINO_OK)
           return status;
       } else {
-        OSType format = v.bit_depth == 10 ? (v.colour_range == KIRINO_RANGE_FULL
-                                                 ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-                                                 : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
-                                          : (v.colour_range == KIRINO_RANGE_FULL
-                                                 ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-                                                 : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-        if (v.hardware)
-          format =
-              CVPixelBufferGetPixelFormatType(reinterpret_cast<CVPixelBufferRef>(native->data[3]));
-        converter->select({v.width, v.height, native->format, format});
+        converter->select(conversion);
         auto bound = kirino::apple::video_image_bound(v.width, v.height);
         KirinoAppleLimitDetail ignored{};
         auto &limit = failure ? failure->limit : ignored;
@@ -349,9 +376,8 @@ static KirinoStatus copy_pixel_buffer(KirinoAppleVideoConverter *converter,
           auto status = kirino::apple::weave(pixel.value, *frame, *film_end, failure);
           if (status != KIRINO_OK)
             return status;
-          if (v.hardware)
-            CVBufferPropagateAttachments(reinterpret_cast<CVPixelBufferRef>(native->data[3]),
-                                         pixel.value);
+          if (source)
+            CVBufferPropagateAttachments(source, pixel.value);
         } else {
           converter->scaler = sws_getCachedContext(
               converter->scaler, v.width, v.height, static_cast<AVPixelFormat>(native->format),

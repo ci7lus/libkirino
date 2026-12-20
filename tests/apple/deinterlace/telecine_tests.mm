@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "api/frame_internal.hpp"
+#include "bwdif_input.hpp"
 #include "check.hpp"
 #include "inverse_telecine.hpp"
 #include "pixel_buffer.hpp"
+#include "planar.hpp"
 #include <algorithm>
 #include <array>
 #include <iostream>
@@ -340,6 +342,70 @@ void boundaries() {
     CHECK_EQ(count, 10u);
   }
 }
+
+// Restored pictures alternate with pictures that need no conversion pool or
+// that use the BWDIF planar window. Neither may release the other's storage.
+void converter_reuse() {
+  KirinoVideoLimits limits{1024 * 1024, 16 * 1024 * 1024, 16};
+  KirinoVideoBudget *budget = nullptr;
+  CHECK_EQ(kirino_video_budget_create(&limits, &budget), KIRINO_OK);
+  KirinoAppleVideoConverter *converter = nullptr;
+  CHECK_EQ(kirino_apple_video_converter_create(budget, &converter), KIRINO_OK);
+  auto usage = [&] {
+    KirinoVideoUsage used{};
+    kirino_video_budget_usage(budget, &used);
+    return used;
+  };
+  auto restore = [&](bool hardware) {
+    auto first = input(0, 1, 1, false, hardware), last = input(1, 1, 1, false, hardware);
+    CVPixelBufferRef pixel = nullptr;
+    CHECK_EQ(kirino::apple::copy_film(converter, *first, *last, &pixel, nullptr), KIRINO_OK);
+    CVPixelBufferRelease(pixel);
+  };
+  auto wrap = [&] {
+    auto frame = input(2, 2, 2, false, true);
+    CVPixelBufferRef pixel = nullptr;
+    CHECK_EQ(
+        kirino_apple_video_converter_copy_pixel_buffer(converter, frame.get(), &pixel, nullptr),
+        KIRINO_OK);
+    CVPixelBufferRelease(pixel);
+  };
+  auto planar = [&](int n) {
+    auto frame = input(n, n, n, false, false);
+    CVPixelBufferRef pixel = nullptr;
+    CHECK_EQ(kirino::apple::copy_bwdif_input(converter, frame.get(), &pixel, nullptr), KIRINO_OK);
+    return pixel;
+  };
+
+  restore(true);
+  const auto pool = usage();
+  CHECK(pool.cache_bytes > 0);
+  wrap();
+  CHECK_EQ(usage().cache_bytes, pool.cache_bytes);
+  CHECK_EQ(usage().workspace_bytes, pool.workspace_bytes);
+  // Software output never uses the hardware pool.
+  restore(false);
+  wrap();
+  CHECK_EQ(usage().cache_bytes, 0u);
+  CHECK_EQ(usage().workspace_bytes, 0u);
+
+  auto held = planar(3);
+  __weak id<MTLBuffer> storage = kd::planar_buffer(held);
+  CHECK(storage);
+  CVPixelBufferRelease(held);
+  restore(false);
+  const auto both = usage();
+  auto next = planar(4);
+  CHECK(kd::planar_buffer(next) == storage);
+  CVPixelBufferRelease(next);
+  restore(false);
+  CHECK_EQ(usage().cache_bytes, both.cache_bytes);
+  CHECK_EQ(usage().workspace_bytes, both.workspace_bytes);
+
+  kirino_apple_video_converter_destroy(converter);
+  CHECK_EQ(usage().cache_bytes, 0u);
+  kirino_video_budget_release(budget);
+}
 } // namespace
 
 int main() {
@@ -359,6 +425,7 @@ int main() {
               faint_stripes(bottom, long_first, damage_earlier, hardware);
         }
       boundaries();
+      converter_reuse();
     } catch (const std::exception &e) {
       std::cerr << e.what() << '\n';
       return 1;

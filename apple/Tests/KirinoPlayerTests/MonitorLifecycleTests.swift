@@ -131,6 +131,39 @@ final class MonitorLifecycleTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
+  @OutputActor func testQueuedVideoRetriesAcrossMultipleWakesWithoutNewInput() async throws {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { FakeMediaWorker(kinds: [.video]) })
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
+    let generation = await session.generation
+    func send(_ frame: Int64) async throws {
+      let video = OwnedMedia(
+        sample: try SyntheticSamples.video(at: CMTime(value: frame, timescale: 30)),
+        kind: .video, trackID: .fixture(100), nativeEpoch: 0, formatID: 1, bytes: 12288)
+      _ = await session.receive(.media(video, generation: generation))
+    }
+    try await send(0)
+    try await session.play()
+    XCTAssertEqual(backend.videoPTS, [.zero])
+    backend.videoResult = .backpressure
+    try await send(1)
+    let attempts = backend.normalVideoEnqueueAttempts
+    let deadline = ContinuousClock.now + .seconds(1)
+    while backend.normalVideoEnqueueAttempts < attempts + 3, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    XCTAssertGreaterThanOrEqual(backend.normalVideoEnqueueAttempts, attempts + 3)
+    backend.videoResult = .accepted
+    while backend.videoPTS.count < 2, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    XCTAssertEqual(backend.videoPTS, [.zero, CMTime(value: 1, timescale: 30)])
+    await session.stop()
+    inputAssertEqual(await session.activeWorkers, 0)
+  }
+
   func testOnlySteadyPlaybackMayReuseTheDisplayedFrame() async throws {
     let worker = FakeMediaWorker(kinds: [.audio])
     let backend = await FakeOutput()

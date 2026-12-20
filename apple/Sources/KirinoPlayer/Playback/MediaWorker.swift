@@ -23,7 +23,7 @@ protocol MediaWorking: AnyObject, Sendable {
   func configureMMTApplication(_ observation: MMTApplicationReception?)
   func configureCaptionBudget(_ budget: CaptionBudget?)
   func configureCommercialDetector(_ detector: CommercialDetector?)
-  func configureVideoOutput(minimumHeight: Int?, budget: VideoImageBudget?)
+  func configureVideoBudget(_ budget: VideoImageBudget?)
 }
 
 extension MediaWorking {
@@ -90,7 +90,6 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private let deinterlace: DeinterlaceMode
   private var captionBudget: CaptionBudget?
   private var commercialDetector: CommercialDetector?
-  private var minimumVideoHeight: UInt32 = 0
   private var videoImageBudget: VideoImageBudget?
   private var input: (any InputDriver)?
   private var task: Task<Void, Never>?
@@ -148,13 +147,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   func configureCommercialDetector(_ detector: CommercialDetector?) {
     lock.withLock { if task == nil { commercialDetector = detector } }
   }
-  func configureVideoOutput(minimumHeight: Int?, budget: VideoImageBudget?) {
-    lock.withLock {
-      if task == nil {
-        minimumVideoHeight = UInt32(minimumHeight ?? 0)
-        videoImageBudget = budget
-      }
-    }
+  func configureVideoBudget(_ budget: VideoImageBudget?) {
+    lock.withLock { if task == nil { videoImageBudget = budget } }
   }
   func requestInformationRetry() {
     let retry: DispatchWorkItem? = lock.withLock {
@@ -481,7 +475,6 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     var config = KirinoAppleWorkerConfig()
     config.caption_budget = captionBudget?.native
     config.commercial_detector = commercialDetector?.native
-    config.minimum_video_height = minimumVideoHeight
     config.video_budget = videoImageBudget?.native
     config.worker_generation = generation
     config.demux.selection = service.native

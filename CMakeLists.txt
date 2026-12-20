@@ -408,6 +408,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
 endif()
 include(CTest)
 if(BUILD_TESTING)
+  add_executable(telecine_tests tests/core/telecine_tests.cpp)
+  target_include_directories(telecine_tests PRIVATE tests/support core/src)
+  target_compile_options(telecine_tests PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME telecine COMMAND telecine_tests)
   if(TARGET kirino_media_reader)
     add_executable(media_reader_tests tests/core/media_reader_tests.mm)
     target_include_directories(media_reader_tests PRIVATE tests/support)
@@ -622,11 +626,10 @@ if(BUILD_TESTING)
   if(APPLE)
     enable_language(OBJCXX)
     add_executable(hevc_output_tests tests/core/hevc_output_tests.mm
+      apple/Sources/KirinoAppleBridge/bwdif_input.mm
       apple/Sources/KirinoAppleBridge/frame_bridge.mm
       apple/Sources/KirinoAppleBridge/video_backing.mm
-      apple/Sources/KirinoAppleBridge/video_color.mm
-      apple/Sources/KirinoAppleBridge/video_scaler.mm
-      apple/Sources/KirinoAppleBridge/video_scale_layout.mm)
+      apple/Sources/KirinoAppleBridge/video_color.mm)
     target_include_directories(hevc_output_tests PRIVATE tests/support core/src apple/Sources/KirinoAppleBridge/include)
     target_compile_options(hevc_output_tests PRIVATE -std=c++20 -fobjc-arc)
     target_link_libraries(hevc_output_tests PRIVATE kirino_core decoder_entry_probe FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil

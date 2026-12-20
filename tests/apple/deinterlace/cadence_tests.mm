@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "check.hpp"
 #include "frame_factory.hpp"
-#include <functional>
 #include <iostream>
 
 struct Inputs {
@@ -13,11 +12,8 @@ struct Inputs {
   }
 };
 
-static const KDConfig per_field{0, 0, {KD_ALGORITHM_YADIF, KD_OUTPUT_PER_FIELD}};
-static const KDConfig per_frame{0, 0, {KD_ALGORITHM_YADIF, KD_OUTPUT_PER_FRAME}};
-
 static size_t outputs_per_input(KDFieldOrder order, const KDConfig *config) {
-  bool frame = config && config->method.rate == KD_OUTPUT_PER_FRAME;
+  bool frame = config->method.rate == KD_OUTPUT_PER_FRAME;
   return order == KD_PROGRESSIVE || frame ? 1 : 2;
 }
 
@@ -29,8 +25,8 @@ static uint8_t pixel(CVPixelBufferRef buffer, size_t parity = 0) {
   return value;
 }
 
-static void cadence(const std::vector<KDFieldOrder> &orders, bool nonuniform = false,
-                    const KDConfig *config = nullptr) {
+static void cadence(const std::vector<KDFieldOrder> &orders, bool nonuniform,
+                    const KDConfig *config) {
   Inputs input;
   CMTime end = CMTimeMake(0, 30000);
   for (size_t i = 0; i < orders.size(); ++i) {
@@ -63,7 +59,7 @@ static void cadence(const std::vector<KDFieldOrder> &orders, bool nonuniform = f
   CHECK_EQ(CMTimeCompare(CMTimeAdd(last->pts, last->duration), end), 0);
 }
 
-static void field_order(const KDConfig *config = nullptr) {
+static void field_order(const KDConfig *config) {
   for (int scenario = 0; scenario < 3; ++scenario) {
     Inputs input;
     for (int64_t n = 0; n < 3; ++n) {
@@ -96,10 +92,10 @@ static void field_order(const KDConfig *config = nullptr) {
   }
 }
 
-static void retained_pixels_stay_unchanged() {
+static void retained_pixels_stay_unchanged(const KDConfig *config) {
   Inputs input;
   KDProcessor *p = nullptr;
-  CHECK_EQ(kd_create(nullptr, &p), KD_OK);
+  CHECK_EQ(kd_create(config, &p), KD_OK);
   std::unique_ptr<KDProcessor, decltype(&kd_destroy)> owned(p, kd_destroy);
   for (int64_t n = 0; n < 3; ++n) {
     auto f = make_frame(64, 48, CMTimeMake(n * 1001, 30000), CMTimeMake(1001, 30000), KD_TOP_FIRST);
@@ -133,30 +129,21 @@ static void retained_pixels_stay_unchanged() {
 int main() {
   @autoreleasepool {
     int failed = 0;
-    for (auto &[name, f] : std::vector<std::pair<const char *, std::function<void()>>>{
-             {"interlaced_3", [] { cadence({KD_TOP_FIRST, KD_TOP_FIRST, KD_TOP_FIRST}); }},
-             {"progressive_3", [] { cadence({KD_PROGRESSIVE, KD_PROGRESSIVE, KD_PROGRESSIVE}); }},
-             {"single_frame_eof", [] { cadence({KD_TOP_FIRST}); }},
-             {"nonuniform_mixed",
-              [] { cadence({KD_TOP_FIRST, KD_PROGRESSIVE, KD_BOTTOM_FIRST}, true); }},
-             {"field_order", [] { field_order(); }},
-             {"interlaced_3_per_field",
-              [] { cadence({KD_TOP_FIRST, KD_TOP_FIRST, KD_TOP_FIRST}, false, &per_field); }},
-             {"interlaced_3_per_frame",
-              [] { cadence({KD_TOP_FIRST, KD_TOP_FIRST, KD_TOP_FIRST}, false, &per_frame); }},
-             {"progressive_3_per_frame",
-              [] { cadence({KD_PROGRESSIVE, KD_PROGRESSIVE, KD_PROGRESSIVE}, false, &per_frame); }},
-             {"single_frame_eof_per_frame", [] { cadence({KD_TOP_FIRST}, false, &per_frame); }},
-             {"nonuniform_mixed_per_frame",
-              [] { cadence({KD_TOP_FIRST, KD_PROGRESSIVE, KD_BOTTOM_FIRST}, true, &per_frame); }},
-             {"field_order_per_frame", [] { field_order(&per_frame); }},
-             {"retained_pixels", retained_pixels_stay_unchanged}}) {
-      try {
-        f();
-        std::cout << "PASS " << name << '\n';
-      } catch (const std::exception &e) {
-        ++failed;
-        std::cerr << "FAIL " << name << ": " << e.what() << '\n';
+    for (auto algorithm : {KD_ALGORITHM_YADIF, KD_ALGORITHM_BWDIF}) {
+      for (auto rate : {KD_OUTPUT_PER_FIELD, KD_OUTPUT_PER_FRAME}) {
+        const KDConfig config{0, 0, {algorithm, rate}};
+        try {
+          cadence({KD_TOP_FIRST, KD_TOP_FIRST, KD_TOP_FIRST}, false, &config);
+          cadence({KD_PROGRESSIVE, KD_PROGRESSIVE, KD_PROGRESSIVE}, false, &config);
+          cadence({KD_TOP_FIRST}, false, &config);
+          cadence({KD_TOP_FIRST, KD_PROGRESSIVE, KD_BOTTOM_FIRST}, true, &config);
+          field_order(&config);
+          retained_pixels_stay_unchanged(&config);
+          std::cout << "PASS cadence " << algorithm << " " << rate << '\n';
+        } catch (const std::exception &e) {
+          ++failed;
+          std::cerr << "FAIL cadence " << algorithm << " " << rate << ": " << e.what() << '\n';
+        }
       }
     }
     return failed ? 1 : 0;

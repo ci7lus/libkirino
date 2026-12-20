@@ -207,6 +207,57 @@ def generate_capture_color_fixtures(tool, output):
                        check=True, timeout=30)
 
 
+def telecine_pixels(fields):
+    # Four distinct originals per five interlaced inputs. All three planes move.
+    width, height = 320, 240
+    raw = bytearray()
+    for n in range(0, len(fields), 2):
+        for p in range(3):
+            w, h = (width, height) if p == 0 else (width // 2, height // 2)
+            pair = [bytes(24 + ((x + i * 7 + p * 17) // 12 % 6) * 34 for x in range(w))
+                    for i in fields[n:n + 2]]
+            raw.extend((pair[0] + pair[1]) * (h // 2))
+    return raw
+
+
+def generate_telecine(tool, output, fields):
+    raw = telecine_pixels(fields)
+    subprocess.run([tool, '-v', 'error', '-nostdin', '-y',
+                    '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', '320x240',
+                    '-r', '30000/1001', '-i', 'pipe:0',
+                    '-f', 'lavfi', '-i',
+                    f'sine=frequency=440:sample_rate=48000:duration={len(fields) * 1001 / 60000:.2f}',
+                    '-vf', 'setfield=tff,setsar=4/3', '-flags', '+ilme+ildct',
+                    '-c:v', 'mpeg2video', '-threads:v', '1', '-q:v', '3', '-bf', '2',
+                    '-g', '12', '-c:a', 'aac', '-ac', '2', '-f', 'mpegts',
+                    output], input=raw, check=True, timeout=20)
+
+
+def generate_telecine_transition(tool, output, fields):
+    # Follow hard telecine with progressive pictures and interlaced video.
+    # Keep the image format and timestamps continuous across both switches.
+    rate = '30000/1001'
+    pattern = ['-f', 'lavfi', '-i', f'testsrc2=s=320x240:r={rate}', '-frames:v', '4']
+    raw = ['-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', '320x240', '-r', rate, '-i', 'pipe:0']
+
+    def encode(source, interlaced, pixels=None):
+        order = 'tff' if interlaced else 'prog'
+        flags = '+low_delay+ilme+ildct' if interlaced else '+low_delay'
+        return subprocess.check_output(
+            [tool, '-v', 'error', '-nostdin', *source, '-vf', f'setfield={order},setsar=4/3',
+             '-c:v', 'mpeg2video', '-threads:v', '1', '-q:v', '3', '-bf', '0',
+             '-flags', flags, '-f', 'mpeg2video', 'pipe:1'], input=pixels, timeout=20)
+
+    chunks = [encode(raw, True, telecine_pixels(fields)), encode(pattern, False), encode(pattern, True)]
+    duration = (len(fields) // 2 + 8) * 1001 / 30000
+    subprocess.run([tool, '-v', 'error', '-nostdin', '-y', '-fflags', '+genpts',
+                    '-r', rate, '-f', 'mpegvideo', '-i', 'pipe:0', '-f', 'lavfi', '-i',
+                    f'sine=frequency=440:sample_rate=48000:duration={duration:.2f}',
+                    '-c:v', 'copy', '-bsf:v', 'setts=pts=N:dts=N:duration=1',
+                    '-c:a', 'aac', '-ac', '2', '-muxdelay', '0', '-f', 'mpegts', output],
+                   input=b'\x00\x00\x01\xb7'.join(chunks), check=True, timeout=20)
+
+
 def generate(capture_color_only=False):
     tool = shutil.which('ffmpeg')
     if not tool:
@@ -216,6 +267,11 @@ def generate(capture_color_only=False):
     generate_capture_color_fixtures(tool, output)
     if capture_color_only:
         return
+    fields = [i for i in range(76) for _ in range(2 + i % 2)]
+    generate_telecine(tool, output / 'telecine.ts', fields[:188])
+    # End with one interlaced picture whose two fields have different content.
+    generate_telecine(tool, output / 'telecine-tail.ts', fields[:40] + [16, 17])
+    generate_telecine_transition(tool, output / 'telecine-transition.ts', fields[:40])
     base = output / 'avc-stereo.ts'
     # One-second C1 base inputs, reproducible on a fresh checkout. AAC padding
     # is intentionally retained by TS; the decoder asserts49152 samples.

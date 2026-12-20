@@ -4,6 +4,7 @@
 #include "demux/demux_internal.hpp"
 #include "si/si_internal.hpp"
 #include <algorithm>
+#include <tuple>
 
 namespace {
 KirinoCodec codec(uint8_t type) {
@@ -209,6 +210,13 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
   const kirino::analysis::ProgramPublication *chosen = nullptr, *first_future = nullptr;
   uint64_t boundary = UINT64_MAX;
   bool ambiguous = false;
+  // Timestamp probes can leave compatible PMTs ahead of the seek destination.
+  // Use history only until the current acquisition has its own applicable PMT.
+  auto priority = [&](const kirino::analysis::ProgramPublication &p) {
+    const auto acquisition = p.observation.acquisition_epoch;
+    return std::tuple{acquisition == programs->summary.observation.acquisition_epoch, p.offset,
+                      acquisition};
+  };
   auto consider = [&](const kirino::analysis::ProgramPublication &p) {
     if (!compatible(*p.content, format, selected_service))
       return;
@@ -230,9 +238,7 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
                 ambiguous = true;
       }
     }
-    if (!chosen || p.offset > chosen->offset ||
-        (p.offset == chosen->offset &&
-         p.observation.acquisition_epoch > chosen->observation.acquisition_epoch))
+    if (!chosen || priority(p) > priority(*chosen))
       chosen = &p;
   };
   for (const auto &p : programs->program_history)

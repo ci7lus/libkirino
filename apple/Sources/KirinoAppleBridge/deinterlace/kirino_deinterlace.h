@@ -20,7 +20,7 @@ typedef struct {
 } KDFrame;
 
 /* Each algorithm selects a backend. */
-typedef enum { KD_ALGORITHM_YADIF } KDAlgorithm;
+typedef enum { KD_ALGORITHM_YADIF, KD_ALGORITHM_BWDIF } KDAlgorithm;
 
 /* Outputs for one interlaced input. Progressive input always produces one
  * output covering its own interval. */
@@ -49,7 +49,8 @@ typedef struct KDOutput KDOutput;
  * Dimensions, pixel format, color, SAR, aperture or chroma-location changes
  * return UNSUPPORTED without consuming the input. Reset history, then resend.
  * PTS and positive duration must be numeric; unknown duration is INVALID.
- * The Metal backend requires IOSurface-backed NV12 in video or full range.
+ * Both methods accept IOSurface-backed NV12 in video or full range. BWDIF
+ * also accepts the bridge's Metal-backed 8-bit planar 4:2:0 input.
  * An unknown method is INVALID and creates nothing. The method is fixed for the
  * processor; reset keeps it. */
 #pragma GCC visibility push(hidden)

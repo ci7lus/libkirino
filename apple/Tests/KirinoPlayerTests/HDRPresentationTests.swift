@@ -8,10 +8,10 @@ import XCTest
 
 @testable import KirinoPlayer
 
-/// Follows BT.2020/HLG video through the presentation outputs: PiP composition, the
-/// minimum-height scaler, image capture and the SDR display mapping. HLG keeps its colour
-/// description and HDR static metadata on every derived HLG sample, captions are placed at
-/// the BT.2408 reference white, and the fixed SDR curve is applied once at most.
+/// Follows BT.2020/HLG video through the presentation outputs: PiP composition, image
+/// capture and the SDR display mapping. HLG keeps its colour description and HDR static
+/// metadata on every derived HLG sample, captions are placed at the BT.2408 reference white,
+/// and the fixed SDR curve is applied once at most.
 final class HDRPresentationTests: XCTestCase, @unchecked Sendable {
   /// BT.2408 reference white (203 cd/m² on a 1000 cd/m² display) is the 75% HLG signal.
   private static let referenceWhiteSignal = 0.75
@@ -177,37 +177,19 @@ final class HDRPresentationTests: XCTestCase, @unchecked Sendable {
     XCTAssertNil(videoOnly.captions)
   }
 
-  // MARK: Minimum-height scaling
-
-  func testUpscaledHLGKeepsOriginMetadataAndCaptionsFollowScaledGeometry() async throws {
+  func testPiPResizesHLGWithoutChangingTheSource() async throws {
     let source = try HLGSamples.sample(width: 320, height: 180)
-    let scaler = try TestVideoScaler(height: 540)
-    let scaled = try XCTUnwrap(scaler.copy(source))
-    let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(scaled))
-    XCTAssertEqual([CVPixelBufferGetWidth(pixel), CVPixelBufferGetHeight(pixel)], [960, 540])
-    XCTAssertEqual(
-      CVPixelBufferGetPixelFormatType(pixel), kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
-    HLGSamples.assertHLG(scaled, "scaled")
-    func assertOrigin(_ sample: CMSampleBuffer, _ message: String) {
-      var origin = KirinoAppleVideoSourceMetadata()
-      XCTAssertEqual(kirino_apple_video_source_metadata(sample, &origin), KIRINO_OK, message)
-      XCTAssertEqual([origin.video.width, origin.video.height], [320, 180], message)
-      XCTAssertEqual(origin.video.color_primaries, 9, message)
-      XCTAssertEqual(origin.video.transfer_characteristics, 18, message)
-      XCTAssertEqual(origin.video.matrix_coefficients, 9, message)
-      XCTAssertEqual(origin.video.color_range, 1, message)
-    }
-    assertOrigin(scaled, "scaled")
-
     let compositor = try await YUVCaptionCompositor.make()
     let result = try await compositor.compose(
-      sample: scaled, identity: identity,
+      sample: source, identity: identity,
       captions: captions(
         white(
           canvas: CGSize(width: 960, height: 540),
-          rect: CGRect(x: 0, y: 0, width: 480, height: 270))))
+          rect: CGRect(x: 0, y: 0, width: 480, height: 270))),
+      target: .init(pixelWidth: 960, pixelHeight: 540))
     HLGSamples.assertHLG(result.sample, "composited")
-    assertOrigin(result.sample, "composited")
+    HLGSamples.assertHLG(source, "original")
+    XCTAssertEqual(CMSampleBufferGetImageBuffer(source).map(CVPixelBufferGetHeight), 180)
     let luma = try YUVReference.codes(result.sample, plane: 0, depth: 10)
     XCTAssertEqual(luma.count, 960 * 540)
     let white = whiteCode(full: false)

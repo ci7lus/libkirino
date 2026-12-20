@@ -2,6 +2,11 @@
 import CoreMedia
 import KirinoAppleBridge
 
+struct PlaybackMonitorInterval: Sendable {
+  let milliseconds: Int
+  var protectsVideoDeadline = false
+}
+
 struct PlaybackLimits: Sendable {
   let maxCaptionDocumentBytes, maxCaptionSnapshots, maxCaptionImageBytes, maxCaptionImages: Int
   let maxPiPInFlight = 2
@@ -13,7 +18,7 @@ struct PlaybackLimits: Sendable {
   let maxCaptionGPUBytes = 128 * 1024 * 1024
   let maxMediaBytes: Int
   /// Shared native video storage for one session: decoder backing,
-  /// conversion, scaling and every retained copy. This is the memory bound.
+  /// conversion and every retained copy. This is the memory bound.
   /// The pending total admits two 8K image envelopes per lane and retained
   /// output three; neither is scaled to the stream. A 10-bit 8K frame is
   /// smaller than an envelope, so output retains four of them: the displayed
@@ -47,12 +52,18 @@ struct PlaybackLimits: Sendable {
   /// a lead of many frames, so the monitor only needs about one 29.97 Hz frame period.
   let steadyMonitorMilliseconds = 33
   /// A backpressured renderer can accept just one field on its next wake.
-  /// Retry sooner while queued video has less than two monitor periods of headroom.
-  func steadyMonitorInterval(videoLead: CMTime, rate: Double) -> Int {
-    guard videoLead.isNumeric, rate > 0 else { return steadyMonitorMilliseconds }
+  /// Retry sooner while queued video has at most two monitor periods of headroom.
+  func steadyMonitorInterval(videoLead: CMTime, rate: Double) -> PlaybackMonitorInterval {
+    guard videoLead.isNumeric, rate > 0 else {
+      return PlaybackMonitorInterval(milliseconds: steadyMonitorMilliseconds)
+    }
     let leadMilliseconds = videoLead.seconds * 1000 / rate
-    return leadMilliseconds <= Double(steadyMonitorMilliseconds * 2)
-      ? monitorMilliseconds : steadyMonitorMilliseconds
+    let retrySoon = leadMilliseconds <= Double(steadyMonitorMilliseconds * 2)
+    // An occluded macOS window can delay a wake by two more frame periods.
+    // Protect the last long wait too, before switching to short retries.
+    return PlaybackMonitorInterval(
+      milliseconds: retrySoon ? monitorMilliseconds : steadyMonitorMilliseconds,
+      protectsVideoDeadline: leadMilliseconds <= Double(steadyMonitorMilliseconds * 3))
   }
   /// Steady pumping may reuse the displayed-frame copy for one display refresh.
   let steadyDisplayedReuse = Duration.milliseconds(16)

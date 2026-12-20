@@ -48,21 +48,28 @@ public enum ImageCaptureCaptionStatus: Sendable, Equatable {
 /// return for each kind of video.
 public struct ImageCaptureRequest: Sendable {
   public let includeCaptions: Bool
+  /// Minimum height of the exported image after cropping, in pixels (1...2160).
+  /// Nil keeps the native height. Larger images are never reduced.
+  public let minimumOutputHeight: Int?
   /// Encodes a captured SDR frame.
   public let sdrVideo: ImageEncoding?
   public let hdrVideo: HDRVideoImage
   public let framePolicy: ImageCaptureFramePolicy
   public init(
-    includeCaptions: Bool = true,
+    includeCaptions: Bool = true, minimumOutputHeight: Int? = nil,
     sdrVideo: ImageEncoding? = nil, hdrVideo: HDRVideoImage = .preserve(nil),
     framePolicy: ImageCaptureFramePolicy = .currentPlaybackFrame
   ) {
     self.includeCaptions = includeCaptions
+    self.minimumOutputHeight = minimumOutputHeight
     self.sdrVideo = sdrVideo
     self.hdrVideo = hdrVideo
     self.framePolicy = framePolicy
   }
   func validate() throws {
+    if let minimumOutputHeight, !(1...2160).contains(minimumOutputHeight) {
+      throw ImageCaptureFailure.invalidRequest
+    }
     let hdrEncoding: ImageEncoding? =
       switch hdrVideo {
       case .preserve(.heif(let quality)?): .heif(quality: quality)

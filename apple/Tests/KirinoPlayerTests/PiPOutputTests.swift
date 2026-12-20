@@ -531,6 +531,45 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
       XCTAssertTrue(rendered.first { $0.key.plane == .caption }?.image === image)
     }
   }
+  @OutputActor func testPiPCaptureDistinguishesClearedCaptionsFromMissingData() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-clearing")
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    backend.onPiPVideoSample = { [weak backend] sample in backend?.pipDisplayedSample = sample }
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.flush(at: .zero, epoch: 8))
+    let captions = CaptionCoordinator(apply: { _ in })
+    let branch = PiPVideoBranch(output: output, captions: captions)
+    await branch.setEnabled(true)
+    let scope = PresentationScope(sourceID: catalog.sourceID, generation: 4, epoch: 8)
+    let captionScope = CaptionScope(generation: 4, revision: 0)
+    let request = ImageCaptureRequest(framePolicy: .displayedOnly)
+    // The caption is cleared at 2.5 s. This stream carries no superimpose track.
+    func capture(_ serial: Int, with data: CaptionTimeline?) async throws -> ImageCaptureCandidate {
+      let input = try media(
+        UInt64(serial), time: 2.5 + Double(serial) / 2, catalog: catalog, timeline: timeline)
+      await branch.offer(
+        input, scope: scope, captionScope: captionScope, timeline: data, catalog: catalog)
+      try await wait {
+        await branch.pump()
+        return backend.pipVideoPTS.count == serial
+      }
+      let (candidate, _) = try await branch.capture(
+        request, scope: scope, nativeEpoch: input.nativeEpoch, track: input.trackID, selection: 0)
+      return candidate
+    }
+    let cleared = try await capture(1, with: timeline)
+    XCTAssertEqual(cleared.captionStatus, .absent)
+    XCTAssertEqual(cleared.captions?.caption.state, .absent)
+    XCTAssertEqual(cleared.captions?.superimpose.state, .unobserved)
+
+    let pending = try await capture(2, with: nil)
+    XCTAssertEqual(pending.captionStatus, .unavailable(.captionUnobserved))
+    _ = await captions.setSettings(
+      .init(component: .specified(.fixture(999))), plane: .superimpose)
+    let specified = try await capture(3, with: timeline)
+    XCTAssertEqual(specified.captionStatus, .unavailable(.captionUnobserved))
+  }
   @OutputActor func testPiPCaptionsUseSquarePixelsFromEachDecodedSample() async throws {
     let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
     let backend = FakeOutput()
@@ -546,7 +585,7 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
     // Include a same-coded-size SAR transition so cached targets cannot hide a format change.
     for (index, geometry) in [
       (1440, 1080, 4, 3, 1920), (1440, 1080, 1, 1, 1440),
-      (720, 480, 8, 9, 640),
+      (720, 480, 8, 9, 960), (320, 180, 1, 1, 1280), (320, 240, 1, 1, 960),
     ].enumerated() {
       let (width, height, numerator, denominator, squareWidth) = geometry
       await branch.offer(
@@ -561,16 +600,39 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
       }
       let original = try XCTUnwrap(backend.pipDisplayedSample)
       let originalPixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(original))
-      XCTAssertEqual(CVPixelBufferGetWidth(originalPixel), width)
+      let scaled = height < 720
+      let outputHeight = max(720, height)
+      XCTAssertEqual(CVPixelBufferGetWidth(originalPixel), scaled ? squareWidth : width)
+      XCTAssertEqual(CVPixelBufferGetHeight(originalPixel), outputHeight)
       let (_, actualNumerator, actualDenominator) = try ImageVideoMetadata.read(originalPixel)
-      XCTAssertEqual(actualNumerator, UInt64(numerator))
-      XCTAssertEqual(actualDenominator, UInt64(denominator))
+      XCTAssertEqual(actualNumerator, UInt64(scaled ? 1 : numerator))
+      XCTAssertEqual(actualDenominator, UInt64(scaled ? 1 : denominator))
       let description = try XCTUnwrap(CMSampleBufferGetFormatDescription(original))
       let displayed = CMVideoFormatDescriptionGetPresentationDimensions(
         description, usePixelAspectRatio: true, useCleanAperture: true)
-      XCTAssertEqual(displayed, CGSize(width: squareWidth, height: height))
+      XCTAssertEqual(displayed, CGSize(width: squareWidth, height: outputHeight))
       var receipt = await captions.information(output: .pictureInPicture, scope: captionScope)
-      XCTAssertEqual(receipt.image?.size, CGSize(width: squareWidth, height: height))
+      XCTAssertEqual(receipt.image?.size, CGSize(width: squareWidth, height: outputHeight))
+      if height == 180 {
+        let identity = try XCTUnwrap(receipt.identity)
+        let request = ImageCaptureRequest(minimumOutputHeight: 1080, framePolicy: .displayedOnly)
+        let (candidate, _) = try await branch.capture(
+          request, scope: scope, nativeEpoch: identity.nativeEpoch, track: identity.trackID,
+          selection: 0)
+        let source = try await candidate.copy(budget: PresentationBudget())
+        XCTAssertEqual(CVPixelBufferGetHeight(source.pixelBuffer), 180)
+        let matched = try await ImageCapture.redrawCaptions(
+          for: source, request: .init(minimumOutputHeight: 720), coordinator: captions)
+        XCTAssertNil(matched)
+        let raster = try await ImageCapture.redrawCaptions(
+          for: source, request: request, coordinator: captions)
+        XCTAssertEqual(raster?.image.size, CGSize(width: 1920, height: 1080))
+        let captured = try ImageCapture.render(source, request: request, captionRaster: raster)
+        XCTAssertEqual(captured.image.height, 1080)
+        XCTAssertEqual(captured.metadata.identity, identity)
+        XCTAssertEqual(captured.captions?.caption.image?.size, receipt.caption.image?.size)
+        XCTAssertEqual(captured.captions?.superimpose.image?.size, receipt.superimpose.image?.size)
+      }
       await branch.recover(
         scope: scope, captionScope: captionScope, timeline: timeline, catalog: catalog,
         videoRevision: 0, position: backend.currentTime, force: true, stationary: true)
@@ -579,7 +641,7 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
         return backend.pipVideoPTS.count == index * 2 + 2
       }
       receipt = await captions.information(output: .pictureInPicture, scope: captionScope)
-      XCTAssertEqual(receipt.image?.size, CGSize(width: squareWidth, height: height))
+      XCTAssertEqual(receipt.image?.size, CGSize(width: squareWidth, height: outputHeight))
     }
   }
   @OutputActor func testLateGPUOutputDropsAndNextSampleRecovers() async throws {
@@ -654,10 +716,17 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
       scope: scope,
       captionScope: CaptionScope(generation: 4, revision: 1), timeline: timeline,
       catalog: catalog)
+    // A hidden caption still requires GPU scaling for this 540-line input.
+    // Complete the new frame first, leaving the obsolete burn-in in flight.
+    try await wait { await gate.count == 2 }
+    await gate.releaseNewest()
     try await wait {
       await branch.pump()
       return backend.pipVideoPTS.count == 1
     }
+    let shown = try XCTUnwrap(backend.pipDisplayedSample.flatMap(CMSampleBufferGetImageBuffer))
+    XCTAssertEqual(CVPixelBufferGetHeight(shown), 720)
+    inputAssertEqual(await gate.count, 1)
     await gate.open()
     try await wait { await branch.usage.running == 0 }
     XCTAssertEqual(backend.pipVideoPTS.count, 1)
@@ -791,6 +860,9 @@ private actor PiPGPUHold {
     guard !opened else { return }
     entered = true
     await withCheckedContinuation { continuations.append($0) }
+  }
+  func releaseNewest() {
+    continuations.popLast()?.resume()
   }
   func open() {
     opened = true

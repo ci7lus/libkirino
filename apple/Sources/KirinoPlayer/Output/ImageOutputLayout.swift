@@ -28,12 +28,26 @@ struct ImageOutputLayout {
       width: outputWidth, height: height, rowBytes: outputWidth * 4,
       byteCount: outputWidth * height * 4)
   }
-  static func make(aperture: CGRect, sarNumerator: UInt64, sarDenominator: UInt64) throws -> Self {
+  static func make(
+    aperture: CGRect, sarNumerator: UInt64, sarDenominator: UInt64,
+    minimumOutputHeight: Int? = nil
+  ) throws -> Self {
     guard aperture.width > 0, aperture.height > 0, aperture.width.isFinite,
       aperture.height.isFinite
     else { throw ImageCaptureFailure.invalidRequest }
     guard aperture.width <= 8192, aperture.height <= 8192 else {
       throw ImageCaptureFailure.limit
+    }
+    if let minimumOutputHeight, CGFloat(minimumOutputHeight) > aperture.height.rounded() {
+      guard sarNumerator > 0, sarDenominator > 0 else { throw ImageCaptureFailure.invalidRequest }
+      // Apply SAR and the export scale before rounding, including for anamorphic SD.
+      let width =
+        (aperture.width * Double(sarNumerator) * Double(minimumOutputHeight)
+        / (aperture.height * Double(sarDenominator))).rounded()
+      guard width.isFinite, width <= 8192 else { throw ImageCaptureFailure.limit }
+      return try make(
+        width: max(1, Int(width)), height: minimumOutputHeight,
+        sarNumerator: 1, sarDenominator: 1)
     }
     if aperture.width.rounded() == aperture.width {
       return try make(
@@ -51,19 +65,6 @@ struct ImageOutputLayout {
 }
 
 enum ImageVideoMetadata {
-  static func sourceMetadata(_ sample: CMSampleBuffer) throws -> (TrackVideoMetadata, CGRect) {
-    var original = KirinoAppleVideoSourceMetadata()
-    let status = kirino_apple_video_source_metadata(sample, &original)
-    if status == KIRINO_OK { return (TrackVideoMetadata(original.video), original.clean_aperture) }
-    guard status == KIRINO_AGAIN,
-      let pixel = CMSampleBufferGetImageBuffer(sample),
-      let format = CMSampleBufferGetFormatDescription(sample)
-    else { throw ImageCaptureFailure.invalidRequest }
-    return (
-      try read(pixel).0,
-      CMVideoFormatDescriptionGetCleanAperture(format, originIsAtTopLeft: true)
-    )
-  }
   static func pixelAspectRatio(_ pixel: CVPixelBuffer) throws -> (UInt64, UInt64) {
     var numerator: UInt64 = 1
     var denominator: UInt64 = 1

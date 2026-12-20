@@ -18,7 +18,7 @@ struct Options {
   let audible: Bool
   let liveURL: URL?
   let beforePauseDelay: Double
-  let minimumVideoHeight: Int?
+  let minimumOutputHeight: Int?
   let serviceID: UInt16?
   init() throws {
     var values: [String: String] = [:]
@@ -53,16 +53,16 @@ struct Options {
       throw NSError(domain: "PlaybackProbe", code: 2)
     }
     scenario = dvrScenario == nil ? values["--scenario"] ?? "playback" : "dvr"
-    if let text = values["--minimum-video-height"] {
-      guard ["minimum-video-height", "image-capture"].contains(scenario),
+    if let text = values["--minimum-output-height"] {
+      guard scenario == "image-capture",
         let value = Int(text), (1...2160).contains(value)
       else { throw NSError(domain: "PlaybackProbe", code: 2) }
-      minimumVideoHeight = value
+      minimumOutputHeight = value
     } else {
-      minimumVideoHeight = nil
+      minimumOutputHeight = nil
     }
     if let text = values["--service-id"] {
-      guard ["minimum-video-height", "image-capture"].contains(scenario), let value = UInt16(text),
+      guard scenario == "image-capture", let value = UInt16(text),
         value > 0
       else { throw NSError(domain: "PlaybackProbe", code: 2) }
       serviceID = value
@@ -84,8 +84,7 @@ struct Options {
     guard
       [
         "playback", "live-pause", "captions", "display-observation", "image-capture",
-        "broadcast-data", "broadcast-observation", "dvr", "minimum-video-height",
-        "commercial-skip",
+        "broadcast-data", "broadcast-observation", "dvr", "commercial-skip",
       ].contains(
         scenario)
     else {
@@ -321,7 +320,7 @@ func residentBytes() -> UInt64? {
   private func run() async {
     if [
       "captions", "display-observation", "image-capture", "broadcast-data",
-      "broadcast-observation", "dvr", "minimum-video-height", "commercial-skip",
+      "broadcast-observation", "dvr", "commercial-skip",
     ].contains(
       options.scenario)
     {

@@ -43,6 +43,38 @@ private final class PlaybackEventSubscribers: @unchecked Sendable {
   deinit { for subscriber in values.values { subscriber.finish() } }
 }
 
+// Each monitor task owns its waiter. Cancelling the task interrupts either wait.
+private final class PlaybackMonitorWaiter {
+  #if os(macOS)
+    private var timer: DispatchSourceTimer?
+    private lazy var ticks = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+
+    private func videoTimer() -> DispatchSourceTimer {
+      if let timer { return timer }
+      let timer = DispatchSource.makeTimerSource(
+        flags: .strict, queue: .global(qos: .userInitiated))
+      timer.setEventHandler { [continuation = ticks.continuation] in continuation.yield() }
+      timer.activate()
+      self.timer = timer
+      return timer
+    }
+
+    deinit { timer?.cancel() }
+  #endif
+
+  func wait(_ interval: PlaybackMonitorInterval) async throws {
+    #if os(macOS)
+      if interval.protectsVideoDeadline {
+        videoTimer().schedule(deadline: .now() + .milliseconds(interval.milliseconds))
+        var iterator = ticks.stream.makeAsyncIterator()
+        guard await iterator.next() != nil else { throw CancellationError() }
+        return
+      }
+    #endif
+    try await Task.sleep(for: .milliseconds(interval.milliseconds))
+  }
+}
+
 public actor PlaybackSession {
   #if DEBUG
     private var videoDiagnosticState = SessionVideoDiagnostics()
@@ -1057,11 +1089,7 @@ public actor PlaybackSession {
   private var pausedCaptionContent: FrozenCaptionContent?
   private var captions: CaptionTimeline?
   public private(set) var captionResolution = CaptionResolution.video
-  /// Minimum coded output height before normal presentation and PiP composition.
-  /// Configure while idle, before preparing an input. Nil preserves source dimensions.
-  public private(set) var minimumVideoHeight: Int?
   private var videoImageBudget: VideoImageBudget?
-  private var videoConfigurationOperations = 0
   public private(set) var videoFit = CaptionFit.fit
   nonisolated let captionDisplayRegistration = CaptionDisplayRegistration()
   private(set) var captionDisplayGeometry: CaptionDisplayGeometry?
@@ -1802,7 +1830,7 @@ public actor PlaybackSession {
   }
   /// About 0.27 s at 60 frames per second. Borrowed frames ahead, the retained history
   /// and jobs stay within the PiP budget's 32 owners; burned-in captions keep the
-  /// in-flight bound because each frame carries two full copies.
+  /// in-flight bound for the saved source and the composition destination.
   private var pipLeadFrames: Int { pictureInPictureCaptions == .off ? 16 : 0 }
   private var pipTransition: (id: UUID, enabled: Bool)?
   private var pipReady = true
@@ -2484,16 +2512,6 @@ public actor PlaybackSession {
     captionResolution = value
     requestCaptions(at: await output.currentTime)
   }
-  public func setMinimumVideoHeight(_ height: Int?) throws {
-    guard state == .idle, source == nil, run == nil, activeWorkers == 0,
-      videoConfigurationOperations == 0
-    else { throw PlaybackFailure.invalidState }
-    if let height, !(1...2160).contains(height) { throw PlaybackFailure.invalidValue }
-    if height != nil, videoImageBudget == nil {
-      videoImageBudget = try VideoImageBudget(limits: limits)
-    }
-    minimumVideoHeight = height
-  }
   /// How HLG video reaches the normal display while the screen of the view attached
   /// with `CaptionDisplayBinding` cannot show HDR (potential EDR headroom of 1).
   public private(set) var sdrDisplayMapping = SDRDisplayMapping.system
@@ -2894,8 +2912,6 @@ public actor PlaybackSession {
     async throws
     -> PlaybackCatalog
   {
-    videoConfigurationOperations += 1
-    defer { videoConfigurationOperations -= 1 }
     recordUserOperation()
     guard service.isValid else { throw PlaybackFailure.invalidValue }
     let prepared = try PreparedSource(
@@ -2912,8 +2928,6 @@ public actor PlaybackSession {
   )
     async throws -> PlaybackCatalog
   {
-    videoConfigurationOperations += 1
-    defer { videoConfigurationOperations -= 1 }
     recordUserOperation()
     guard service.isValid else { throw PlaybackFailure.invalidValue }
     let configuration = DVRConfiguration(buffers: buffering, resourceLimits: resourceLimits)
@@ -2961,8 +2975,6 @@ public actor PlaybackSession {
   public func prepare(_ input: LiveInputSession, service: PlaybackServiceSelector = .automatic)
     async throws -> PlaybackCatalog
   {
-    videoConfigurationOperations += 1
-    defer { videoConfigurationOperations -= 1 }
     recordUserOperation()
     guard service.isValid else { throw PlaybackFailure.invalidValue }
     return try await prepare(PreparedSource(sharedLive: input, service: service), service: service)
@@ -3206,8 +3218,6 @@ public actor PlaybackSession {
     return .precondition(.unavailable, operation: .entry, stage: .entryPrepare)
   }
   public func playDVR(_ dvr: DVRSession, at position: DVRPosition) async throws -> DVRSeekResult {
-    videoConfigurationOperations += 1
-    defer { videoConfigurationOperations -= 1 }
     recordUserOperation()
     if case .followingLive = dvrPlaybackMode { dvrPlaybackMode = .history }
     return try await playDVRImpl(dvr, at: position)
@@ -4211,7 +4221,7 @@ public actor PlaybackSession {
       commercialDetector?.beginRange()
     }
     configureCommercialNotifications()
-    current.configureVideoOutput(minimumHeight: minimumVideoHeight, budget: videoImageBudget)
+    current.configureVideoBudget(videoImageBudget)
     current.configureBroadcast(broadcastControl.begin(broadcastRequest))
     current.configureMMTApplication(mmtApplication?.reception)
     current.events.admission.accept(
@@ -4363,8 +4373,6 @@ public actor PlaybackSession {
     await applyRate()
   }
   public func stop() async {
-    videoConfigurationOperations += 1
-    defer { videoConfigurationOperations -= 1 }
     #if DEBUG
       finishVideoDiagnostics(.stopped)
     #endif
@@ -4836,11 +4844,12 @@ public actor PlaybackSession {
     }
     guard timer == nil else { return }
     let id = UUID()
-    let initial = monitorMilliseconds
+    let initial = monitorInterval
     let task = Task { [weak self] in
+      let waiter = PlaybackMonitorWaiter()
       var interval = initial
       while !Task.isCancelled {
-        do { try await Task.sleep(for: .milliseconds(interval)) } catch { break }
+        do { try await waiter.wait(interval) } catch { break }
         guard !Task.isCancelled, let next = await self?.monitorStep(id: id) else { break }
         interval = next
       }
@@ -4853,20 +4862,20 @@ public actor PlaybackSession {
     state == .playing && startup == .running && seeking == nil
       && !outputRecovering && !pipEnabled && pipTransition == nil && !holdingFrozen
   }
-  private var monitorMilliseconds: Int {
-    guard steadyPlayback else { return limits.monitorMilliseconds }
+  private var monitorInterval: PlaybackMonitorInterval {
+    guard steadyPlayback else { return .init(milliseconds: limits.monitorMilliseconds) }
     guard normalActivity == .active, pending.first(.video) != nil else {
-      return limits.steadyMonitorMilliseconds
+      return .init(milliseconds: limits.steadyMonitorMilliseconds)
     }
     return limits.steadyMonitorInterval(
       videoLead: CMTimeSubtract(videoSupply.submittedEnd, positionClock.cmTime),
       rate: playbackRate)
   }
 
-  private func monitorStep(id: UUID) async -> Int? {
+  private func monitorStep(id: UUID) async -> PlaybackMonitorInterval? {
     guard timer?.id == id, shouldMonitor else { return nil }
     _ = await pump()
-    return timer?.id == id && shouldMonitor ? monitorMilliseconds : nil
+    return timer?.id == id && shouldMonitor ? monitorInterval : nil
   }
 
   private func monitorFinished(id: UUID) {

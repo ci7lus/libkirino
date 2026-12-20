@@ -40,6 +40,11 @@ KirinoStatus kirino_apple_audio_copy_cost(CMSampleBufferRef, size_t *bytes);
  * samples become zero. Values above unity clip to the sample range. */
 KirinoStatus kirino_apple_audio_copy_with_gain(CMSampleBufferRef, float gain, size_t max_bytes,
                                                CMSampleBufferRef *, uint64_t *nonfinite_count);
+/* Metal composition target. Fill both planes before use. A resized target uses
+ * square pixels, a scaled clean aperture and centered chroma. */
+KirinoStatus kirino_apple_create_video_destination(CMSampleBufferRef, CMVideoDimensions,
+                                                   size_t max_bytes, CMSampleBufferRef *,
+                                                   size_t *bytes);
 /* Independent YUV storage, without decoder frame leases. */
 KirinoStatus kirino_apple_copy_video_sample(CMSampleBufferRef, KirinoVideoBudget *,
                                             size_t max_bytes, CMSampleBufferRef *, size_t *bytes);

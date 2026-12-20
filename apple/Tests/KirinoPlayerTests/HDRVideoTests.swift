@@ -8,18 +8,6 @@ import XCTest
 @testable import KirinoPlayer
 
 final class HDRVideoTests: XCTestCase, @unchecked Sendable {
-  func testScalerReturnsCapacityAfterGPUCompletion() throws {
-    let scaler = try TestVideoScaler(height: 12)
-    try autoreleasepool {
-      let source = try YUVReference.sample(depth: 10, full: false, matrix: 9)
-      let output = try XCTUnwrap(scaler.copy(source))
-      CVBufferRemoveAllAttachments(try XCTUnwrap(CMSampleBufferGetImageBuffer(output)))
-    }
-    XCTAssertEqual(scaler.liveImages, 0)
-    scaler.reset()
-    scaler.destroy()
-    XCTAssertEqual(scaler.usage.images, 0)
-  }
   func testConverterReturnsCapacityWithItsPoolAlive() async throws {
     let frame = try await FrameBridgeTests.frame("mpeg2-mono", kind: KIRINO_MEDIA_VIDEO)
     var raw: OpaquePointer?

@@ -33,24 +33,6 @@ void require(int result) {
     throw std::runtime_error("FFmpeg backend error " + std::to_string(result));
 }
 
-CFDictionaryRef signature(CVPixelBufferRef buffer) {
-  auto values = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
-                                          &kCFTypeDictionaryValueCallBacks);
-  if (!values)
-    throw std::bad_alloc();
-  for (auto key : {kCVImageBufferYCbCrMatrixKey, kCVImageBufferColorPrimariesKey,
-                   kCVImageBufferTransferFunctionKey, kCVImageBufferPixelAspectRatioKey,
-                   kCVImageBufferCleanApertureKey, kCVImageBufferChromaLocationTopFieldKey,
-                   kCVImageBufferChromaLocationBottomFieldKey}) {
-    auto value = CVBufferCopyAttachment(buffer, key, nullptr);
-    if (value) {
-      CFDictionarySetValue(values, key, value);
-      CFRelease(value);
-    }
-  }
-  return values;
-}
-
 KDStatus owned_buffer(AVFrame *frame, CVPixelBufferRef *output) {
   auto native = reinterpret_cast<CVPixelBufferRef>(frame->data[3]);
   auto surface = CVPixelBufferGetIOSurface(native);
@@ -210,7 +192,7 @@ class FFmpegBackend final : public Backend {
     require(avfilter_link(source, 0, filter, 0));
     require(avfilter_link(filter, 0, sink, 0));
     require(avfilter_graph_config(graph, nullptr));
-    format_signature = signature(input.buffer);
+    format_signature = copy_signature(input.buffer);
   }
 
 public:
@@ -240,7 +222,7 @@ public:
         CVPixelBufferGetHeight(input.buffer) != static_cast<size_t>(height) ||
         CVPixelBufferGetPixelFormatType(input.buffer) != pixel_format)
       return KD_UNSUPPORTED;
-    auto current_signature = signature(input.buffer);
+    auto current_signature = copy_signature(input.buffer);
     bool compatible = CFEqual(format_signature, current_signature);
     CFRelease(current_signature);
     if (!compatible)
@@ -324,11 +306,7 @@ public:
 };
 } // namespace
 
-std::unique_ptr<Backend> make_backend(const KDMethod &method) {
-  switch (method.algorithm) {
-  case KD_ALGORITHM_YADIF:
-    return std::make_unique<FFmpegBackend>(method.rate);
-  }
-  throw std::logic_error("unaccepted KD algorithm");
+std::unique_ptr<Backend> make_yadif(KDOutputRate rate) {
+  return std::make_unique<FFmpegBackend>(rate);
 }
 } // namespace kd

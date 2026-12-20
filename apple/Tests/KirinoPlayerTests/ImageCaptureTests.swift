@@ -10,11 +10,9 @@ import XCTest
 
 final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
   func testScaledCaptureKeepsOriginalMetadataAndUsesOutputCrop() throws {
-    let original = try videoScaleSample(
+    let sample = try videoScaleSample(
       width: 720, height: 480, sar: (4, 3),
       aperture: CGRect(x: 12, y: 4, width: 680, height: 460))
-    let scaler = try TestVideoScaler(height: 540)
-    let sample = try XCTUnwrap(scaler.copy(original))
     let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
     let source = PlaybackSourceID(value: 7)
     let identity = PresentationIdentity(
@@ -32,9 +30,9 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
           pixelBuffer: pixel, sample: sample, identity: identity,
           output: .normal, stamp: .init(revision: 1, uptimeNanoseconds: 10)),
         captions: caption, budget: PresentationBudget())
-      let captured = try ImageCapture.render(copy, request: .init())
-      XCTAssertEqual(captured.image.width, 1020)
-      XCTAssertEqual(captured.image.height, 518)
+      let captured = try ImageCapture.render(copy, request: .init(minimumOutputHeight: 540))
+      XCTAssertEqual(captured.image.width, 1064)
+      XCTAssertEqual(captured.image.height, 540)
       XCTAssertEqual(captured.metadata.sourceVideoMetadata.width, 720)
       XCTAssertEqual(captured.metadata.sourceVideoMetadata.height, 480)
       XCTAssertEqual(captured.metadata.sourceVideoMetadata.sarNumerator, 4)
@@ -44,19 +42,63 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
       XCTAssertEqual(captured.metadata.identity, identity)
     }
   }
-  func testCaptureOriginBelongsToSampleNotLatestCatalog() throws {
-    let scaler = try TestVideoScaler(height: 540)
-    let first = try XCTUnwrap(scaler.copy(videoScaleSample(width: 320, height: 180)))
-    let next = try XCTUnwrap(scaler.copy(videoScaleSample(width: 320, height: 240)))
-    var oldOrigin = KirinoAppleVideoSourceMetadata()
-    var newOrigin = KirinoAppleVideoSourceMetadata()
-    XCTAssertEqual(kirino_apple_video_source_metadata(first, &oldOrigin), KIRINO_OK)
-    XCTAssertEqual(kirino_apple_video_source_metadata(next, &newOrigin), KIRINO_OK)
-    XCTAssertEqual(oldOrigin.video.height, 180)
-    XCTAssertEqual(newOrigin.video.height, 240)
-    scaler.destroy()
-    XCTAssertEqual(kirino_apple_video_source_metadata(first, &oldOrigin), KIRINO_OK)
-    XCTAssertEqual(oldOrigin.video.height, 180)
+  func testEnlargedProfileCCaptionsMatchDirectFullSizeRendering() async throws {
+    let coordinator = CaptionCoordinator(apply: { _ in })
+    let request = ImageCaptureRequest(minimumOutputHeight: 1080)
+    func receipt(height: Int32) async throws -> AppliedCaptionSnapshot {
+      let width = height * 16 / 9
+      let result = try await CaptionInformationTests.result(
+        width: width, height: height, at: .init(value: 1500, timescale: 1000), fixture: "p5-oneseg")
+      return AppliedCaptionSnapshot(
+        scope: result.key.scope, sequence: 77, results: [result], position: result.position,
+        geometry: .init(
+          target: .init(pixelWidth: width, pixelHeight: height), presentation: .init()))
+    }
+    // The same solid YUV picture lets us compare every pixel against a native 1080p raster.
+    let full = try await source(width: 1920, height: 1080, captions: receipt(height: 1080))
+    let expected = try rgba(ImageCapture.render(full, request: .init()).image)
+    for height: Int32 in [180, 720] {
+      let applied = try await receipt(height: height)
+      let small = try source(width: 320, height: 180, captions: applied)
+      let raster = try await ImageCapture.redrawCaptions(
+        for: small, request: request, coordinator: coordinator)
+      let image = try ImageCapture.render(small, request: request, captionRaster: raster)
+      XCTAssertEqual(image.captions?.image?.size.height, CGFloat(height))
+      XCTAssertTrue(try rgba(image.image) == expected)
+      let stretched = try ImageCapture.render(
+        source(width: 320, height: 180, captions: applied), request: request)
+      XCTAssertFalse(try rgba(stretched.image) == expected)
+    }
+  }
+  func testOutputHeightIsOptionalValidatedAndNeverReducesTheImage() throws {
+    XCTAssertNil(ImageCaptureRequest().minimumOutputHeight)
+    for n in [0, -1, 2161, Int.max] {
+      XCTAssertThrowsError(try ImageCaptureRequest(minimumOutputHeight: n).validate()) {
+        XCTAssertEqual($0 as? ImageCaptureFailure, .invalidRequest)
+      }
+    }
+    for n in [1, 720, 2160] {
+      XCTAssertNoThrow(try ImageCaptureRequest(minimumOutputHeight: n).validate())
+    }
+    for (width, height, sar, minimum, expectedWidth, expectedHeight) in [
+      (320, 180, (1, 1), 720, 1280, 720), (320, 240, (1, 1), 720, 960, 720),
+      (720, 480, (32, 27), 720, 1280, 720), (1440, 1080, (4, 3), 720, 1920, 1080),
+      (320, 180, (1, 1), 361, 642, 361),
+    ] {
+      let image = try ImageCapture.render(
+        source(width: width, height: height, sar: sar),
+        request: .init(includeCaptions: false, minimumOutputHeight: minimum))
+      XCTAssertEqual(image.metadata.pixelWidth, expectedWidth)
+      XCTAssertEqual(image.metadata.pixelHeight, expectedHeight)
+      XCTAssertEqual(image.metadata.sourceVideoMetadata.height, Int32(height))
+    }
+    XCTAssertThrowsError(
+      try ImageCapture.render(
+        source(width: 320, height: 20),
+        request: .init(minimumOutputHeight: 720))
+    ) {
+      XCTAssertEqual($0 as? ImageCaptureFailure, .limit)
+    }
   }
   private func source(
     width: Int = 64, height: Int = 48, sar: (Int, Int) = (1, 1),
@@ -208,6 +250,8 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
 
     let request = ImageCaptureRequest(framePolicy: .displayedOnly)
     var displayCaptures: [CapturedImage] = []
+    var enlargedPixels: Data?
+    let enlargedRequest = ImageCaptureRequest(minimumOutputHeight: 720, framePolicy: .displayedOnly)
     for (index, size) in [CGSize(width: 80, height: 64), CGSize(width: 119, height: 44)]
       .enumerated()
     {
@@ -224,6 +268,16 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
       XCTAssertEqual(captured.captions?.caption.image?.size, size)
       XCTAssertEqual(captured.captions?.superimpose.image?.size, size)
       displayCaptures.append(captured)
+      let enlarged = try await session.captureImage(enlargedRequest)
+      XCTAssertEqual(enlarged.image.height, 720)
+      XCTAssertEqual(enlarged.captions?.caption.image?.size, size)
+      XCTAssertEqual(enlarged.captions?.superimpose.image?.size, size)
+      let pixels = try rgba(enlarged.image)
+      if let enlargedPixels {
+        XCTAssertTrue(
+          pixels == enlargedPixels, "Captures must be independent of the display raster")
+      }
+      enlargedPixels = pixels
     }
 
     let bare = try await session.captureImage(

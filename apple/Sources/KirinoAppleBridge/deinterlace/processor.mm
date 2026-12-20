@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "backend_internal.hpp"
+#include "planar.hpp"
 #include <atomic>
 #include <climits>
 #include <list>
@@ -78,6 +79,7 @@ bool known(const KDMethod &method) {
   bool algorithm = false, rate = false;
   switch (method.algorithm) {
   case KD_ALGORITHM_YADIF:
+  case KD_ALGORITHM_BWDIF:
     algorithm = true;
   }
   switch (method.rate) {
@@ -133,11 +135,12 @@ extern "C" KDStatus kd_send(KDProcessor *p, const KDFrame *input) {
     auto format = CVPixelBufferGetPixelFormatType(input->buffer);
     if (!width || !height || width > INT_MAX || height > INT_MAX || width % 2 || height % 2)
       return KD_UNSUPPORTED;
-    if (format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+    if (!(p->config.method.algorithm == KD_ALGORITHM_BWDIF && kd::planar(format)) &&
+        format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
         format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
       return KD_UNSUPPORTED;
     size_t outputs = p->backend->outputs(input->order);
-    size_t bytes = CVPixelBufferGetDataSize(input->buffer);
+    size_t bytes = kd::input_bytes(input->buffer);
     if (!bytes)
       return KD_UNSUPPORTED;
     if (outputs > p->config.max_pending_frames ||

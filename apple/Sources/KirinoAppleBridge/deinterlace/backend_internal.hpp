@@ -15,6 +15,11 @@ public:
   virtual KDStatus drain() = 0;
 };
 
+// Color and geometry values that must not change across the interpolation window.
+CFDictionaryRef copy_signature(CVPixelBufferRef);
+std::unique_ptr<Backend> make_yadif(KDOutputRate);
+std::unique_ptr<Backend> make_bwdif(KDOutputRate);
+
 /* Called only with a method kd_create accepted. */
 std::unique_ptr<Backend> make_backend(const KDMethod &);
 } // namespace kd

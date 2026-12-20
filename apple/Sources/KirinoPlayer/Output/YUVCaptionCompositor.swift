@@ -54,9 +54,11 @@ private final class YUVPipelines: @unchecked Sendable {
 
 private struct CaptionYUVParameters {
   let y, cb, cr, offsets: SIMD4<Float>
-  /// Chroma sample phase in luma pixels, and in w the caption transfer: 0 uses the sRGB
+  /// Chroma phase in luma pixels, a caption-present flag and the transfer: 0 uses the sRGB
   /// codes as they are, 1 re-encodes them for other primaries, 2 encodes them as HLG.
   let layout: SIMD4<Float>
+  /// Source luma dimensions (zero for a direct read) and source chroma phase.
+  let source: SIMD4<Float>
   /// Linear BT.709 to the video's primaries, one row each.
   let red, green, blue: SIMD4<Float>
 }
@@ -116,7 +118,7 @@ final class YUVCaptionCompositor: @unchecked Sendable {
 
   func compose(
     sample: CMSampleBuffer, identity: PresentationIdentity,
-    captions: AppliedCaptionSnapshot
+    captions: AppliedCaptionSnapshot, target: CaptionTarget? = nil
   ) async throws -> CompositedVideo {
     if Task.isCancelled { throw YUVCompositionFailure.cancelled }
     guard let source = CMSampleBufferGetImageBuffer(sample),
@@ -124,35 +126,40 @@ final class YUVCaptionCompositor: @unchecked Sendable {
     else {
       throw YUVCompositionFailure.unsupportedPixelFormat
     }
-    let width = CVPixelBufferGetWidth(source)
-    let height = CVPixelBufferGetHeight(source)
-    guard width > 0, height > 0, PiPVideoBranch.supports(source) else {
+    let nativeWidth = CVPixelBufferGetWidth(source)
+    let nativeHeight = CVPixelBufferGetHeight(source)
+    guard nativeWidth > 0, nativeHeight > 0, PiPVideoBranch.supports(source) else {
       throw YUVCompositionFailure.unsupportedPixelFormat
     }
-    // Without a caption the output is the input picture: share its buffer in a sample of
-    // its own instead of copying a full frame.
-    if captions.image == nil {
+    // Only low-resolution burn-in changes the coded buffer. In particular, an
+    // anamorphic HD video keeps its SAR even when the caption canvas is wider.
+    let enlarged = target.flatMap { Int($0.pixelHeight) > nativeHeight ? $0 : nil }
+    if captions.image == nil, enlarged == nil {
       return CompositedVideo(
         sample: try Self.share(sample, pixel: source), identity: identity,
         captions: captions, gpuSeconds: nil, textures: [])
     }
-    let rowBytes = ((width * 4 + 255) / 256) * 256
+    let width = enlarged.map { Int($0.pixelWidth) } ?? nativeWidth
+    let height = enlarged.map { Int($0.pixelHeight) } ?? nativeHeight
+    guard (1...PiPVideoBranch.maximumWidth).contains(width),
+      (1...PiPVideoBranch.maximumHeight).contains(height)
+    else {
+      throw YUVCompositionFailure.resourceLimit
+    }
+    let image = captions.image
+    let rowBytes = image == nil ? 256 : ((width * 4 + 255) / 256) * 256
     let allocationBytes =
-      ((rowBytes * height + MemoryLayout<CaptionYUVParameters>.stride + 16383) / 16384)
+      ((rowBytes * (image == nil ? 1 : height) + MemoryLayout<CaptionYUVParameters>.stride + 16383)
+        / 16384)
       * 16384
-    var gpuLease: PresentationLease?
-    if captions.image != nil {
-      do { gpuLease = try gpuBudget.reserve(bytes: allocationBytes) } catch {
-        throw YUVCompositionFailure.resourceLimit
-      }
+    let gpuLease: PresentationLease
+    do { gpuLease = try gpuBudget.reserve(bytes: allocationBytes) } catch {
+      throw YUVCompositionFailure.resourceLimit
     }
-    let destination = try autoreleasepool { try copy(sample, source: source) }
-    guard let image = captions.image, let gpuLease else {
-      return CompositedVideo(
-        sample: destination, identity: identity, captions: captions, gpuSeconds: nil,
-        textures: [])
+    let parameters = try Self.parameters(source, scaled: enlarged != nil, hasCaption: image != nil)
+    let destination = try autoreleasepool {
+      try makeDestination(sample, source: source, width: width, height: height)
     }
-    let parameters = try Self.parameters(source)
     let (command, resources) = try autoreleasepool {
       try encode(
         source: sample, destination: destination, image: image,
@@ -198,7 +205,9 @@ final class YUVCaptionCompositor: @unchecked Sendable {
       gpuSeconds: elapsed, textures: textureDescriptions)
   }
 
-  private static func parameters(_ pixel: CVPixelBuffer) throws -> CaptionYUVParameters {
+  private static func parameters(_ pixel: CVPixelBuffer, scaled: Bool, hasCaption: Bool) throws
+    -> CaptionYUVParameters
+  {
     let format = CVPixelBufferGetPixelFormatType(pixel)
     let ten =
       format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
@@ -209,14 +218,6 @@ final class YUVCaptionCompositor: @unchecked Sendable {
     guard ten || full || format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange else {
       throw YUVCompositionFailure.unsupportedPixelFormat
     }
-    guard let color = try? ImageVideoMetadata.resolveColor(pixel) else {
-      throw YUVCompositionFailure.unsupportedColorMetadata
-    }
-    var coefficients = KirinoVideoYCbCrCoefficients()
-    guard
-      kirino_video_ycbcr_coefficients(
-        color.matrix, color.range, ten ? 10 : 8, &coefficients) == KIRINO_OK
-    else { throw YUVCompositionFailure.unsupportedColorMetadata }
     let top =
       CVBufferCopyAttachment(pixel, kCVImageBufferChromaLocationTopFieldKey, nil) as? String
     let bottom =
@@ -234,6 +235,26 @@ final class YUVCaptionCompositor: @unchecked Sendable {
     guard let phase = phases[location as CFString],
       bottom == nil || bottom == location
     else { throw YUVCompositionFailure.unsupportedColorMetadata }
+    let source: SIMD4<Float> =
+      scaled
+      ? SIMD4(
+        Float(CVPixelBufferGetWidth(pixel)), Float(CVPixelBufferGetHeight(pixel)), phase.x, phase.y)
+      : .zero
+    let packing: Float = ten ? 65535 / 64 : 255
+    guard hasCaption else {
+      // Interpolation operates directly on YUV codes, even with unknown color tags.
+      return CaptionYUVParameters(
+        y: .zero, cb: .zero, cr: .zero, offsets: [0, 0, packing, ten ? 1023 : 255],
+        layout: .zero, source: source, red: .zero, green: .zero, blue: .zero)
+    }
+    guard let color = try? ImageVideoMetadata.resolveColor(pixel) else {
+      throw YUVCompositionFailure.unsupportedColorMetadata
+    }
+    var coefficients = KirinoVideoYCbCrCoefficients()
+    guard
+      kirino_video_ycbcr_coefficients(
+        color.matrix, color.range, ten ? 10 : 8, &coefficients) == KIRINO_OK
+    else { throw YUVCompositionFailure.unsupportedColorMetadata }
     let pq = color.transfer == 16
     let hlg = color.transfer == 18
     let wide = color.primaries == 9
@@ -248,8 +269,11 @@ final class YUVCaptionCompositor: @unchecked Sendable {
       cr: SIMD4(matrix.row2.x, matrix.row2.y, matrix.row2.z, 0),
       offsets: SIMD4(
         coefficients.y_offset, coefficients.chroma_center,
-        ten ? 65535 / 64 : 255, coefficients.code_max),
-      layout: SIMD4(phase.x, phase.y, 0, pq ? 3 : hlg ? 2 : wide ? 1 : 0),
+        packing, coefficients.code_max),
+      layout: SIMD4(
+        scaled ? 0.5 : phase.x, scaled ? 0.5 : phase.y, 1,
+        pq ? 3 : hlg ? 2 : wide ? 1 : 0),
+      source: source,
       red: [gamut.row0.x, gamut.row0.y, gamut.row0.z, 0],
       green: [gamut.row1.x, gamut.row1.y, gamut.row1.z, 0],
       blue: [gamut.row2.x, gamut.row2.y, gamut.row2.z, 0])
@@ -279,41 +303,33 @@ final class YUVCaptionCompositor: @unchecked Sendable {
     return result
   }
 
-  private func copy(_ sample: CMSampleBuffer, source: CVPixelBuffer) throws -> CMSampleBuffer {
-    let estimate = videoSampleCopyEstimate(source)
+  private func makeDestination(
+    _ sample: CMSampleBuffer, source: CVPixelBuffer,
+    width: Int, height: Int
+  ) throws -> CMSampleBuffer {
+    let dimensions = CMVideoDimensions(width: Int32(width), height: Int32(height))
+    let estimate = videoSampleCopyEstimate(source, destination: dimensions)
     let lease: PresentationLease
     do { lease = try outputBudget.reserve(bytes: estimate) } catch {
       throw YUVCompositionFailure.resourceLimit
     }
     var raw: Unmanaged<CMSampleBuffer>?
     var bytes = 0
-    let status = kirino_apple_copy_video_sample(sample, nil, estimate, &raw, &bytes)
-    guard status == KIRINO_OK, let copied = raw?.takeRetainedValue(),
-      let pixel = CMSampleBufferGetImageBuffer(copied),
-      let description = CMSampleBufferGetFormatDescription(copied)
+    let status = kirino_apple_create_video_destination(
+      sample, dimensions, estimate, &raw, &bytes)
+    guard status == KIRINO_OK, let result = raw?.takeRetainedValue(),
+      let pixel = CMSampleBufferGetImageBuffer(result)
     else {
-      throw status == KIRINO_LIMIT
+      throw status == KIRINO_LIMIT || status == KIRINO_AGAIN || status == KIRINO_NO_MEMORY
         ? YUVCompositionFailure.resourceLimit : .unsupportedPixelFormat
     }
     do { try lease.adjust(to: bytes) } catch { throw YUVCompositionFailure.resourceLimit }
     CVBufferSetAttachment(pixel, PresentationLease.attachmentKey, lease, .shouldNotPropagate)
-    var timing = CMSampleTimingInfo(
-      duration: CMSampleBufferGetDuration(sample),
-      presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sample),
-      decodeTimeStamp: CMSampleBufferGetDecodeTimeStamp(sample))
-    var result: CMSampleBuffer?
-    guard
-      CMSampleBufferCreateReadyWithImageBuffer(
-        allocator: nil, imageBuffer: pixel,
-        formatDescription: description, sampleTiming: &timing, sampleBufferOut: &result)
-        == noErr,
-      let result
-    else { throw YUVCompositionFailure.gpuFailure }
     return result
   }
 
   private func encode(
-    source: CMSampleBuffer, destination: CMSampleBuffer, image: CaptionImage,
+    source: CMSampleBuffer, destination: CMSampleBuffer, image: CaptionImage?,
     parameters: CaptionYUVParameters, rowBytes: Int, allocationBytes: Int,
     reservation: PresentationLease
   ) throws
@@ -324,35 +340,40 @@ final class YUVCaptionCompositor: @unchecked Sendable {
     else {
       throw YUVCompositionFailure.unsupportedPixelFormat
     }
-    let width = CVPixelBufferGetWidth(input)
-    let height = CVPixelBufferGetHeight(input)
+    // Keep a one-texel binding during caption gaps. The scale-only path never
+    // reads the overlay or builds a full-size transparent RGBA surface.
+    let width = image == nil ? 1 : CVPixelBufferGetWidth(output)
+    let height = image == nil ? 1 : CVPixelBufferGetHeight(output)
     guard
       let buffer = pipelines.device.makeBuffer(
-        length: allocationBytes, options: .storageModeShared),
-      let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-      let context = CGContext(
-        data: buffer.contents(), width: width, height: height, bitsPerComponent: 8,
-        bytesPerRow: rowBytes, space: colorSpace,
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-          | CGBitmapInfo.byteOrder32Big.rawValue),
-      image.size.width > 0, image.size.height > 0
+        length: allocationBytes, options: .storageModeShared)
     else { throw YUVCompositionFailure.gpuFailure }
     do { try reservation.adjust(to: buffer.allocatedSize) } catch {
       throw YUVCompositionFailure.resourceLimit
     }
-    memset(buffer.contents(), 0, buffer.length)
-    context.scaleBy(
-      x: CGFloat(width) / image.size.width, y: CGFloat(height) / image.size.height)
-    context.interpolationQuality = .none
-    for region in image.regions {
-      context.draw(
-        region.image,
-        in: CGRect(
-          x: region.rect.minX,
-          y: image.size.height - region.rect.maxY,
-          width: region.rect.width, height: region.rect.height))
+    if let image {
+      guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+        let context = CGContext(
+          data: buffer.contents(), width: width, height: height, bitsPerComponent: 8,
+          bytesPerRow: rowBytes, space: colorSpace,
+          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            | CGBitmapInfo.byteOrder32Big.rawValue),
+        image.size.width > 0, image.size.height > 0
+      else { throw YUVCompositionFailure.gpuFailure }
+      memset(buffer.contents(), 0, rowBytes * height)
+      context.scaleBy(
+        x: CGFloat(width) / image.size.width, y: CGFloat(height) / image.size.height)
+      context.interpolationQuality = .none
+      for region in image.regions {
+        context.draw(
+          region.image,
+          in: CGRect(
+            x: region.rect.minX,
+            y: image.size.height - region.rect.maxY,
+            width: region.rect.width, height: region.rect.height))
+      }
+      context.flush()
     }
-    context.flush()
     var parameters = parameters
     withUnsafeBytes(of: &parameters) { bytes in
       buffer.contents().advanced(by: rowBytes * height).copyMemory(

@@ -8,6 +8,7 @@ struct CaptionYUVParameters {
     float4 cr;
     float4 offsets;
     float4 layout;
+    float4 source;
     float4 red;
     float4 green;
     float4 blue;
@@ -57,14 +58,34 @@ static float4 caption_signal(float4 caption, constant CaptionYUVParameters &p) {
     return float4(signal * caption.a, caption.a);
 }
 
-kernel void caption_luma(texture2d<float, access::read> source [[texture(0)]],
+// Read the original video directly into the output grid. For resized 4:2:0
+// the output chroma is centered; the source may have a different phase.
+static float4 video_sample(texture2d<float, access::sample> source,
+                           uint2 pos, float2 outputSize, bool chroma,
+                           constant CaptionYUVParameters &p) {
+    if (p.source.x == 0) return source.read(pos);
+    constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 index;
+    if (chroma) {
+        float2 luma = (float2(pos) * 2.0f + 1.0f) * p.source.xy / outputSize - 0.5f;
+        index = (luma - p.source.zw) / 2.0f;
+    } else {
+        index = (float2(pos) + 0.5f) * p.source.xy / outputSize - 0.5f;
+    }
+    float2 uv = (index + 0.5f) / float2(source.get_width(), source.get_height());
+    float4 code = clamp(round(source.sample(linearSampler, uv) * p.offsets.z), 0.0f, p.offsets.w);
+    return code / p.offsets.z;
+}
+
+kernel void caption_luma(texture2d<float, access::sample> source [[texture(0)]],
                          texture2d<float, access::read> overlay [[texture(1)]],
                          texture2d<float, access::write> destination [[texture(2)]],
                          constant CaptionYUVParameters &p [[buffer(0)]],
                          uint2 position [[thread_position_in_grid]]) {
     if (position.x >= destination.get_width() || position.y >= destination.get_height()) return;
-    float4 caption = caption_signal(overlay.read(position), p);
-    float original = source.read(position).r;
+    float2 size = float2(destination.get_width(), destination.get_height());
+    float original = video_sample(source, position, size, false, p).r;
+    float4 caption = p.layout.z == 0 ? float4(0) : caption_signal(overlay.read(position), p);
     if (caption.a == 0) {
         destination.write(float4(original), position);
         return;
@@ -83,12 +104,18 @@ static float chroma_tap(float phase, int offset) {
     return distance == 0 ? 0.5f : distance == 1 ? 0.25f : 0.0f;
 }
 
-kernel void caption_chroma(texture2d<float, access::read> source [[texture(0)]],
+kernel void caption_chroma(texture2d<float, access::sample> source [[texture(0)]],
                            texture2d<float, access::read> overlay [[texture(1)]],
                            texture2d<float, access::write> destination [[texture(2)]],
                            constant CaptionYUVParameters &p [[buffer(0)]],
                            uint2 position [[thread_position_in_grid]]) {
     if (position.x >= destination.get_width() || position.y >= destination.get_height()) return;
+    float2 size = 2.0f * float2(destination.get_width(), destination.get_height());
+    float2 original = video_sample(source, position, size, true, p).rg;
+    if (p.layout.z == 0) {
+        destination.write(float4(original, 0, 0), position);
+        return;
+    }
     const int2 last = int2(overlay.get_width(), overlay.get_height()) - 1;
     float4 caption = 0;
     for (int y = -1; y <= 2; ++y) {
@@ -101,7 +128,6 @@ kernel void caption_chroma(texture2d<float, access::read> source [[texture(0)]],
             caption += caption_signal(overlay.read(uint2(pixel)), p) * horizontal * vertical;
         }
     }
-    float2 original = source.read(position).rg;
     if (caption.a == 0) {
         destination.write(float4(original, 0, 0), position);
         return;

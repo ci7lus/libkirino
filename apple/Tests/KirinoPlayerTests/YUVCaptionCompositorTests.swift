@@ -9,7 +9,7 @@ import XCTest
 @testable import KirinoPlayer
 
 final class YUVCaptionCompositorTests: XCTestCase, @unchecked Sendable {
-  func testScaledProfileCRasterBurnsIntoScaledPiP() async throws {
+  func testProfileCBurnInReadsNativePixelsAndWritesLargerDestination() async throws {
     let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-oneseg")
     let track = try XCTUnwrap(catalog.tracks.first { $0.kind == .caption })
     let document = try XCTUnwrap(
@@ -20,22 +20,55 @@ final class YUVCaptionCompositorTests: XCTestCase, @unchecked Sendable {
     request.width = 960
     request.height = 540
     let image = try await document.render(request: request, fonts: .init())
-    let scaler = try TestVideoScaler(height: 540)
-    let sample = try XCTUnwrap(scaler.copy(videoScaleSample()))
+    let sample = try videoScaleSample()
     let compositor = try await YUVCaptionCompositor.make()
     let result = try await compositor.compose(
-      sample: sample, identity: identity, captions: captions(image))
+      sample: sample, identity: identity, captions: captions(image),
+      target: .init(pixelWidth: request.width, pixelHeight: request.height))
     let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(result.sample))
     XCTAssertEqual(CVPixelBufferGetWidth(pixel), 960)
     XCTAssertEqual(CVPixelBufferGetHeight(pixel), 540)
     XCTAssertEqual(image.size, CGSize(width: 960, height: 540))
+    let plain = try await compositor.compose(
+      sample: sample, identity: identity,
+      captions: captions(nil), target: .init(pixelWidth: request.width, pixelHeight: request.height)
+    )
     XCTAssertNotEqual(
       try YUVReference.codes(result.sample, plane: 0, depth: 8),
-      try YUVReference.codes(sample, plane: 0, depth: 8))
-    var origin = KirinoAppleVideoSourceMetadata()
-    XCTAssertEqual(kirino_apple_video_source_metadata(result.sample, &origin), KIRINO_OK)
-    XCTAssertEqual(origin.video.height, 180)
+      try YUVReference.codes(plain.sample, plane: 0, depth: 8))
+    XCTAssertEqual(result.textures.first { $0.purpose == "sourceY" }?.width, 320)
+    XCTAssertEqual(result.textures.first { $0.purpose == "destinationY" }?.width, 960)
+    XCTAssertEqual(result.textures.first { $0.purpose == "captionRGBA" }?.height, 540)
+    XCTAssertEqual(plain.textures.first { $0.purpose == "captionRGBA" }?.width, 1)
+    XCTAssertEqual(CMSampleBufferGetImageBuffer(sample).map(CVPixelBufferGetHeight), 180)
     XCTAssertEqual(result.identity, identity)
+  }
+  func testScaledPiPPreservesOffsetApertureAndUsesCenteredChroma() async throws {
+    let sample = try videoScaleSample(
+      width: 720, height: 480, sar: (4, 3),
+      aperture: CGRect(x: 12, y: 4, width: 680, height: 460))
+    let compositor = try await YUVCaptionCompositor.make()
+    let scaled = try await compositor.compose(
+      sample: sample, identity: identity, captions: captions(nil),
+      target: .init(pixelWidth: 1440, pixelHeight: 720))
+    let description = try XCTUnwrap(CMSampleBufferGetFormatDescription(scaled.sample))
+    XCTAssertEqual(
+      CMVideoFormatDescriptionGetCleanAperture(description, originIsAtTopLeft: true),
+      CGRect(x: 24, y: 6, width: 1360, height: 690))
+    let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(scaled.sample))
+    let (_, numerator, denominator) = try ImageVideoMetadata.read(pixel)
+    XCTAssertEqual(numerator, denominator)
+    for key in [
+      kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocationBottomFieldKey,
+    ] {
+      XCTAssertEqual(
+        CVBufferCopyAttachment(pixel, key, nil) as? String,
+        kCVImageBufferChromaLocation_Center as String)
+    }
+    let original = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+    XCTAssertEqual(
+      CVBufferCopyAttachment(original, kCVImageBufferChromaLocationTopFieldKey, nil) as? String,
+      kCVImageBufferChromaLocation_Left as String)
   }
   private var identity: PresentationIdentity {
     let source = PlaybackSourceID(value: 7)
@@ -288,6 +321,12 @@ final class YUVCaptionCompositorTests: XCTestCase, @unchecked Sendable {
     let result = try await compositor.compose(
       sample: sample, identity: identity, captions: empty)
     XCTAssertNil(result.gpuSeconds)
+    CVBufferSetAttachment(
+      pixel, kCVImageBufferYCbCrMatrixKey, "Unknown" as CFString, .shouldPropagate)
+    let scaled = try await compositor.compose(
+      sample: sample, identity: identity, captions: empty,
+      target: .init(pixelWidth: 16, pixelHeight: 12))
+    XCTAssertEqual(scaled.textures.last?.width, 1)
     for plane in 0..<2 {
       XCTAssertEqual(
         try YUVReference.codes(result.sample, plane: plane, depth: 8),

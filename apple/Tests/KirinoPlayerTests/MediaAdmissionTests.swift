@@ -22,7 +22,8 @@ final class MediaAdmissionTests: XCTestCase {
     let limits = PlaybackLimits(connectionTimeout: .seconds(1))
     func interval(_ milliseconds: Int64, rate: Double = 1) -> Int {
       limits.steadyMonitorInterval(
-        videoLead: CMTime(value: milliseconds, timescale: 1000), rate: rate)
+        videoLead: CMTime(value: milliseconds, timescale: 1000), rate: rate
+      ).milliseconds
     }
     XCTAssertEqual(interval(40), limits.monitorMilliseconds)
     XCTAssertEqual(interval(100), limits.steadyMonitorMilliseconds)
@@ -30,7 +31,21 @@ final class MediaAdmissionTests: XCTestCase {
     XCTAssertEqual(interval(-10), limits.monitorMilliseconds)
     XCTAssertEqual(interval(40, rate: 0), limits.steadyMonitorMilliseconds)
     XCTAssertEqual(
-      limits.steadyMonitorInterval(videoLead: .invalid, rate: 1), limits.steadyMonitorMilliseconds)
+      limits.steadyMonitorInterval(videoLead: .invalid, rate: 1).milliseconds,
+      limits.steadyMonitorMilliseconds)
+  }
+
+  func testSteadyMonitorProtectsTheLastLongWaitBeforeVideoRunsLow() {
+    let limits = PlaybackLimits()
+    // With 82 ms queued, a 33 ms wait coalesced for another two periods loses the next field.
+    let lead = CMTime(value: 82, timescale: 1000)
+    let interval = limits.steadyMonitorInterval(videoLead: lead, rate: 1)
+    XCTAssertEqual(interval.milliseconds, limits.steadyMonitorMilliseconds)
+    XCTAssertTrue(interval.protectsVideoDeadline)
+    XCTAssertTrue(limits.steadyMonitorInterval(videoLead: lead, rate: 2).protectsVideoDeadline)
+    XCTAssertFalse(limits.steadyMonitorInterval(videoLead: lead, rate: 0.5).protectsVideoDeadline)
+    XCTAssertFalse(limits.steadyMonitorInterval(videoLead: lead, rate: 0).protectsVideoDeadline)
+    XCTAssertFalse(limits.steadyMonitorInterval(videoLead: .invalid, rate: 1).protectsVideoDeadline)
   }
 
   func testVideoDemandRefillsInBatchesBetweenWatermarks() throws {

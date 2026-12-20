@@ -219,7 +219,12 @@ public enum PlaybackEvent: Sendable, Equatable {
 }
 /// How interlaced video becomes progressive output. Progressive video is unaffected.
 public struct DeinterlaceMode: Sendable, Hashable {
-  public enum Algorithm: Sendable, Hashable, CaseIterable { case yadif }
+  public enum Algorithm: Sendable, Hashable, CaseIterable {
+    /// VideoToolbox YADIF. This is the default.
+    case yadif
+    /// Motion-adaptive BWDIF for 8-bit SDR video on Metal.
+    case bwdif
+  }
   /// `perField` outputs one picture per field, 59.94 Hz from 1080i. `perFrame` outputs
   /// one picture per frame, built from its first field, 29.97 Hz from 1080i. It runs the
   /// deinterlacer and presents half as many pictures. Each output covers its own
@@ -227,21 +232,29 @@ public struct DeinterlaceMode: Sendable, Hashable {
   public enum Output: Sendable, Hashable, CaseIterable { case perField, perFrame }
   public let algorithm: Algorithm
   public let output: Output
-  public init(_ algorithm: Algorithm = .yadif, output: Output = .perField) {
+  /// Restore 24000/1001 progressive pictures per second only during stable
+  /// 3:2 pulldown. Otherwise use the selected algorithm and output rate.
+  public let inverseTelecine: Bool
+  public init(
+    _ algorithm: Algorithm = .yadif, output: Output = .perField, inverseTelecine: Bool = false
+  ) {
     self.algorithm = algorithm
     self.output = output
+    self.inverseTelecine = inverseTelecine
   }
   var native: KirinoAppleDeinterlace {
     let algorithm =
       switch algorithm {
       case .yadif: KIRINO_APPLE_DEINTERLACE_YADIF
+      case .bwdif: KIRINO_APPLE_DEINTERLACE_BWDIF
       }
     let output =
       switch output {
       case .perField: KIRINO_APPLE_DEINTERLACE_PER_FIELD
       case .perFrame: KIRINO_APPLE_DEINTERLACE_PER_FRAME
       }
-    return KirinoAppleDeinterlace(algorithm: algorithm, output: output)
+    return KirinoAppleDeinterlace(
+      algorithm: algorithm, output: output, inverse_telecine: inverseTelecine)
   }
 }
 

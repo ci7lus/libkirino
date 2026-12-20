@@ -4,7 +4,6 @@
 #include "KirinoCaptions.h"
 #include "KirinoFrameBridge.h"
 #include "KirinoInputBridge.h"
-#include "KirinoVideoScaler.h"
 #include "kirino/commercial.h"
 #include "kirino/mmt_application_presentation.h"
 #ifdef __cplusplus
@@ -50,7 +49,10 @@ typedef struct {
   uint64_t track_revision;
 } KirinoAppleSeekStart;
 
-typedef enum { KIRINO_APPLE_DEINTERLACE_YADIF } KirinoAppleDeinterlaceAlgorithm;
+typedef enum {
+  KIRINO_APPLE_DEINTERLACE_YADIF,
+  KIRINO_APPLE_DEINTERLACE_BWDIF
+} KirinoAppleDeinterlaceAlgorithm;
 
 typedef enum {
   KIRINO_APPLE_DEINTERLACE_PER_FIELD,
@@ -62,6 +64,8 @@ typedef enum {
 typedef struct {
   KirinoAppleDeinterlaceAlgorithm algorithm;
   KirinoAppleDeinterlaceOutput output;
+  /* Recover 24000/1001 film only on a stable 3:2 cadence. Off by default. */
+  bool inverse_telecine;
 } KirinoAppleDeinterlace;
 
 typedef struct {
@@ -88,7 +92,6 @@ typedef struct {
   KirinoAppleDeinterlace deinterlace;
   size_t max_video_packet_bytes, max_audio_packet_bytes, max_packet_count;
   KirinoCaptionBudget *caption_budget; /* Borrowed at open; worker retains. */
-  uint32_t minimum_video_height;       /* Zero preserves decoded output dimensions. */
   KirinoVideoBudget *video_budget; /* Borrowed at open; one scope retained across worker output. */
   /* Borrowed; must outlive the worker. Fed the decoded audio of an MPEG-2 TS
    * source. An MMT source never feeds it. */
@@ -128,7 +131,8 @@ typedef struct {
   size_t byte_count;
   /* Worker-scoped video identity, stable through offer retries. Audio is zero.
    * Output index is 0 for a picture that was not deinterlaced, otherwise its
-   * 1-based output within the decoded frame: 1 and 2 per field, 1 per frame. */
+   * 1-based output within the decoded frame: 1 and 2 per field, 1 per frame.
+   * A restored film picture has index 0 and identifies the first input used. */
   uint64_t video_sample_serial, video_frame_serial;
   uint8_t video_output_index;
   KirinoSourcePosition source_position;

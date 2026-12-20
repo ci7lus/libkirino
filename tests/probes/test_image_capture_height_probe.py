@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
-class MinimumVideoHeightProbeTests(unittest.TestCase):
+class ImageCaptureHeightProbeTests(unittest.TestCase):
     def invoke(self, *extra):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -16,17 +16,17 @@ class MinimumVideoHeightProbeTests(unittest.TestCase):
                 sys.executable, ROOT / 'scripts/apple_consumer.py', 'build',
                 '--destination', 'macos-arm64', '--package', directory / 'absent',
                 '--fixture', directory / 'input.ts', '--playback-seconds', '1',
-                '--playback-scenario', 'minimum-video-height', *extra,
+                '--playback-scenario', 'image-capture', *extra,
             ], cwd=ROOT, capture_output=True, text=True)
 
     def test_valid_minimum_height_reaches_package_validation(self):
-        result = self.invoke('--minimum-video-height', '540', '--service-id', '1')
+        result = self.invoke('--minimum-output-height', '540', '--service-id', '1')
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn('SBOM.spdx.jsonld', result.stdout + result.stderr)
 
     def test_out_of_range_height_is_rejected_before_build(self):
         for height in ['0', '-1', '2161']:
-            result = self.invoke('--minimum-video-height', height)
+            result = self.invoke('--minimum-output-height', height)
             self.assertEqual(result.returncode, 2)
             self.assertNotIn('SBOM.spdx.jsonld', result.stdout + result.stderr)
 

@@ -5,13 +5,13 @@
 #include <iostream>
 using Processor = std::unique_ptr<KDProcessor, decltype(&kd_destroy)>;
 
-static Processor create() {
+static Processor create(const KDConfig &config) {
   KDProcessor *p = nullptr;
-  CHECK_EQ(kd_create(nullptr, &p), KD_OK);
+  CHECK_EQ(kd_create(&config, &p), KD_OK);
   return {p, kd_destroy};
 }
 
-static void metadata(bool unknown = false) {
+static void metadata(const KDConfig &config, bool unknown = false) {
   auto f = make_frame(64, 48, CMTimeMake(0, 30000), CMTimeMake(1001, 30000), KD_TOP_FIRST);
   if (unknown)
     CVBufferRemoveAllAttachments(f.buffer);
@@ -50,15 +50,15 @@ static void metadata(bool unknown = false) {
     CVBufferSetAttachment(f.buffer, kCVImageBufferChromaLocationBottomFieldKey,
                           kCVImageBufferChromaLocation_Left, kCVAttachmentMode_ShouldPropagate);
   }
-  auto outputs = collect({f});
+  auto outputs = collect({f}, &config);
   CHECK_EQ(outputs.size(), 2);
   for (auto &o : outputs)
     CHECK(same_color_and_geometry(f.buffer, kd_output_view(o.get())->buffer));
   CFRelease(f.buffer);
 }
 
-static void format_change_reset() {
-  auto p = create();
+static void format_change_reset(const KDConfig &config) {
+  auto p = create(config);
   auto a = make_frame(64, 48, CMTimeMake(0, 30000), CMTimeMake(1001, 30000), KD_TOP_FIRST);
   auto b = make_frame(80, 60, CMTimeMake(1001, 30000), CMTimeMake(1001, 30000), KD_TOP_FIRST);
   CHECK_EQ(kd_send(p.get(), &a), KD_OK);
@@ -78,8 +78,8 @@ static void format_change_reset() {
   }
 }
 
-static void metadata_change_requires_reset() {
-  auto p = create();
+static void metadata_change_requires_reset(const KDConfig &config) {
+  auto p = create(config);
   auto a = make_frame(64, 48, CMTimeMake(0, 30000), CMTimeMake(1001, 30000), KD_TOP_FIRST);
   auto b = make_frame(64, 48, CMTimeMake(1001, 30000), CMTimeMake(1001, 30000), KD_TOP_FIRST);
   CVBufferSetAttachment(b.buffer, kCVImageBufferYCbCrMatrixKey,
@@ -90,21 +90,21 @@ static void metadata_change_requires_reset() {
   CFRelease(b.buffer);
 }
 
-static void unknown_duration() {
-  auto p = create();
+static void unknown_duration(const KDConfig &config) {
+  auto p = create(config);
   auto a = make_frame(64, 48, CMTimeMake(0, 30000), kCMTimeInvalid, KD_TOP_FIRST);
   CHECK_EQ(kd_send(p.get(), &a), KD_INVALID);
   CFRelease(a.buffer);
 }
 
-static void progressive_does_not_mutate_input() {
+static void progressive_does_not_mutate_input(const KDConfig &config) {
   auto f = make_frame(64, 48, CMTimeMake(0, 30000), CMTimeMake(1001, 30000), KD_PROGRESSIVE);
   int one = 1;
   auto count = CFNumberCreate(nullptr, kCFNumberIntType, &one);
   CVBufferSetAttachment(f.buffer, kCVImageBufferFieldCountKey, count,
                         kCVAttachmentMode_ShouldPropagate);
   CFRelease(count);
-  auto outputs = collect({f});
+  auto outputs = collect({f}, &config);
   CHECK_EQ(outputs.size(), 1);
   auto after = CVBufferCopyAttachment(f.buffer, kCVImageBufferFieldCountKey, nullptr);
   CHECK(after);
@@ -113,17 +113,17 @@ static void progressive_does_not_mutate_input() {
   CFRelease(f.buffer);
 }
 
-static void full_range() {
+static void full_range(const KDConfig &config) {
   auto f = make_frame(64, 48, CMTimeMake(0, 30000), CMTimeMake(1001, 30000), KD_TOP_FIRST,
                       kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
-  auto outputs = collect({f});
+  auto outputs = collect({f}, &config);
   CHECK_EQ(outputs.size(), 2);
   for (auto &o : outputs) {
     auto b = kd_output_view(o.get())->buffer;
     CHECK_EQ(CVPixelBufferGetPixelFormatType(b), kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
     CHECK(same_color_and_geometry(f.buffer, b));
   }
-  auto p = create();
+  auto p = create(config);
   auto video = make_frame(64, 48, CMTimeMake(0, 30000), CMTimeMake(1001, 30000), KD_TOP_FIRST);
   CHECK_EQ(kd_send(p.get(), &video), KD_OK);
   CHECK_EQ(kd_send(p.get(), &f), KD_UNSUPPORTED);
@@ -131,10 +131,10 @@ static void full_range() {
   CFRelease(f.buffer);
 }
 
-static void reject_hdr() {
+static void reject_hdr(const KDConfig &config) {
   for (auto transfer : {kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
                         kCVImageBufferTransferFunction_ITU_R_2100_HLG}) {
-    auto p = create();
+    auto p = create(config);
     auto f = make_frame(64, 48, CMTimeMake(0, 30000), CMTimeMake(1001, 30000), KD_TOP_FIRST);
     CVBufferSetAttachment(f.buffer, kCVImageBufferTransferFunctionKey, transfer,
                           kCVAttachmentMode_ShouldPropagate);
@@ -144,7 +144,7 @@ static void reject_hdr() {
   }
 }
 
-static void reject_non_surface() {
+static void reject_non_surface(const KDConfig &config) {
   std::vector<uint8_t> bytes(64 * 48 * 3 / 2, 128);
   void *planes[] = {bytes.data(), bytes.data() + 64 * 48};
   size_t widths[] = {64, 32}, heights[] = {48, 24}, strides[] = {64, 64};
@@ -155,7 +155,7 @@ static void reject_non_surface() {
                                               heights, strides, nullptr, nullptr, nullptr, &buffer),
            kCVReturnSuccess);
   CHECK(!CVPixelBufferGetIOSurface(buffer));
-  auto p = create();
+  auto p = create(config);
   KDFrame f{buffer, CMTimeMake(0, 30000), CMTimeMake(1001, 30000), 0, KD_TOP_FIRST};
   auto status = kd_send(p.get(), &f);
   CFRelease(buffer);
@@ -165,22 +165,26 @@ static void reject_non_surface() {
 int main() {
   @autoreleasepool {
     int failed = 0;
-    for (auto &[name, f] : std::vector<std::pair<const char *, std::function<void()>>>{
-             {"metadata", [] { metadata(); }},
-             {"unknown_metadata", [] { metadata(true); }},
-             {"format_change_reset", format_change_reset},
-             {"metadata_change_requires_reset", metadata_change_requires_reset},
-             {"unknown_duration", unknown_duration},
-             {"progressive_input_immutable", progressive_does_not_mutate_input},
-             {"full_range", full_range},
-             {"reject_hdr", reject_hdr},
-             {"non_surface", reject_non_surface}}) {
-      try {
-        f();
-        std::cout << "PASS " << name << '\n';
-      } catch (const std::exception &e) {
-        ++failed;
-        std::cerr << "FAIL " << name << ": " << e.what() << '\n';
+    using Test = std::pair<const char *, std::function<void(const KDConfig &)>>;
+    for (auto &[name, f] :
+         std::vector<Test>{{"metadata", [](const KDConfig &c) { metadata(c); }},
+                           {"unknown_metadata", [](const KDConfig &c) { metadata(c, true); }},
+                           {"format_change_reset", format_change_reset},
+                           {"metadata_change_requires_reset", metadata_change_requires_reset},
+                           {"unknown_duration", unknown_duration},
+                           {"progressive_input_immutable", progressive_does_not_mutate_input},
+                           {"full_range", full_range},
+                           {"reject_hdr", reject_hdr},
+                           {"non_surface", reject_non_surface}}) {
+      for (auto algorithm : {KD_ALGORITHM_YADIF, KD_ALGORITHM_BWDIF}) {
+        auto label = algorithm == KD_ALGORITHM_BWDIF ? "BWDIF" : "YADIF";
+        try {
+          f({0, 0, {algorithm, KD_OUTPUT_PER_FIELD}});
+          std::cout << "PASS " << label << " " << name << '\n';
+        } catch (const std::exception &e) {
+          ++failed;
+          std::cerr << "FAIL " << label << " " << name << ": " << e.what() << '\n';
+        }
       }
     }
     return failed ? 1 : 0;

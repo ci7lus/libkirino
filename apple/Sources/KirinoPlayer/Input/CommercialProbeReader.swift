@@ -269,6 +269,11 @@ enum CommercialSkipWalk {
     var effort: KirinoCommercialSearchEffort
     var probeWindowMS: UInt32
   }
+  /// A press outside a break finds no end, so walking older silences would only add requests.
+  /// The core still uses them as support for an end; zero walks every anchor.
+  static func walkedAnchorCount(effort: KirinoCommercialSearchEffort) -> Int {
+    effort == KIRINO_COMMERCIAL_SEARCH_ECONOMICAL ? 2 : 0
+  }
   static func run(_ parameters: Parameters, reader: CommercialProbeReader) async
     -> KirinoCommercialWalkResult
   {
@@ -285,6 +290,7 @@ enum CommercialSkipWalk {
     p.anchors.withUnsafeBufferPointer { anchors in
       var request = KirinoCommercialWalkRequest(
         anchors_us: anchors.baseAddress, anchor_count: anchors.count,
+        walked_anchor_count: walkedAnchorCount(effort: p.effort),
         position_us: p.positionUS, position_byte: p.positionByte,
         bytes_per_second: p.bytesPerSecond,
         source_length: p.sourceLength, ts_service_id: p.serviceID, audio_pid: p.audioPID,

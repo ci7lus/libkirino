@@ -69,6 +69,9 @@ typedef enum {
 typedef struct {
   const int64_t *anchors_us;
   size_t anchor_count;
+  /* Only the first anchors start a walk; the rest can still support an end
+   * found from them. Zero walks every anchor. */
+  size_t walked_anchor_count;
   int64_t position_us;
   uint64_t position_byte;
   double bytes_per_second;

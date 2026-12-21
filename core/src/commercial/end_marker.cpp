@@ -91,10 +91,23 @@ public:
     if (failed_ || !pcr_pid_ || lost_event_route_ || pending_ ||
         (!routes_.empty() && !has_clock_pair_))
       return EndMarkerStatus::unavailable;
+    // Without an event route there is nothing the rest of the interval could add.
+    if (!routes_.empty() && !clock_covers_interval())
+      return EndMarkerStatus::partial;
     return EndMarkerStatus::absent;
   }
 
 private:
+  // Clock gaps fail the scan, so the first and last samples bound what it saw.
+  bool clock_covers_interval() const {
+    if (!first_clock_ || !clock_)
+      return false;
+    const auto first = clock_delta(interval_.start, *first_clock_);
+    const auto last = clock_delta(interval_.start, clock_->ticks);
+    const bool from_start = !first || first >= kClockPeriod / 2;
+    return from_start && last >= interval_.length && last < kClockPeriod / 2;
+  }
+
   void packet(std::span<const uint8_t> packet, uint64_t offset, size_t) override {
     if (failed_ || confirmed_)
       return;
@@ -243,6 +256,8 @@ private:
     }
     pending_.reset();
     clock_ = sample;
+    if (!first_clock_)
+      first_clock_ = sample.ticks;
   }
 
   void observe_event(const ts::TSSectionObservation &section, const ts::TransportContext &route) {
@@ -349,6 +364,7 @@ private:
   std::set<std::pair<EventGroup, uint16_t>> seen_;
   std::optional<ClockSample> clock_;
   std::optional<PendingMarker> pending_;
+  std::optional<uint64_t> first_clock_;
   size_t event_sections_ = 0;
   bool failed_ = false;
   bool lost_event_route_ = false;
@@ -361,7 +377,7 @@ EndMarkerStatus check_break_end_marker(std::span<const uint8_t> bytes, uint16_t 
                                        uint16_t audio_pid, EndMarkerInterval interval,
                                        bool fresh_only) {
   const auto length = (__int128(interval.last_us) - interval.first_us) * kTicksPerUs;
-  if (bytes.empty() || bytes.size() > kMaxEndMarkerBytes || !ts_service_id || !audio_pid ||
+  if (bytes.empty() || bytes.size() > kMaxCompleteEndMarkerBytes || !ts_service_id || !audio_pid ||
       audio_pid >= 0x1fff || length <= 0 || length >= kClockPeriod / 2)
     return EndMarkerStatus::unavailable;
   // Compare PCR and audio in one clock cycle, including brackets that wrap.

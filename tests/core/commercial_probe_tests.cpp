@@ -15,6 +15,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -702,6 +703,114 @@ void a_ten_second_spot_requires_complete_reads_on_the_selected_audio() {
       }
     }
   }
+}
+
+// The short-spot recording with a data carousel, and optionally an end marker.
+Fixture with_event_route(std::optional<int64_t> marker_us) {
+  auto f = load("commercial-grid-short-spot");
+  const auto pmt =
+      si_test::section(2, kSid, 0, 0, 0, {0xe1, 0x00, 0xf0, 0, 0x02, 0xe1, 0x00, 0xf0, 0,  0x0f,
+                                          0xe1, 0x01, 0xf0, 0, 0x0d, 0xe1, 0x50, 0xf0, 10, 0x52,
+                                          1,    0x40, 0xfd, 5, 0,    7,    0x1f, 0xf8, 0});
+  const auto event = [](uint8_t version, uint8_t id, std::string_view text, uint8_t counter) {
+    std::array<uint8_t, 19> descriptor{0x40, 17,   0x12, 0x30, 0, 0xff, 0xff,
+                                       0xff, 0xff, 0xff, 1,    0, id};
+    std::copy(text.begin(), text.end(), descriptor.begin() + 13);
+    const auto section =
+        carousel_test::es_section(2, 0x123, std::as_bytes(std::span(descriptor)), version);
+    const auto *data = reinterpret_cast<const uint8_t *>(section.data());
+    return si_test::packet(kEventPid, counter, true, {data, section.size()});
+  };
+  const auto notice = event(20, 8, "NC001 ", 0), end = event(22, 9, "CM_END", 1);
+  int sent = 0;
+  int64_t clock_us = 0;
+  for (size_t at = 0; at + 188 <= f.bytes.size(); at += 188) {
+    auto *packet = f.bytes.data() + at;
+    const auto pid = uint16_t((packet[1] & 0x1f) << 8 | packet[2]);
+    if (pid == kPmt) {
+      const auto replacement = si_test::packet(kPmt, packet[3] & 0x0f, true, pmt);
+      std::copy(replacement.begin(), replacement.end(), packet);
+    } else if (pid == 0x100 && (packet[3] & 0x20) && packet[4] >= 7 && (packet[5] & 0x10)) {
+      const auto ticks = uint64_t(packet[6]) << 25 | uint64_t(packet[7]) << 17 |
+                         uint64_t(packet[8]) << 9 | uint64_t(packet[9]) << 1 | (packet[10] >> 7);
+      clock_us = int64_t(ticks * 100 / 9);
+    } else if (pid == 0x1fff && marker_us && sent < 2 &&
+               clock_us >= *marker_us - (sent ? 0 : 400'000)) {
+      const auto &replacement = sent ? end : notice;
+      std::copy(replacement.begin(), replacement.end(), packet);
+      ++sent;
+    }
+  }
+  CHECK_EQ(sent, marker_us ? 2 : 0);
+  return f;
+}
+
+void an_extension_waits_for_the_whole_end_marker_interval() {
+  const auto silences = load("commercial-grid-short-spot").silences;
+  for (bool marker : {false, true}) {
+    // Accepted up to 2.5 s after the silence, past the ordinary marker window.
+    const auto f = with_event_route(marker ? std::optional(silences[2] + 2'100'000) : std::nullopt);
+    std::vector<int64_t> anchors{f.silences.front()};
+    Script source;
+    source.f = &f;
+    const auto result = run(request(f, anchors, f.at(20), f.byte(20)), source);
+    CHECK(result.has_end && result.has_end_byte);
+    CHECK(std::llabs(result.end_us - f.silences[marker ? 2 : 4]) < 50'000);
+    CHECK_EQ(result.reads, source.calls.size());
+    CHECK_LE(result.reads, 64u);
+  }
+}
+
+void a_request_can_limit_the_walked_anchors() {
+  const auto &f = base();
+  // From the newest anchor both points miss; the older one finds 60 s.
+  std::vector<int64_t> anchors{f.at(38), f.silences[0]};
+  auto r = request(f, anchors, f.at(40), f.byte(40));
+  for (size_t limit : {0, 1, 2, 9}) {
+    r.walked_anchor_count = limit;
+    Script source;
+    source.f = &f;
+    CHECK_EQ(run(r, source).has_end, limit != 1);
+  }
+}
+
+void a_pair_needs_audio_on_both_sides_of_each_empty_point() {
+  const auto &f = load("commercial-grid-short-spot");
+  std::vector<int64_t> anchors{f.silences[1], f.silences[0]};
+  auto r = request(f, anchors, f.at(50), f.byte(50));
+  for (int ms : {1500, 2000, 4000}) {
+    r.probe_window_ms = ms;
+    Script complete;
+    complete.f = &f;
+    const auto extended = run(r, complete);
+    CHECK(extended.has_end);
+    CHECK(std::llabs(extended.end_us - f.silences[4]) < 50'000);
+  }
+  r.probe_window_ms = 2000;
+  // Audio stops just after the +40 s point, so a silence there could be missed.
+  Script cut;
+  cut.f = &f;
+  bool stopped = false;
+  cut.transform = [&](std::vector<uint8_t> &bytes) {
+    const auto [offset, count] = cut.calls.back();
+    const auto stop = f.byte(115.2);
+    if (offset + count <= stop || offset >= f.byte(120))
+      return;
+    const auto from = offset < stop ? int64_t(stop - offset) : 0;
+    std::vector<uint8_t> tail(bytes.begin() + from, bytes.end());
+    mask_pid(tail, kAudio);
+    std::copy(tail.begin(), tail.end(), bytes.begin() + from);
+    if (offset < stop && !stopped) {
+      const auto window = decode_window(bytes, kSid, kAudio, f.at(115));
+      CHECK(window && window->continuous_audio);
+      CHECK(window->last_us > f.at(115) - 100'000 && window->last_us < f.at(115) + 600'000);
+      stopped = true;
+    }
+  };
+  const auto result = run(r, cut);
+  CHECK(stopped);
+  CHECK(result.has_end);
+  CHECK(std::llabs(result.end_us - f.silences[2]) < 50'000);
 }
 
 void a_fresh_end_retries_a_discontinuous_window_head_with_a_small_tail() {
@@ -1818,6 +1927,9 @@ int main() {
   RUN(a_long_opening_and_a_split_fade_use_the_selected_audio);
   RUN(marker_checks_reuse_multiple_complete_audio_windows);
   RUN(a_marker_reuses_overlapping_retry_bytes_and_rejects_partial_data);
+  RUN(an_extension_waits_for_the_whole_end_marker_interval);
+  RUN(a_request_can_limit_the_walked_anchors);
+  RUN(a_pair_needs_audio_on_both_sides_of_each_empty_point);
   RUN(a_fresh_end_retries_a_discontinuous_window_head_with_a_small_tail);
   RUN(unavailable_fresh_confirmation_preserves_or_invalidates_the_end);
   RUN(an_unverified_event_does_not_move_a_terminal_landing);

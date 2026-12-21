@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -16,6 +17,9 @@ enum class ProbeCheck { silence, scene, end_marker, fresh_end_marker, extension,
 struct ProbePoint {
   int64_t time_us;
   ProbeCheck check = ProbeCheck::silence;
+  // An empty answer must cover everything it rules out: the grid tolerance
+  // around a silence, or the whole interval that accepts an end marker.
+  bool complete = false;
 };
 
 struct ProbeSilence {
@@ -62,6 +66,8 @@ enum class SearchEffort { economical, thorough };
 
 struct WalkOptions {
   SearchEffort effort = SearchEffort::economical;
+  // Later anchors start no walk, but can still support an end found from these.
+  size_t max_walked_anchors = SIZE_MAX;
 };
 
 // Walks 15 and 30 s grid points from the anchors, newest first.

@@ -35,6 +35,8 @@ constexpr double kEndMarkerLeadSeconds = 1.75;
 constexpr double kEndMarkerTailSeconds = 1.5;
 constexpr double kEndMarkerRetryShiftSeconds = 0.25;
 constexpr int64_t kEndMarkerDelayUs = 2'500'000;
+// The clock at a byte trails the audio there by up to the decoder's buffer.
+constexpr double kEndMarkerClockLagSeconds = 1;
 
 using Catalog = std::unique_ptr<KirinoCatalog, decltype(&kirino_catalog_release)>;
 using Packet = std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)>;
@@ -267,12 +269,12 @@ public:
   ProbeOutcome probe(ProbePoint point) {
     const int64_t target = point.time_us;
     if (point.check == ProbeCheck::end_marker || point.check == ProbeCheck::fresh_end_marker)
-      return confirm_end(target, point.check == ProbeCheck::fresh_end_marker);
+      return confirm_end(target, point.check == ProbeCheck::fresh_end_marker, point.complete);
     if (point.check == ProbeCheck::extension && !extension_allowed_)
       return {};
     if (target <= request_.position_us)
       return {Kind::located, anchors_};
-    if (resolved(target))
+    if (resolved(target, point.complete))
       return {Kind::located, all_silences()};
     HeldBytes held;
     double predicted = predict(target);
@@ -281,7 +283,7 @@ public:
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
       if (predicted >= double(request_.source_length))
         return finish({Kind::ended, {}});
-      const uint64_t count_max = window_bytes(attempt == 0 && shorten_next_);
+      const uint64_t count_max = window_bytes(attempt == 0 && shorten_next_ && !point.complete);
       const double half = double(count_max) / 2;
       const uint64_t offset = predicted > half ? uint64_t(predicted - half) : 0;
       const uint64_t count = std::min(count_max, request_.source_length - offset);
@@ -317,7 +319,7 @@ public:
       const int64_t middle = latest.middle_us();
       const double middle_byte = latest.requested.middle();
       known_[middle] = middle_byte;
-      bool located = resolved(target);
+      bool located = resolved(target, point.complete);
       if (!located && previous && finishes_silence && !tried_join) {
         if (auto range = range_around_cut_silence(*previous, latest, point)) {
           tried_join = true;
@@ -441,7 +443,7 @@ private:
     retained_bytes_ -= held.rbegin()->first + held.rbegin()->second.size() - held.begin()->first;
   }
 
-  ProbeOutcome confirm_end(int64_t target, bool fresh_only) {
+  ProbeOutcome confirm_end(int64_t target, bool fresh_only, bool complete) {
     const double predicted = predict(target);
     if (predicted >= double(request_.source_length))
       return {};
@@ -495,14 +497,32 @@ private:
         std::llabs(closest->center_us - target) > kTightGridHitUs ||
         closest->center_us <= request_.position_us)
       return {};
-    const EndMarkerInterval interval{
-        closest->center_us + closest->duration_us / 2,
-        std::min(audio->last_us, closest->center_us + kEndMarkerDelayUs)};
-    const auto marker = check_break_end_marker(bytes, request_.ts_service_id, audio->audio_pid,
-                                               interval, fresh_only);
+    const int64_t interval_end = closest->center_us + kEndMarkerDelayUs;
+    const EndMarkerInterval interval{closest->center_us + closest->duration_us / 2,
+                                     complete ? interval_end
+                                              : std::min(audio->last_us, interval_end)};
+    auto marker = check_break_end_marker(bytes, request_.ts_service_id, audio->audio_pid, interval,
+                                         fresh_only);
+    if (complete && marker != EndMarkerStatus::confirmed && marker != EndMarkerStatus::absent) {
+      // An end or its closing clock can still follow. Read the rest once.
+      const double seconds_left =
+          std::max(0., double(interval_end - audio->last_us) / 1e6) + kEndMarkerClockLagSeconds;
+      const uint64_t size =
+          std::min({bytes.size() + uint64_t(seconds_left * request_.bytes_per_second),
+                    kMaxCompleteEndMarkerBytes, request_.source_length - offset});
+      if (auto stop = fetch(offset, size, held, false))
+        return *std::move(stop);
+      const auto extended = assemble(held, offset, size);
+      if (extended.size() != size)
+        return {};
+      marker = check_break_end_marker(extended, request_.ts_service_id, audio->audio_pid, interval,
+                                      fresh_only);
+      if (marker == EndMarkerStatus::partial)
+        return {};
+    }
     if (marker == EndMarkerStatus::unavailable)
       return {};
-    if (marker == EndMarkerStatus::absent)
+    if (marker != EndMarkerStatus::confirmed)
       return {Kind::located, {}};
     known_[audio->first_us + (audio->last_us - audio->first_us) / 2] =
         ByteRange{offset, offset + bytes.size()}.middle();
@@ -660,17 +680,18 @@ private:
   }
 
   // A silence within 0.6 s, or a window that covers the target. A window that
-  // cuts a silence near the target says nothing about that silence.
-  bool resolved(int64_t target) const {
+  // cuts a silence near the target says nothing about that silence. A complete
+  // answer also needs audio across the whole tolerance on both sides.
+  bool resolved(int64_t target, bool complete) const {
     for (const auto &window : decoded_)
       for (const auto &silence : window.audio.silences)
         if (std::llabs(silence.center_us - target) <= kGridHitUs)
           return true;
     for (const auto &decoded : decoded_) {
       const auto &window = decoded.audio;
-      if (window.first_us - kCoverToleranceUs <= target &&
-          target <= window.last_us + kCoverToleranceUs && !open_tail_near(window, target) &&
-          !open_head_near(window, target))
+      const int64_t margin = complete ? kGridHitUs : -kCoverToleranceUs;
+      if (window.first_us + margin <= target && target <= window.last_us - margin &&
+          !open_tail_near(window, target) && !open_head_near(window, target))
         return true;
     }
     return false;
@@ -810,6 +831,8 @@ void run_walk(const KirinoCommercialWalkRequest &request, const KirinoCommercial
   options.effort = request.search_effort == KIRINO_COMMERCIAL_SEARCH_THOROUGH
                        ? SearchEffort::thorough
                        : SearchEffort::economical;
+  if (request.walked_anchor_count)
+    options.max_walked_anchors = request.walked_anchor_count;
   const Probe probe = [&](ProbePoint point) { return locator.probe(point); };
   auto walked = walk_grid(std::span<const int64_t>(request.anchors_us, request.anchor_count),
                           request.position_us, probe, options);

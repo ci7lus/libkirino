@@ -76,11 +76,24 @@ void a_missing_event_route_differs_from_a_broken_marker_scan() {
   auto routed = start();
   CHECK(status(routed) == EndMarkerStatus::unavailable);
   add_clock(routed, 99'000);
-  CHECK(status(routed) == EndMarkerStatus::absent);
+  CHECK(status(routed) == EndMarkerStatus::partial);
   CHECK(check_break_end_marker(routed.bytes, kService, kAudio, {1'200'000, 1'600'000}, true) ==
         EndMarkerStatus::unavailable);
   add_clock(routed, 135'000);
   CHECK(status(routed) == EndMarkerStatus::unavailable);
+}
+
+void a_negative_scan_is_partial_until_the_clock_covers_the_interval() {
+  const auto scan = [](const Input &input, EndMarkerInterval interval) {
+    return check_break_end_marker(input.bytes, kService, kAudio, interval, true);
+  };
+  auto input = start(); // The first clock is at 1.0 s.
+  for (uint64_t ticks = 99'000; ticks <= 126'000; ticks += 9'000)
+    add_clock(input, ticks);
+  CHECK(scan(input, {1'100'000, 1'500'000}) == EndMarkerStatus::partial);
+  add_clock(input, 135'000);
+  CHECK(scan(input, {1'100'000, 1'500'000}) == EndMarkerStatus::absent);
+  CHECK(scan(input, {900'000, 1'500'000}) == EndMarkerStatus::partial);
 }
 
 void a_window_cut_before_the_next_clock_does_not_rule_out_an_end() {
@@ -206,7 +219,7 @@ void only_unrelated_carousel_loss_leaves_a_negative_scan_usable() {
     input.add(kEventPid, si_test::section(0x3b, 1, 1, 0, 0, {2}));
     add_clock(input, 99'000);
     CHECK(check_break_end_marker(input.bytes, kService, kAudio, kInterval, true) ==
-          (had_event ? EndMarkerStatus::unavailable : EndMarkerStatus::absent));
+          (had_event ? EndMarkerStatus::unavailable : EndMarkerStatus::partial));
   }
 }
 
@@ -248,6 +261,7 @@ void legacy_confirmation_keeps_its_version_scope() {
 int main() {
   try {
     a_missing_event_route_differs_from_a_broken_marker_scan();
+    a_negative_scan_is_partial_until_the_clock_covers_the_interval();
     a_window_cut_before_the_next_clock_does_not_rule_out_an_end();
     notice_age_includes_both_clock_brackets();
     identical_notice_retransmission_only_supports_a_fresh_end();

@@ -18,7 +18,8 @@ public:
 
   WalkResult run(std::span<const int64_t> anchors_us) {
     anchors_ = anchors_us;
-    for (int64_t anchor : anchors_us) {
+    walked_ = anchors_us.first(std::min(anchors_us.size(), options_.max_walked_anchors));
+    for (int64_t anchor : walked_) {
       ended_seen_ = false;
       walk_from(anchor);
       if (stop_)
@@ -32,7 +33,7 @@ public:
     WalkResult result;
     if (!stop_ && !ended_seen_ && !confirmation_failed_ && !confirmed && end_) {
       if (auto fade = trailing_fade()) {
-        const auto marker = check_marker(end_->time_us, ProbeCheck::fresh_end_marker);
+        const auto marker = check_marker(end_->time_us, ProbeCheck::fresh_end_marker, true);
         if (marker.kind == Kind::located && !marker.confirmed_end_us)
           confirmed = fade;
       } else {
@@ -180,11 +181,12 @@ private:
     int64_t expected = anchor + 6 * kStepUs;
     if (!regular(anchor, 4 * kStepUs, anchor + 4 * kStepUs, first) ||
         !regular(first.center_us, 2 * kStepUs, expected, hit) ||
-        probe({anchor + 3 * kStepUs, ProbeCheck::extension}, midpoint) != Step::miss || ended_seen_)
+        probe({anchor + 3 * kStepUs, ProbeCheck::extension, true}, midpoint) != Step::miss ||
+        ended_seen_)
       return;
     int64_t previous = first.center_us;
     for (;;) {
-      const auto marker = check_marker(previous, ProbeCheck::fresh_end_marker);
+      const auto marker = check_marker(previous, ProbeCheck::fresh_end_marker, true);
       if (marker.kind != Kind::located)
         return;
       if (marker.confirmed_end_us) {
@@ -222,12 +224,15 @@ private:
     const bool weak_step =
         short_step && (hit.duration_us < kShortSilenceUs ||
                        std::llabs(hit.center_us - (anchor + step_us)) > kTightGridHitUs);
-    bool ambiguous = false;
     for (int64_t other : anchors_) {
       const auto distance = __int128(anchor) - other;
       for (int64_t interval : {kStepUs, 2 * kStepUs})
         if (distance - interval >= -kGridHitUs && distance - interval <= kGridHitUs)
           return false;
+    }
+    bool ambiguous = false;
+    for (int64_t other : walked_) {
+      const auto distance = __int128(anchor) - other;
       if (distance >= -kDuplicateUs && distance <= kDuplicateUs)
         continue;
       if (weak_step || (distance >= -kStepUs && distance <= kStepUs))
@@ -290,8 +295,8 @@ private:
     return std::nullopt;
   }
 
-  ProbeOutcome check_marker(int64_t time, ProbeCheck check) {
-    auto result = probe_({time, check});
+  ProbeOutcome check_marker(int64_t time, ProbeCheck check, bool complete = false) {
+    auto result = probe_({time, check, complete});
     if (result.kind == Kind::source_changed)
       stop_ = WalkReason::source_changed;
     else if (result.kind == Kind::cancelled)
@@ -334,7 +339,7 @@ private:
   }
 
   std::vector<int64_t> confirmation_candidates_;
-  std::span<const int64_t> anchors_;
+  std::span<const int64_t> anchors_, walked_;
   int64_t position_us_;
   const Probe &probe_;
   WalkOptions options_;
@@ -391,7 +396,7 @@ WalkResult follow_short_spot(int64_t end_us, const Probe &probe, ShortSpot check
         for (int64_t step : {kStepUs, 2 * kStepUs}) {
           if (target > INT64_MAX - step)
             return result;
-          const auto next = probe({target + step, ProbeCheck::extension});
+          const auto next = probe({target + step, ProbeCheck::extension, true});
           if (!usable(next.kind) ||
               std::any_of(next.silences.begin(), next.silences.end(), [&](const auto &s) {
                 return std::llabs(s.center_us - (target + step)) <= kGridHitUs;
@@ -401,11 +406,11 @@ WalkResult follow_short_spot(int64_t end_us, const Probe &probe, ShortSpot check
       }
       // The ordinary marker checks cover earlier candidates, not the landing
       // we would now cross. Keep it if the check fails or confirms an end.
-      const auto marker = probe({*result.end_us, ProbeCheck::fresh_end_marker});
+      const auto marker = probe({*result.end_us, ProbeCheck::fresh_end_marker, true});
       if (!usable(marker.kind) || marker.confirmed_end_us)
         break;
       if (n == 1) {
-        const auto after_ten = probe({previous, ProbeCheck::fresh_end_marker});
+        const auto after_ten = probe({previous, ProbeCheck::fresh_end_marker, true});
         if (!usable(after_ten.kind) || after_ten.confirmed_end_us)
           break;
       }

@@ -671,6 +671,52 @@ void a_short_first_step_needs_support_with_competing_anchors() {
   CHECK_EQ(try_step(secs({2, 0}), 0, 500'000, false, true).end_us.value(), 45 * S);
 }
 
+void support_can_come_from_an_anchor_that_is_not_walked() {
+  // Boundaries at 70, 100 and 115 s, with a pause inside the spot at 110 s.
+  std::vector<int64_t> probed;
+  const auto anchors = secs({110, 100, 70});
+  const auto result = walk_grid(anchors, 112 * S,
+                                [&](ProbePoint point) -> ProbeOutcome {
+                                  if (point.check == ProbeCheck::end_marker ||
+                                      point.check == ProbeCheck::fresh_end_marker)
+                                    return {Kind::located, {}};
+                                  probed.push_back(point.time_us);
+                                  return {Kind::located, {{115 * S, 350'000}}};
+                                },
+                                {SearchEffort::economical, 2});
+  CHECK(result.end_us.has_value());
+  CHECK_EQ(*result.end_us, 115 * S);
+
+  probed.clear();
+  const auto missed = walk_grid(anchors, 112 * S,
+                                [&](ProbePoint point) -> ProbeOutcome {
+                                  probed.push_back(point.time_us);
+                                  return {Kind::located, {}};
+                                },
+                                {SearchEffort::economical, 2});
+  CHECK(!missed.end_us);
+  CHECK(probed == secs({140, 125, 130, 115}));
+}
+
+void negative_checks_behind_an_extension_must_be_complete() {
+  std::vector<int64_t> incomplete;
+  const auto probe = [&](ProbePoint p) -> ProbeOutcome {
+    if (p.check == ProbeCheck::fresh_end_marker) {
+      if (!p.complete)
+        incomplete.push_back(p.time_us);
+      return {Kind::located, {}};
+    }
+    if (p.time_us == 70 * S || p.time_us == 85 * S)
+      return {Kind::located, {{p.time_us, S}}};
+    if (!p.complete)
+      incomplete.push_back(p.time_us);
+    return {Kind::located, {}};
+  };
+  const auto result = follow_short_spot(60 * S, probe, ShortSpot::pair);
+  CHECK_EQ(*result.end_us, 85 * S);
+  CHECK(incomplete.empty());
+}
+
 void isolated_pauses_need_a_second_interval_or_an_end_marker() {
   for (bool long_jump : {false, true}) {
     const auto first = long_jump ? 45 * S : 30 * S;
@@ -709,6 +755,8 @@ void isolated_pauses_need_a_second_interval_or_an_end_marker() {
 
 int main() {
   try {
+    support_can_come_from_an_anchor_that_is_not_walked();
+    negative_checks_behind_an_extension_must_be_complete();
     walks_30s_steps_to_the_last_silence();
     a_miss_steps_back_15s();
     stops_when_both_points_miss();

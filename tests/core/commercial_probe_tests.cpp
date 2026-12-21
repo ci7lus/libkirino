@@ -495,6 +495,294 @@ void a_fresh_end_stops_a_strong_grid_at_an_observed_boundary() {
   }
 }
 
+bool disturb_first_audio_pts(std::vector<uint8_t> &bytes, uint64_t offset) {
+  const size_t first = size_t((188 - offset % 188) % 188);
+  for (size_t at = first; at + 188 <= bytes.size(); at += 188) {
+    auto *packet = bytes.data() + at;
+    CHECK_EQ(packet[0], 0x47);
+    if (!(packet[1] & 0x40) || uint16_t((packet[1] & 0x1f) << 8 | packet[2]) != kAudio ||
+        !(packet[3] & 0x10))
+      continue;
+    const size_t payload = (packet[3] & 0x20) ? 5 + size_t(packet[4]) : 4;
+    if (payload + 14 > 188)
+      continue;
+    auto *pes = packet + payload;
+    if (pes[0] || pes[1] || pes[2] != 1 || !(pes[7] & 0x80) || pes[8] < 5)
+      continue;
+    pes[12] ^= 0x40; // Shift the PTS by 8192 ticks, preserving its marker bits.
+    return true;
+  }
+  return false;
+}
+
+void marker_checks_reuse_multiple_complete_audio_windows() {
+  const auto &f = load("commercial-grid-short-spot");
+  std::vector<int64_t> anchors{f.silences.front()};
+  auto r = request(f, anchors, f.at(20), f.byte(20));
+  r.search_effort = KIRINO_COMMERCIAL_SEARCH_ECONOMICAL;
+  Script s;
+  s.f = &f;
+  auto result = run(r, s);
+  CHECK(result.has_end);
+  CHECK(std::llabs(result.end_us - f.silences.back()) < 50'000);
+  uint64_t total = 0;
+  for (const auto &call : s.calls)
+    total += call.count;
+  CHECK_EQ(result.bytes, total);
+  for (int second : {45, 75}) {
+    const auto at = f.byte(second);
+    CHECK_EQ(std::count_if(s.calls.begin(), s.calls.end(),
+                           [&](const auto &part) {
+                             return part.offset <= at && at < part.offset + part.count;
+                           }),
+             1);
+  }
+}
+
+void a_marker_reuses_overlapping_retry_bytes_and_rejects_partial_data() {
+  const auto &f = load("commercial-grid-short-spot");
+  std::vector<int64_t> anchors{f.silences.front()};
+  enum class Response { complete, partial, changed, cancelled };
+  for (double delta : {-1.25, 1.25, -0.6}) {
+    const auto r = request(f, anchors, f.at(20), f.byte(20 + delta));
+    for (auto response :
+         {Response::complete, Response::partial, Response::changed, Response::cancelled}) {
+      Script s;
+      s.f = &f;
+      int marker_reads = 0;
+      s.override = [&](size_t n, uint64_t offset, size_t count, uint8_t *out, size_t *received) {
+        if (n >= 2 && offset >= f.byte(41) && offset < f.byte(47)) {
+          ++marker_reads;
+          for (size_t i = 0; i < 2; ++i) {
+            const auto &part = s.calls[i];
+            CHECK(offset + count <= part.offset || offset >= part.offset + part.count);
+          }
+          if (response == Response::cancelled)
+            return KIRINO_CANCELLED;
+          if (response == Response::changed)
+            return KIRINO_SOURCE_CHANGED;
+          if (response == Response::partial)
+            --count;
+        }
+        CHECK(offset + count <= f.bytes.size());
+        std::memcpy(out, f.bytes.data() + offset, count);
+        *received = count;
+        return KIRINO_OK;
+      };
+      const auto result = run(r, s);
+      CHECK_EQ(result.reads, s.calls.size());
+      CHECK(marker_reads > 0);
+      if (response == Response::cancelled || response == Response::changed) {
+        CHECK(!result.has_end && !result.has_end_byte);
+        CHECK_EQ(marker_reads, 1);
+      } else {
+        CHECK(result.has_end);
+        CHECK(std::llabs(result.end_us - f.silences[response == Response::complete ? 4 : 2]) <
+              50'000);
+        if (response == Response::complete)
+          CHECK_EQ(marker_reads, delta == -0.6 ? 2 : 1);
+      }
+    }
+  }
+}
+
+void a_long_opening_and_a_split_fade_use_the_selected_audio() {
+  const auto &f = load("commercial-grid-long-spot");
+  CHECK_EQ(f.silences.size(), 8u);
+  for (bool fade : {false, true}) {
+    const int start = fade ? 170 : 20;
+    std::vector<int64_t> anchors{f.silences[fade ? 4 : 0]};
+    auto r = request(f, anchors, f.at(start), f.byte(start));
+    for (int ms : {1500, 2000, 4000}) {
+      r.probe_window_ms = ms;
+      Script s;
+      s.f = &f;
+      const auto found = run(r, s);
+      CHECK(found.has_end && found.has_end_byte);
+      CHECK(std::llabs(found.end_us - f.silences[fade ? 7 : 3]) < 50'000);
+      CHECK_EQ(found.reads, s.calls.size());
+      CHECK_LE(found.reads, 64u);
+      CHECK_LE(found.bytes, uint64_t(256) * 1024 * 1024);
+    }
+    Script other;
+    other.f = &f;
+    r.audio_pid = 0x1abc;
+    const auto result = run(r, other);
+    CHECK_EQ(result.has_end, fade);
+    if (fade)
+      CHECK(std::llabs(result.end_us - f.silences[6]) < 50'000);
+  }
+}
+
+void a_ten_second_spot_requires_complete_reads_on_the_selected_audio() {
+  const auto &f = load("commercial-grid-short-spot");
+  CHECK_EQ(f.silences.size(), 5u);
+  std::vector<int64_t> anchors{f.silences.front()};
+  auto r = request(f, anchors, f.at(20), f.byte(20));
+  // The ordinary grid ends at 75 s. Falling back to another PID can find it,
+  // but must not follow the additional boundaries at 85 and 100 s.
+  Script fallback;
+  fallback.f = &f;
+  auto missing_pid = r;
+  missing_pid.audio_pid = 0x1abc;
+  const auto original = run(missing_pid, fallback);
+  CHECK(original.has_end && original.has_end_byte);
+  CHECK(std::llabs(original.end_us - f.silences[2]) < 50'000);
+
+  for (auto effort : {KIRINO_COMMERCIAL_SEARCH_ECONOMICAL, KIRINO_COMMERCIAL_SEARCH_THOROUGH}) {
+    Script clean;
+    clean.f = &f;
+    r.search_effort = effort;
+    const auto extended = run(r, clean);
+    CHECK(extended.has_end && extended.has_end_byte);
+    CHECK_EQ(extended.reason, KIRINO_WALK_GRID_ENDED);
+    CHECK(std::llabs(extended.end_us - f.silences.back()) < 50'000);
+    CHECK(std::fabs(double(extended.end_byte) - double(f.byte(100))) < f.rate);
+    CHECK_EQ(extended.reads, clean.calls.size());
+    CHECK_LE(extended.reads, 64u);
+    CHECK_LE(extended.bytes, uint64_t(256) * 1024 * 1024);
+  }
+
+  r.search_effort = KIRINO_COMMERCIAL_SEARCH_ECONOMICAL;
+  // A complete silence in a discontinuous window must not support an extension.
+  for (int second : {45, 100}) {
+    Script discontinuous;
+    discontinuous.f = &f;
+    bool disturbed = false;
+    discontinuous.transform = [&](auto &bytes) {
+      const auto [offset, count] = discontinuous.calls.back();
+      if (disturbed || f.byte(second) < offset || f.byte(second) >= offset + count)
+        return;
+      CHECK(disturb_first_audio_pts(bytes, offset));
+      const auto window = decode_window(bytes, kSid, kAudio, f.at(second));
+      CHECK(window && !window->continuous_audio);
+      CHECK(has_near(window->silences, f.at(second), 50'000));
+      disturbed = true;
+    };
+    const auto result = run(r, discontinuous);
+    CHECK(disturbed);
+    CHECK(result.has_end && result.has_end_byte);
+    CHECK(std::llabs(result.end_us - f.silences[2]) < 50'000);
+  }
+
+  for (int second : {85, 100, 115}) {
+    for (auto status : {KIRINO_OK, KIRINO_IO_ERROR, KIRINO_SOURCE_CHANGED, KIRINO_CANCELLED}) {
+      Script source;
+      bool injected = false;
+      source.override = [&](size_t, uint64_t offset, size_t count, uint8_t *out, size_t *received) {
+        CHECK(!injected);
+        CHECK_LE(offset + count, f.bytes.size());
+        if (offset <= f.byte(second) && f.byte(second) < offset + count) {
+          injected = true;
+          if (status != KIRINO_OK)
+            return status;
+          --count; // Leave any closed silence intact but truncate the range.
+        }
+        std::memcpy(out, f.bytes.data() + offset, count);
+        *received = count;
+        return KIRINO_OK;
+      };
+      const auto result = run(r, source);
+      CHECK(injected);
+      CHECK_EQ(result.reads, source.calls.size());
+      if (status == KIRINO_SOURCE_CHANGED || status == KIRINO_CANCELLED) {
+        CHECK(!result.has_end && !result.has_end_byte);
+        CHECK_EQ(result.reason,
+                 status == KIRINO_CANCELLED ? KIRINO_WALK_CANCELLED : KIRINO_WALK_SOURCE_CHANGED);
+      } else {
+        CHECK(result.has_end && result.has_end_byte);
+        CHECK_EQ(result.reason, KIRINO_WALK_GRID_ENDED);
+        if (second == 115) {
+          CHECK(std::llabs(result.end_us - f.silences.back()) < 50'000);
+          CHECK(std::fabs(double(result.end_byte) - double(f.byte(100))) < f.rate);
+        } else {
+          CHECK_EQ(result.end_us, original.end_us);
+          CHECK_EQ(result.end_byte, original.end_byte);
+        }
+      }
+    }
+  }
+}
+
+void a_fresh_end_retries_a_discontinuous_window_head_with_a_small_tail() {
+  const auto f = with_end_marker(Marker::refreshed_notice);
+  std::vector<int64_t> anchors{f.silences[0]};
+  const auto r = request(f, anchors, f.at(65), f.byte(65));
+  Script clean;
+  clean.f = &f;
+  const auto expected = run(r, clean);
+  CHECK(expected.has_end);
+  CHECK(std::llabs(expected.end_us - f.silences[2]) < 50'000);
+  // The confirmation now reads only the two sides of the 90 s probe.
+  CHECK(clean.calls.size() >= 3);
+  const auto confirmation = clean.calls.end() - 2;
+  CHECK_EQ(confirmation->offset + confirmation->count, clean.calls.front().offset);
+  CHECK_EQ(clean.calls.back().offset, clean.calls.front().offset + clean.calls.front().count);
+  const auto tail = clean.calls.back().offset + clean.calls.back().count;
+  CHECK_LE(tail, f.bytes.size());
+  std::vector<uint8_t> damaged(f.bytes.begin() + int64_t(confirmation->offset),
+                               f.bytes.begin() + int64_t(tail));
+  CHECK(disturb_first_audio_pts(damaged, confirmation->offset));
+  const auto window = decode_window(damaged, kSid, kAudio, f.silences[2]);
+  CHECK(window.has_value());
+  CHECK(!window->continuous_audio);
+  CHECK(has_near(window->silences, f.silences[2], 50'000));
+
+  enum class Tail { complete, truncated, failed, changed, cancelled };
+  for (auto mode :
+       {Tail::complete, Tail::truncated, Tail::failed, Tail::changed, Tail::cancelled}) {
+    Script source;
+    bool injected = false;
+    size_t tails = 0;
+    source.override = [&](size_t, uint64_t offset, size_t count, uint8_t *out, size_t *received) {
+      if (!injected && offset == confirmation->offset && count == confirmation->count) {
+        std::memcpy(out, damaged.data(), count);
+        *received = count;
+        injected = true;
+        return KIRINO_OK;
+      }
+      if (injected && offset == tail) {
+        ++tails;
+        CHECK_GT(count, 0u);
+        CHECK_LE(count, size_t(std::ceil(.25 * f.rate)));
+        if (mode == Tail::failed)
+          return KIRINO_IO_ERROR;
+        if (mode == Tail::changed)
+          return KIRINO_SOURCE_CHANGED;
+        if (mode == Tail::cancelled)
+          return KIRINO_CANCELLED;
+        if (mode == Tail::truncated)
+          --count;
+      }
+      CHECK_LE(offset + count, f.bytes.size());
+      std::memcpy(out, f.bytes.data() + offset, count);
+      *received = count;
+      return KIRINO_OK;
+    };
+    const auto result = run(r, source);
+    CHECK(injected);
+    CHECK_EQ(tails, 1u);
+    CHECK_EQ(result.reads, source.calls.size());
+    CHECK_LE(result.reads, 64u);
+    CHECK_LE(result.bytes, uint64_t(256) * 1024 * 1024);
+    if (mode == Tail::changed || mode == Tail::cancelled) {
+      CHECK(!result.has_end);
+      CHECK(result.reason ==
+            (mode == Tail::changed ? KIRINO_WALK_SOURCE_CHANGED : KIRINO_WALK_CANCELLED));
+      CHECK_EQ(source.calls.back().offset, tail);
+    } else {
+      CHECK(result.has_end);
+      CHECK(result.reason == expected.reason);
+      const auto end = mode == Tail::complete ? f.silences[2] : f.silences.back();
+      CHECK(std::llabs(result.end_us - end) < 50'000);
+      if (mode == Tail::complete) {
+        CHECK_EQ(result.reads, expected.reads + 1);
+        CHECK_EQ(result.bytes, expected.bytes + source.calls.back().count);
+      }
+    }
+  }
+}
+
 void a_verified_middle_boundary_prevents_a_terminal_overskip() {
   const auto f = with_end_marker();
   std::vector<int64_t> anchors{f.silences[0]};
@@ -531,7 +819,8 @@ void unavailable_fresh_confirmation_preserves_or_invalidates_the_end() {
     source.f = &f;
     int confirmations = 0;
     source.override = [&](size_t, uint64_t offset, size_t count, uint8_t *out, size_t *received) {
-      if (count > size_t(2 * f.rate)) {
+      // Truncate or reject the missing prefix before the first 90 s window.
+      if (offset < source.calls.front().offset && offset + count == source.calls.front().offset) {
         ++confirmations;
         if (status != KIRINO_OK)
           return status;
@@ -713,21 +1002,25 @@ void walk_reads_only_the_predicted_windows() {
   auto result = run(r, s);
   CHECK(result.has_end);
   CHECK(std::llabs(result.end_us - f.silences[6]) < 50'000);
-  // Five normal windows, then marker confirmation at the observed 90/120 s boundaries.
-  CHECK_EQ(s.calls.size(), 7u);
-  CHECK_EQ(result.reads, 7u);
+  // Five regular probes and two pairs of missing edges around 90/120 s.
+  CHECK_EQ(s.calls.size(), 9u);
+  CHECK_EQ(result.reads, s.calls.size());
   uint64_t total = 0;
-  for (const auto &c : s.calls)
-    total += c.count;
+  for (size_t i = 0; i < s.calls.size(); ++i) {
+    const auto &call = s.calls[i];
+    total += call.count;
+    for (size_t j = 0; j < i; ++j)
+      CHECK(call.offset + call.count <= s.calls[j].offset ||
+            s.calls[j].offset + s.calls[j].count <= call.offset);
+  }
   CHECK_EQ(result.bytes, total);
-  for (size_t n = 0; n + 1 < 5; ++n)
-    CHECK(s.calls[n].offset + s.calls[n].count <= s.calls[n + 1].offset ||
-          s.calls[n + 1].offset + s.calls[n + 1].count <= s.calls[n].offset);
-  for (size_t n = 5; n < s.calls.size(); ++n) {
-    const auto target = f.byte(n == 5 ? 90 : 120);
-    CHECK(s.calls[n].offset < target);
-    CHECK(s.calls[n].offset + s.calls[n].count > target);
-    CHECK_LE(s.calls[n].count, size_t(8) * 1024 * 1024);
+  for (size_t i : {0u, 1u}) {
+    const auto &window = s.calls[i];
+    const auto &prefix = s.calls[5 + i * 2];
+    const auto &suffix = s.calls[6 + i * 2];
+    CHECK_EQ(prefix.offset + prefix.count, window.offset);
+    CHECK_EQ(window.offset + window.count, suffix.offset);
+    CHECK_EQ(prefix.count + window.count + suffix.count, size_t(3.25 * f.rate));
   }
 }
 
@@ -1429,9 +1722,11 @@ void a_target_between_known_points_is_interpolated() {
   run(r, s);
   CHECK(s.calls.size() >= 2u);
   const auto expected = double(f.byte(17));
-  // The last read of the walk is the interpolated +15 point.
-  const auto &last = s.calls.back();
-  const double center = double(last.offset) + double(last.count) / 2;
+  // A long-spot probe can follow the interpolated +15 point.
+  const auto interpolated = std::find_if(
+      s.calls.begin(), s.calls.end(), [&](const auto &read) { return read.offset < f.byte(19); });
+  CHECK(interpolated != s.calls.end());
+  const double center = double(interpolated->offset) + double(interpolated->count) / 2;
   CHECK(std::fabs(center - expected) < 0.5 * f.rate);
 }
 
@@ -1519,6 +1814,11 @@ int main() {
   RUN(reader_failure_is_read_failed);
   RUN(a_verified_middle_boundary_prevents_a_terminal_overskip);
   RUN(a_fresh_end_stops_a_strong_grid_at_an_observed_boundary);
+  RUN(a_ten_second_spot_requires_complete_reads_on_the_selected_audio);
+  RUN(a_long_opening_and_a_split_fade_use_the_selected_audio);
+  RUN(marker_checks_reuse_multiple_complete_audio_windows);
+  RUN(a_marker_reuses_overlapping_retry_bytes_and_rejects_partial_data);
+  RUN(a_fresh_end_retries_a_discontinuous_window_head_with_a_small_tail);
   RUN(unavailable_fresh_confirmation_preserves_or_invalidates_the_end);
   RUN(an_unverified_event_does_not_move_a_terminal_landing);
   RUN(a_short_step_past_a_verified_boundary_keeps_that_boundary);

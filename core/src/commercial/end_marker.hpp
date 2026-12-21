@@ -10,9 +10,10 @@ struct EndMarkerInterval {
   int64_t first_us, last_us;
 };
 
-bool has_break_end_marker(std::span<const uint8_t> bytes, uint16_t ts_service_id,
-                          uint16_t audio_pid, EndMarkerInterval interval);
+enum class EndMarkerStatus { unavailable, absent, confirmed };
+
 // Intermediate candidates require a newly accepted end, not a stale retransmission.
-bool has_fresh_break_end_marker(std::span<const uint8_t> bytes, uint16_t ts_service_id,
-                                uint16_t audio_pid, EndMarkerInterval interval);
+EndMarkerStatus check_break_end_marker(std::span<const uint8_t> bytes, uint16_t ts_service_id,
+                                       uint16_t audio_pid, EndMarkerInterval interval,
+                                       bool fresh_only);
 } // namespace kirino::commercial

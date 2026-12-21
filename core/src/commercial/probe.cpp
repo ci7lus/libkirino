@@ -33,6 +33,7 @@ constexpr int kMaxAgain = 1024;
 constexpr unsigned kMaxSceneDecodes = 4;
 constexpr double kEndMarkerLeadSeconds = 1.75;
 constexpr double kEndMarkerTailSeconds = 1.5;
+constexpr double kEndMarkerRetryShiftSeconds = 0.25;
 constexpr int64_t kEndMarkerDelayUs = 2'500'000;
 
 using Catalog = std::unique_ptr<KirinoCatalog, decltype(&kirino_catalog_release)>;
@@ -192,7 +193,8 @@ std::optional<WindowResult> decode_window(std::span<const uint8_t> bytes, uint16
   const auto head = detector.head_silence_end();
   for (const auto &silence : detector.silences(range.last_us, 256))
     if (!head || silence.center_us >= *head)
-      result.silences.push_back({silence.center_us + shift, silence.duration_us});
+      result.silences.push_back({silence.center_us + shift, silence.duration_us, false,
+                                 range.continuous && track->pid == audio_pid});
   if (head)
     result.open_head_end_us = *head + shift;
   if (const auto open = detector.open_silence_start())
@@ -219,8 +221,15 @@ struct ProbeWindow {
   int64_t middle_us() const { return audio.first_us + (audio.last_us - audio.first_us) / 2; }
 };
 
+bool join_candidate(ProbePoint point, int64_t center, int64_t duration) {
+  const auto early = point.time_us - center;
+  return std::llabs(early) <= kGridHitUs ||
+         (point.check == ProbeCheck::fade && early > kGridHitUs && early <= 1'000'000 &&
+          duration >= 2'000'000 && duration <= 3'000'000);
+}
+
 std::optional<ByteRange> range_around_cut_silence(const ProbeWindow &previous,
-                                                  const ProbeWindow &latest, int64_t target) {
+                                                  const ProbeWindow &latest, ProbePoint point) {
   const auto *left = &previous;
   const auto *right = &latest;
   if (left->requested.begin > right->requested.begin)
@@ -241,7 +250,7 @@ std::optional<ByteRange> range_around_cut_silence(const ProbeWindow &previous,
   // Each decode aligns the meter's 5 ms windows to its own first audio.
   if (start > later.first_us + kWindowUs || earlier.last_us > end + kWindowUs)
     return std::nullopt;
-  if (std::llabs(start + (end - start) / 2 - target) > kGridHitUs)
+  if (!join_candidate(point, start + (end - start) / 2, end - start))
     return std::nullopt;
   return ByteRange{left->requested.begin, right->requested.end};
 }
@@ -259,6 +268,8 @@ public:
     const int64_t target = point.time_us;
     if (point.check == ProbeCheck::end_marker || point.check == ProbeCheck::fresh_end_marker)
       return confirm_end(target, point.check == ProbeCheck::fresh_end_marker);
+    if (point.check == ProbeCheck::extension && !extension_allowed_)
+      return {};
     if (target <= request_.position_us)
       return {Kind::located, anchors_};
     if (resolved(target))
@@ -279,8 +290,17 @@ public:
       std::optional<WindowResult> window;
       {
         const auto bytes = assemble(held, offset, count);
+        if (bytes.size() != count)
+          extension_allowed_ = false;
         window = decode_window(bytes, request_.ts_service_id, request_.audio_pid, target);
         if (window) {
+          if (!window->continuous_audio || window->audio_pid != request_.audio_pid)
+            extension_allowed_ = false;
+          if (point.check == ProbeCheck::extension && !extension_allowed_)
+            return finish({Kind::unlocated, {}});
+          if (bytes.size() != count)
+            for (auto &silence : window->silences)
+              silence.reliable_audio = false;
           const auto needs_lead_in = observe_scene(point, bytes, *window);
           if (!needs_lead_in.empty() && attempt == 0 && bytes.size() == count) {
             if (auto stop = complete_scene_lead_in(point, {offset, offset + count}, held, *window,
@@ -299,12 +319,18 @@ public:
       known_[middle] = middle_byte;
       bool located = resolved(target);
       if (!located && previous && finishes_silence && !tried_join) {
-        if (auto range = range_around_cut_silence(*previous, latest, target)) {
+        if (auto range = range_around_cut_silence(*previous, latest, point)) {
           tried_join = true;
           located = recover_silence(held, *range, point, latest.audio);
         }
       }
       if (located) {
+        if (extension_allowed_ && std::any_of(latest.audio.silences.begin(),
+                                              latest.audio.silences.end(), [&](const auto &s) {
+                                                return std::llabs(s.center_us - target) <=
+                                                       kGridHitUs;
+                                              }))
+          retain_window(held, {offset, offset + count});
         shorten_next_ = attempt == 0;
         return {Kind::located, all_silences()};
       }
@@ -318,15 +344,24 @@ public:
       const bool open_tail = open_tail_near(audio, target);
       const bool open_head = open_head_near(audio, target);
       finishes_silence = open_tail || open_head;
+      // A narrow window can keep landing on the same edge. Leave overlap
+      // for a joint decode and use the next attempt to reach the other edge.
+      const bool advance =
+          previous && (point.check == ProbeCheck::extension || point.check == ProbeCheck::fade);
+      const double stride = double(count_max) - kOpenSilenceLeadSeconds * rate;
       if (open_tail) {
         // Starts just before the silence, so the window reaches past its end.
         const double start =
             middle_byte + double(*audio.open_silence_start_us - middle) / 1e6 * rate;
         predicted = start + half_window - kOpenSilenceLeadSeconds * rate;
+        if (advance && open_tail_near(previous->audio, target))
+          predicted = std::max(predicted, middle_byte + stride);
       } else if (open_head) {
         // Ends just after the silence, so the window starts before its start.
         const double end = middle_byte + double(*audio.open_head_end_us - middle) / 1e6 * rate;
         predicted = end - half_window + kOpenSilenceLeadSeconds * rate;
+        if (advance && open_head_near(previous->audio, target))
+          predicted = std::min(predicted, middle_byte - stride);
       }
     }
     shorten_next_ = false;
@@ -345,6 +380,67 @@ public:
   uint64_t bytes() const { return bytes_; }
 
 private:
+  // The end-marker pass revisits several silences in time order. Move
+  // complete, contiguous bytes into a bounded cache local to this walk.
+  void retain_window(HeldBytes &held, ByteRange window) {
+    auto first = held.upper_bound(window.begin);
+    if (first == held.begin())
+      return;
+    --first;
+    while (first != held.begin()) {
+      auto before = std::prev(first);
+      if (before->first + before->second.size() != first->first)
+        break;
+      first = before;
+    }
+    auto last = first;
+    auto tail = first->first;
+    while (last != held.end() && last->first == tail) {
+      tail += last->second.size();
+      ++last;
+    }
+    const uint64_t size = tail - first->first;
+    if (tail < window.end || size > kMaxEndMarkerBytes ||
+        retained_bytes_ + size > 2 * kMaxEndMarkerBytes)
+      return;
+    auto &saved = retained_.emplace_back();
+    retained_bytes_ += size;
+    while (first != last)
+      saved.insert(held.extract(first++));
+  }
+
+  void reuse_for_marker(ByteRange marker, HeldBytes &held) {
+    auto best = retained_.end();
+    uint64_t saved = 0;
+    bool split = false;
+    for (auto it = retained_.begin(); it != retained_.end(); ++it) {
+      const auto start = it->begin()->first;
+      const auto end = it->rbegin()->first + it->rbegin()->second.size();
+      // Always read at least once to observe cancellation or a changed source.
+      if (end <= marker.begin || start >= marker.end ||
+          (start <= marker.begin && end >= marker.end))
+        continue;
+      const bool middle = start > marker.begin && end < marker.end;
+      const auto overlap = std::min(end, marker.end) - std::max(start, marker.begin);
+      // Splitting a request costs another round trip. Bound both the number
+      // of splits and the smallest saving that warrants the extra request.
+      if (middle && (marker_splits_ >= 3 || overlap < marker.size() / 3 || reads_ + 2 > kMaxReads))
+        continue;
+      if (overlap > saved) {
+        best = it;
+        saved = overlap;
+        split = middle;
+      }
+    }
+    if (best == retained_.end())
+      return;
+    if (split)
+      ++marker_splits_;
+    held.swap(*best);
+    retained_.erase(best);
+    retained_bytes_ -= held.rbegin()->first + held.rbegin()->second.size() - held.begin()->first;
+  }
+
   ProbeOutcome confirm_end(int64_t target, bool fresh_only) {
     const double predicted = predict(target);
     if (predicted >= double(request_.source_length))
@@ -352,17 +448,42 @@ private:
     const double seconds = kEndMarkerLeadSeconds + kEndMarkerTailSeconds;
     const double span = std::min(seconds * request_.bytes_per_second, double(kMaxEndMarkerBytes));
     const double lead = span * (kEndMarkerLeadSeconds / seconds);
-    const uint64_t offset = predicted > lead ? uint64_t(predicted - lead) : 0;
+    uint64_t offset = predicted > lead ? uint64_t(predicted - lead) : 0;
     const uint64_t count = std::min(uint64_t(span), request_.source_length - offset);
     if (!count)
       return {};
     HeldBytes held;
-    if (auto stop = read(offset, count, held, false))
+    reuse_for_marker({offset, offset + count}, held);
+    if (auto stop = fetch(offset, count, held, false))
       return *std::move(stop);
-    const auto &bytes = held.begin()->second;
+    std::vector<uint8_t> joined;
+    if (held.size() > 1)
+      joined = assemble(held, offset, count);
+    std::span<const uint8_t> bytes = held.size() > 1 ? joined : held.begin()->second;
     if (bytes.size() != count)
       return {};
-    const auto audio = decode_window(bytes, request_.ts_service_id, request_.audio_pid, target);
+    auto audio = decode_window(bytes, request_.ts_service_id, request_.audio_pid, target);
+    std::vector<uint8_t> shifted_bytes;
+    if (audio && audio->audio_pid == request_.audio_pid && !audio->continuous_audio) {
+      // A PTS discontinuity in the lead-in can precede an otherwise complete silence.
+      // Retry once, reusing the overlap and charging only the missing tail to the walk.
+      const double start =
+          predicted - lead + kEndMarkerRetryShiftSeconds * request_.bytes_per_second;
+      if (start <= double(offset) || start >= double(offset + count))
+        return {};
+      const auto shifted = uint64_t(start);
+      if (shifted == offset)
+        return {};
+      const uint64_t size = std::min(uint64_t(span), request_.source_length - shifted);
+      if (auto stop = fetch(shifted, size, held, false))
+        return *std::move(stop);
+      shifted_bytes = assemble(held, shifted, size);
+      if (shifted_bytes.size() != size)
+        return {};
+      bytes = shifted_bytes;
+      offset = shifted;
+      audio = decode_window(bytes, request_.ts_service_id, request_.audio_pid, target);
+    }
     if (!audio || !audio->continuous_audio || audio->audio_pid != request_.audio_pid)
       return {};
     const auto closest = std::min_element(audio->silences.begin(), audio->silences.end(),
@@ -377,11 +498,14 @@ private:
     const EndMarkerInterval interval{
         closest->center_us + closest->duration_us / 2,
         std::min(audio->last_us, closest->center_us + kEndMarkerDelayUs)};
-    const auto marker = fresh_only ? has_fresh_break_end_marker : has_break_end_marker;
-    if (!marker(bytes, request_.ts_service_id, audio->audio_pid, interval))
+    const auto marker = check_break_end_marker(bytes, request_.ts_service_id, audio->audio_pid,
+                                               interval, fresh_only);
+    if (marker == EndMarkerStatus::unavailable)
       return {};
+    if (marker == EndMarkerStatus::absent)
+      return {Kind::located, {}};
     known_[audio->first_us + (audio->last_us - audio->first_us) / 2] =
-        ByteRange{offset, offset + count}.middle();
+        ByteRange{offset, offset + bytes.size()}.middle();
     return {Kind::located, {}, closest->center_us};
   }
 
@@ -473,7 +597,7 @@ private:
     const auto before = audio.silences.size();
     std::copy_if(joined->silences.begin(), joined->silences.end(),
                  std::back_inserter(audio.silences), [&](const ProbeSilence &silence) {
-                   return std::llabs(silence.center_us - point.time_us) <= kGridHitUs;
+                   return join_candidate(point, silence.center_us, silence.duration_us);
                  });
     return audio.silences.size() > before;
   }
@@ -580,6 +704,8 @@ private:
       auto stop = read(at, gap_end - at, held, finishes_silence);
       if (stop)
         return stop;
+      if (held.at(at).size() != gap_end - at)
+        break;
       at = gap_end;
     }
     return std::nullopt;
@@ -646,12 +772,16 @@ private:
   std::vector<ProbeSilence> anchors_;
   std::map<int64_t, double> known_; // Located (time, byte) points.
   std::vector<ProbeWindow> decoded_;
+  std::vector<HeldBytes> retained_;
+  uint64_t retained_bytes_ = 0;
+  unsigned marker_splits_ = 0;
   unsigned scene_decodes_ = 0;
   bool tried_scene_lead_in_ = false;
   uint32_t reads_ = 0;
   uint64_t bytes_ = 0;
   uint64_t furthest_ = 0;
   bool shorten_next_ = false;
+  bool extension_allowed_ = true;
 };
 
 KirinoCommercialWalkReason c_reason(WalkReason reason) {
@@ -680,9 +810,18 @@ void run_walk(const KirinoCommercialWalkRequest &request, const KirinoCommercial
   options.effort = request.search_effort == KIRINO_COMMERCIAL_SEARCH_THOROUGH
                        ? SearchEffort::thorough
                        : SearchEffort::economical;
-  const auto walked = walk_grid(
-      std::span<const int64_t>(request.anchors_us, request.anchor_count), request.position_us,
-      [&](ProbePoint point) { return locator.probe(point); }, options);
+  const Probe probe = [&](ProbePoint point) { return locator.probe(point); };
+  auto walked = walk_grid(std::span<const int64_t>(request.anchors_us, request.anchor_count),
+                          request.position_us, probe, options);
+  // Additional reads refine the byte estimates. Preserve the original landing
+  // byte as well as its time unless the complete extension was observed.
+  auto byte = walked.end_us ? locator.byte_at(*walked.end_us) : std::nullopt;
+  if (walked.short_spot != ShortSpot::none && walked.end_us) {
+    const auto extended = follow_short_spot(*walked.end_us, probe, walked.short_spot);
+    if (extended.end_us && extended.end_us != walked.end_us)
+      byte = locator.byte_at(*extended.end_us);
+    walked = extended;
+  }
   result = {};
   result.reason = c_reason(walked.reason);
   result.reads = locator.reads();
@@ -690,7 +829,7 @@ void run_walk(const KirinoCommercialWalkRequest &request, const KirinoCommercial
   if (walked.end_us) {
     result.has_end = true;
     result.end_us = *walked.end_us;
-    if (auto byte = locator.byte_at(*walked.end_us)) {
+    if (byte) {
       result.has_end_byte = true;
       result.end_byte = *byte;
     }

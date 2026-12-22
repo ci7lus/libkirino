@@ -15,6 +15,7 @@ from dependencies import DESTINATIONS
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = '21.1.6'
+ATTEMPTS = 5
 
 
 def bridge_commands(manifest):
@@ -125,7 +126,14 @@ def main():
         command = [args.clang_tidy, '-p', database, config, f'--extra-arg=-resource-dir={resource}']
 
         def check(source):
-            result = subprocess.run([*command, source], capture_output=True, text=True)
+            # The analyzer sometimes crashes on valid input. Findings and compile errors exit with 1
+            # and are never retried.
+            for attempt in range(1, ATTEMPTS + 1):
+                result = subprocess.run([*command, source], capture_output=True, text=True)
+                if result.returncode in (0, 1):
+                    break
+                print(f'{source}: clang-tidy crashed (exit {result.returncode}), '
+                      f'attempt {attempt}/{ATTEMPTS}', file=sys.stderr, flush=True)
             if result.returncode:
                 print(f'{source} (exit {result.returncode})\n{result.stdout}{result.stderr}',
                       file=sys.stderr, flush=True)

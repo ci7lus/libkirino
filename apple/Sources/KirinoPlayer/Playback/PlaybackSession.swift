@@ -3965,7 +3965,7 @@ public actor PlaybackSession {
       }
     }
     return .init(
-      anchors: CommercialSkipWalk.anchors(anchors, effort: effort), positionUS: positionUS,
+      anchors: anchors, positionUS: positionUS,
       positionByte: estimate.byte,
       bytesPerSecond: estimate.bytesPerSecond, sourceLength: length, serviceID: serviceID,
       audioPID: pid,

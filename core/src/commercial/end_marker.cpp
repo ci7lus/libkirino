@@ -83,9 +83,31 @@ public:
     failed_ = sections_.subscribe(0) != SectionStatus::accepted;
   }
 
-  bool confirmed() const { return confirmed_; }
+  EndMarkerStatus status() const {
+    if (confirmed_)
+      return EndMarkerStatus::confirmed;
+    // A routed service needs a clock pair in the interval. A pending end needs
+    // its closing clock, even if earlier pairs were complete.
+    if (failed_ || !pcr_pid_ || lost_event_route_ || pending_ ||
+        (!routes_.empty() && !has_clock_pair_))
+      return EndMarkerStatus::unavailable;
+    // Without an event route there is nothing the rest of the interval could add.
+    if (!routes_.empty() && !clock_covers_interval())
+      return EndMarkerStatus::partial;
+    return EndMarkerStatus::absent;
+  }
 
 private:
+  // Clock gaps fail the scan, so the first and last samples bound what it saw.
+  bool clock_covers_interval() const {
+    if (!first_clock_ || !clock_)
+      return false;
+    const auto first = clock_delta(interval_.start, *first_clock_);
+    const auto last = clock_delta(interval_.start, clock_->ticks);
+    const bool from_start = !first || first >= kClockPeriod / 2;
+    return from_start && last >= interval_.length && last < kClockPeriod / 2;
+  }
+
   void packet(std::span<const uint8_t> packet, uint64_t offset, size_t) override {
     if (failed_ || confirmed_)
       return;
@@ -107,8 +129,13 @@ private:
       if (pid == 0 || is_pmt) {
         failed_ = true;
       } else {
+        // Other carousel PIDs may carry only modules. Losing the last route or
+        // one that already supplied events makes a negative scan inconclusive.
         routes_.erase(route);
-        std::erase_if(groups_, [&](const auto &group) { return group.first.scope.pid == pid; });
+        const auto removed =
+            std::erase_if(groups_, [&](const auto &group) { return group.first.scope.pid == pid; });
+        if (routes_.empty() || removed)
+          lost_event_route_ = true;
         if (pending_ && pending_->group.scope.pid == pid)
           pending_.reset();
       }
@@ -191,7 +218,6 @@ private:
       context.data_event_id = component.bxml_info->carousel_info->data_event_id;
       routes_.emplace(pid, context);
     }
-    failed_ = routes_.empty();
   }
 
   void observe_clock(std::span<const uint8_t> packet, uint64_t offset) {
@@ -222,13 +248,16 @@ private:
         failed_ = true;
         return;
       }
+      const bool in_interval = interval_.contains(clock_->ticks, elapsed);
+      has_clock_pair_ |= in_interval;
       confirmed_ = pending_ && clock_->offset < pending_->completion_offset &&
-                   pending_->completion_offset <= sample.offset &&
-                   interval_.contains(clock_->ticks, elapsed) &&
+                   pending_->completion_offset <= sample.offset && in_interval &&
                    clock_delta(pending_->notice_clock, sample.ticks) <= kMaxNoticeAge;
     }
     pending_.reset();
     clock_ = sample;
+    if (!first_clock_)
+      first_clock_ = sample.ticks;
   }
 
   void observe_event(const ts::TSSectionObservation &section, const ts::TransportContext &route) {
@@ -238,8 +267,12 @@ private:
     }
     ts::ParsedCarouselMessage parsed;
     using Status = ts::CarouselStatus;
-    if (ts::parse_ts_dsmcc_section(section.bytes, route, parsed) != Status::accepted)
+    const auto parsed_status = ts::parse_ts_dsmcc_section(section.bytes, route, parsed);
+    if (parsed_status != Status::accepted) {
+      if (parsed_status != Status::unsupported)
+        lost_event_route_ = true;
       return;
+    }
     const EventScope scope{section.pid, parsed.data_event_id};
     const EventGroup key{scope, parsed.table_id_extension};
     auto &authority = authorities_.try_emplace(scope).first->second;
@@ -247,6 +280,9 @@ private:
     const auto status = authority.accept(section.bytes, route, parsed);
     const bool lost_scope = status == Status::gap || (status != Status::conflict &&
                                                       authority.loss_revision() != before_loss);
+    if (lost_scope || status == Status::conflict || status == Status::capacity_exceeded ||
+        status == Status::malformed)
+      lost_event_route_ = true;
     if (lost_scope) {
       std::erase_if(groups_, [&](const auto &entry) { return entry.first.scope == scope; });
       if (pending_ && pending_->group.scope == scope)
@@ -328,17 +364,22 @@ private:
   std::set<std::pair<EventGroup, uint16_t>> seen_;
   std::optional<ClockSample> clock_;
   std::optional<PendingMarker> pending_;
+  std::optional<uint64_t> first_clock_;
   size_t event_sections_ = 0;
   bool failed_ = false;
+  bool lost_event_route_ = false;
+  bool has_clock_pair_ = false;
   bool confirmed_ = false;
 };
+} // namespace
 
-bool check_break_end_marker(std::span<const uint8_t> bytes, uint16_t ts_service_id,
-                            uint16_t audio_pid, EndMarkerInterval interval, bool fresh_only) {
+EndMarkerStatus check_break_end_marker(std::span<const uint8_t> bytes, uint16_t ts_service_id,
+                                       uint16_t audio_pid, EndMarkerInterval interval,
+                                       bool fresh_only) {
   const auto length = (__int128(interval.last_us) - interval.first_us) * kTicksPerUs;
-  if (bytes.empty() || bytes.size() > kMaxEndMarkerBytes || !ts_service_id || !audio_pid ||
+  if (bytes.empty() || bytes.size() > kMaxCompleteEndMarkerBytes || !ts_service_id || !audio_pid ||
       audio_pid >= 0x1fff || length <= 0 || length >= kClockPeriod / 2)
-    return false;
+    return EndMarkerStatus::unavailable;
   // Compare PCR and audio in one clock cycle, including brackets that wrap.
   auto start = (__int128(interval.first_us) * kTicksPerUs) % kClockPeriod;
   if (start < 0)
@@ -346,17 +387,6 @@ bool check_break_end_marker(std::span<const uint8_t> bytes, uint16_t ts_service_
   MarkerScan scan(ts_service_id, audio_pid, {uint64_t(start), uint64_t(length)}, fresh_only);
   transport::TSFramer framer;
   framer.feed(bytes, 0, true, scan);
-  return scan.confirmed();
-}
-} // namespace
-
-bool has_break_end_marker(std::span<const uint8_t> bytes, uint16_t service, uint16_t audio,
-                          EndMarkerInterval interval) {
-  return check_break_end_marker(bytes, service, audio, interval, false);
-}
-
-bool has_fresh_break_end_marker(std::span<const uint8_t> bytes, uint16_t service, uint16_t audio,
-                                EndMarkerInterval interval) {
-  return check_break_end_marker(bytes, service, audio, interval, true);
+  return scan.status();
 }
 } // namespace kirino::commercial

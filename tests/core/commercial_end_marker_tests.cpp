@@ -29,13 +29,14 @@ void add_clock(Input &input, uint64_t ticks) {
   input.bytes.insert(input.bytes.end(), packet.begin(), packet.end());
 }
 
-Input start() {
+Input start(bool second_route = false) {
   Input input;
   input.add(0, si_test::pat());
-  input.add(kPmt,
-            si_test::section(2, kService, 0, 0, 0,
-                             {0xe1, 0x05, 0xf0, 0, 0x0f, 0xe1, 0x01, 0xf0, 0, 0x0d, 0xe1, 0x50,
-                              0xf0, 10,   0x52, 1, 0x40, 0xfd, 5,    0,    7, 0x1f, 0xf8, 0}));
+  si_test::Bytes map{0xe1, 0x05, 0xf0, 0, 0x0f, 0xe1, 0x01, 0xf0, 0};
+  for (int i = 0; i <= int(second_route); ++i)
+    map.insert(map.end(), {0x0d, 0xe1, uint8_t(0x50 + i), 0xf0, 10, 0x52, 1, uint8_t(0x40 + i),
+                           0xfd, 5, 0, 7, 0x1f, 0xf8, 0});
+  input.add(kPmt, si_test::section(2, kService, 0, 0, 0, map));
   add_clock(input, 90'000);
   return input;
 }
@@ -55,8 +56,57 @@ void add_event(Input &input, uint8_t version, uint16_t id, std::string_view text
 }
 
 bool confirmed(const Input &input, bool fresh, EndMarkerInterval interval = kInterval) {
-  return fresh ? has_fresh_break_end_marker(input.bytes, kService, kAudio, interval)
-               : has_break_end_marker(input.bytes, kService, kAudio, interval);
+  return check_break_end_marker(input.bytes, kService, kAudio, interval, fresh) ==
+         EndMarkerStatus::confirmed;
+}
+
+void a_missing_event_route_differs_from_a_broken_marker_scan() {
+  const auto status = [](const Input &input) {
+    return check_break_end_marker(input.bytes, kService, kAudio, kInterval, true);
+  };
+  Input input;
+  input.add(0, si_test::pat());
+  add_clock(input, 90'000);
+  add_clock(input, 99'000);
+  CHECK(status(input) == EndMarkerStatus::unavailable);
+  input.add(kPmt, si_test::section(2, kService, 0, 0, 0,
+                                   {0xe1, 0x05, 0xf0, 0, 0x0f, 0xe1, 0x01, 0xf0, 0}));
+  add_clock(input, 108'000);
+  CHECK(status(input) == EndMarkerStatus::absent);
+  auto routed = start();
+  CHECK(status(routed) == EndMarkerStatus::unavailable);
+  add_clock(routed, 99'000);
+  CHECK(status(routed) == EndMarkerStatus::partial);
+  CHECK(check_break_end_marker(routed.bytes, kService, kAudio, {1'200'000, 1'600'000}, true) ==
+        EndMarkerStatus::unavailable);
+  add_clock(routed, 135'000);
+  CHECK(status(routed) == EndMarkerStatus::unavailable);
+}
+
+void a_negative_scan_is_partial_until_the_clock_covers_the_interval() {
+  const auto scan = [](const Input &input, EndMarkerInterval interval) {
+    return check_break_end_marker(input.bytes, kService, kAudio, interval, true);
+  };
+  auto input = start(); // The first clock is at 1.0 s.
+  for (uint64_t ticks = 99'000; ticks <= 126'000; ticks += 9'000)
+    add_clock(input, ticks);
+  CHECK(scan(input, {1'100'000, 1'500'000}) == EndMarkerStatus::partial);
+  add_clock(input, 135'000);
+  CHECK(scan(input, {1'100'000, 1'500'000}) == EndMarkerStatus::absent);
+  CHECK(scan(input, {900'000, 1'500'000}) == EndMarkerStatus::partial);
+}
+
+void a_window_cut_before_the_next_clock_does_not_rule_out_an_end() {
+  for (bool fresh : {false, true}) {
+    auto input = start();
+    add_clock(input, 99'000);
+    add_event(input, 13, 8, "NC011 ");
+    add_event(input, fresh ? 14 : 12, 9, "CM_END");
+    CHECK(check_break_end_marker(input.bytes, kService, kAudio, kInterval, fresh) ==
+          EndMarkerStatus::unavailable);
+    add_clock(input, 108'000);
+    CHECK(confirmed(input, fresh));
+  }
 }
 
 void notice_age_includes_both_clock_brackets() {
@@ -142,6 +192,8 @@ void conflicts_and_clock_gaps_invalidate_notice_evidence() {
     add_event(input, 22, 9, "CM_END");
     add_clock(input, clock_gap ? 216'000 : 189'000);
     CHECK(!confirmed(input, true, {900'000, 2'500'000}));
+    CHECK(check_break_end_marker(input.bytes, kService, kAudio, kInterval, true) ==
+          EndMarkerStatus::unavailable);
   }
 }
 
@@ -152,6 +204,23 @@ void a_transport_gap_invalidates_the_retransmitted_notice() {
   add_event(input, 22, 9, "CM_END");
   add_clock(input, 189'000);
   CHECK(!confirmed(input, true));
+  CHECK(check_break_end_marker(input.bytes, kService, kAudio, kInterval, true) ==
+        EndMarkerStatus::unavailable);
+}
+
+void only_unrelated_carousel_loss_leaves_a_negative_scan_usable() {
+  for (bool had_event : {false, true}) {
+    auto input = start(true);
+    if (had_event)
+      add_event(input, 20, 8, "NC011 ");
+    else
+      input.add(kEventPid, si_test::section(0x3b, 1, 0, 0, 0, {1}));
+    ++input.cc[kEventPid];
+    input.add(kEventPid, si_test::section(0x3b, 1, 1, 0, 0, {2}));
+    add_clock(input, 99'000);
+    CHECK(check_break_end_marker(input.bytes, kService, kAudio, kInterval, true) ==
+          (had_event ? EndMarkerStatus::unavailable : EndMarkerStatus::partial));
+  }
 }
 
 void only_matching_scope_sequence_and_valid_crc_confirm() {
@@ -165,6 +234,9 @@ void only_matching_scope_sequence_and_valid_crc_confirm() {
               fault == Fault::end_crc);
     add_clock(input, 189'000);
     CHECK_EQ(confirmed(input, true), fault == Fault::none);
+    if (fault == Fault::end_crc || fault == Fault::notice_crc)
+      CHECK(check_break_end_marker(input.bytes, kService, kAudio, kInterval, true) ==
+            EndMarkerStatus::unavailable);
   }
 }
 
@@ -188,12 +260,16 @@ void legacy_confirmation_keeps_its_version_scope() {
 
 int main() {
   try {
+    a_missing_event_route_differs_from_a_broken_marker_scan();
+    a_negative_scan_is_partial_until_the_clock_covers_the_interval();
+    a_window_cut_before_the_next_clock_does_not_rule_out_an_end();
     notice_age_includes_both_clock_brackets();
     identical_notice_retransmission_only_supports_a_fresh_end();
     changed_or_unadmitted_notices_cannot_refresh_the_clock();
     marker_replay_does_not_move_the_confirmation_interval();
     conflicts_and_clock_gaps_invalidate_notice_evidence();
     a_transport_gap_invalidates_the_retransmitted_notice();
+    only_unrelated_carousel_loss_leaves_a_negative_scan_usable();
     only_matching_scope_sequence_and_valid_crc_confirm();
     legacy_confirmation_keeps_its_version_scope();
   } catch (const std::exception &e) {

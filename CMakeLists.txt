@@ -734,6 +734,8 @@ if(BUILD_TESTING)
       "m2ts|commercial-grid-m2ts.ts|--m2ts"
       "two_audio|commercial-grid-two-audio.ts|--second-audio"
       "scene|commercial-grid-scene.ts|--scene"
+      "short_spot|commercial-grid-short-spot.ts|--short-spot"
+      "long_spot|commercial-grid-long-spot.ts|--long-spot"
       "terminal|commercial-grid-terminal.ts|--terminal")
     string(REPLACE "|" ";" fields "${variant}")
     list(GET fields 0 variant_name)

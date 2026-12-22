@@ -232,6 +232,9 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
           sample: sample, kind: .audio, trackID: .fixture(101), nativeEpoch: 0,
           formatID: 1, bytes: 1024,
           audioRevision: 1), generation: generation))
+    // A pump already in progress can deliver the sample after receive returns.
+    let deadline = ContinuousClock.now + .seconds(2)
+    while backend.audioPTS.count < 2, ContinuousClock.now < deadline { await Task.yield() }
     inputAssertEqual(backend.audioPTS, [pts, CMTime(value: 11, timescale: 1)])
     do {
       try await session.selectAudio(.specified(.fixture(100)), dualMono: .main)

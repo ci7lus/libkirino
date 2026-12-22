@@ -404,8 +404,12 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     let initialEpoch = await session.epoch
     try await session.play()
     let deadline = ContinuousClock.now + .seconds(2)
-    while !worker.hasReachedEnd && ContinuousClock.now < deadline { await Task.yield() }
+    // The last frames can still be on their way to the output when reading ends.
+    while !worker.hasReachedEnd || worker.events.admission.bytes != 0,
+      ContinuousClock.now < deadline
+    { await Task.yield() }
     inputAssertTrue(worker.hasReachedEnd)
+    inputAssertEqual(worker.events.admission.bytes, 0)
     let epoch = await session.epoch
     XCTAssertGreaterThan(epoch, initialEpoch)
     inputAssertEqual(output.videoEpoch, epoch)

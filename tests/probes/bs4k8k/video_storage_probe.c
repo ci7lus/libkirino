@@ -6,6 +6,7 @@
 #include "libavutil/mem.h"
 #include "libavutil/refstruct.h"
 #include <limits.h>
+#include <malloc/malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +24,7 @@
 
 typedef struct Budget {
   size_t used, peak, limit, denied_size, reserves, failures, allocation_failures;
+  size_t attempts, refuse_at;
   unsigned max_width, reject_profile, validated;
   void *retired_payload;
   unsigned payload_destructs, postfree_checks;
@@ -59,7 +61,9 @@ static int reserve(void *opaque, const AVVideoStorageRequest *request, AVBufferR
         (b->reject_profile && request->profile == b->reject_profile))
       return AVERROR(ENOTSUP);
   }
-  if (request->bytes > b->limit - b->used || (b->denied_size && request->bytes == b->denied_size)) {
+  b->attempts++;
+  if (b->attempts == b->refuse_at || request->bytes > b->limit - b->used ||
+      (b->denied_size && request->bytes == b->denied_size)) {
     b->failures++;
     return AVERROR(ENOBUFS);
   }
@@ -302,6 +306,16 @@ static unsigned vt_unadmitted_allocations;
 static int vt_fail_next_malloc;
 static size_t vt_first_malloc_size;
 static void *vt_free_target;
+static size_t vt_live_bytes, vt_peak_bytes;
+
+static void *vt_probe_track(void *pointer) {
+  vt_live_bytes += malloc_size(pointer);
+  if (vt_live_bytes > vt_peak_bytes)
+    vt_peak_bytes = vt_live_bytes;
+  return pointer;
+}
+
+static void *vt_probe_mallocz(size_t size) { return vt_probe_track(av_mallocz(size)); }
 
 static void *vt_probe_malloc(size_t size) {
   if (vt_probe_budget && !vt_probe_budget->used)
@@ -312,7 +326,7 @@ static void *vt_probe_malloc(size_t size) {
     vt_fail_next_malloc = 0;
     return NULL;
   }
-  return av_malloc(size);
+  return vt_probe_track(av_malloc(size));
 }
 
 static CFDataRef vt_probe_data(CFAllocatorRef allocator, const UInt8 *bytes, CFIndex length) {
@@ -328,6 +342,7 @@ static void vt_probe_free(void *pointer) {
     vt_probe_budget->payload_destructs = 1;
     vt_free_target = NULL;
   }
+  vt_live_bytes -= malloc_size(pointer);
   av_free(pointer);
 }
 
@@ -338,32 +353,17 @@ static void vt_probe_freep(void *address) {
   vt_probe_free(pointer);
 }
 
-static size_t vt_format_credit;
-
-static OSStatus vt_probe_format(CFAllocatorRef allocator, CMVideoCodecType codec, int32_t width,
-                                int32_t height, CFDictionaryRef extensions,
-                                CMVideoFormatDescriptionRef *out) {
-  size_t before = vt_probe_budget ? vt_probe_budget->used : 0;
-  OSStatus result =
-      CMVideoFormatDescriptionCreate(allocator, codec, width, height, extensions, out);
-  if (vt_probe_budget) {
-    CHECK(vt_probe_budget->used >= before);
-    vt_format_credit = vt_probe_budget->used - before;
-  }
-  return result;
-}
-
-#define CMVideoFormatDescriptionCreate vt_probe_format
 #define av_malloc vt_probe_malloc
+#define av_mallocz vt_probe_mallocz
 #define av_freep vt_probe_freep
 #define av_free vt_probe_free
 #define CFDataCreate vt_probe_data
 #include "libavcodec/videotoolbox.c"
-#undef CMVideoFormatDescriptionCreate
 #undef CFDataCreate
 #undef av_freep
 #undef av_free
 #undef av_malloc
+#undef av_mallocz
 
 static void vt_actual_allocation_failed(void *opaque) { ((Budget *)opaque)->allocation_failures++; }
 
@@ -429,38 +429,101 @@ static void vt_refusal(const char *path, int bitstream, int malloc_failure) {
 }
 
 static void vt_allocator_control(void) {
-  Budget b = {0};
+  Budget b = {.limit = VT_STORAGE_OBJECT_OVERHEAD + 63};
   AVVideoStorageHooks hooks = {
       .opaque = &b, .reserve = reserve, .allocation_failed = vt_actual_allocation_failed};
-  VTStorageAllocator owner = {.hooks = &hooks};
-  vt_probe_budget = &b;
-  CHECK(!videotoolbox_allocator_allocate(32, 0, &owner) && !b.used && !b.allocation_failures);
-  b.limit = 4096;
-  vt_fail_next_malloc = 1;
-  CHECK(!videotoolbox_allocator_allocate(32, 0, &owner) && !b.used && b.allocation_failures == 1);
-  CHECK(!vt_fail_next_malloc);
-  b.limit = 4096;
-  uint8_t *old = videotoolbox_allocator_allocate(32, 0, &owner);
+  AVCodecContext *context = avcodec_alloc_context3(NULL);
+  CHECK(context);
+  context->video_storage = &hooks;
+  vt_live_bytes = 0;
+  CHECK(!videotoolbox_allocator_create(context, 64) && b.failures == 1);
+  CHECK(!videotoolbox_allocator_create(context, SIZE_MAX) && b.failures == 1);
+  CHECK(!b.used && !vt_live_bytes && !b.allocation_failures);
+  b.limit++;
+  CFAllocatorRef allocator = videotoolbox_allocator_create(context, 64);
+  CHECK(allocator && b.used == b.limit);
+  size_t reserves = b.reserves;
+  uint8_t *old = CFAllocatorAllocate(allocator, 32, 0);
   CHECK(old);
   memset(old, 0x5a, 32);
-  CHECK(b.used == sizeof(VTStorageBlock) + 32);
-  b.limit = b.used;
-  CHECK(!videotoolbox_allocator_reallocate(old, 64, 0, &owner));
-  CHECK(old[31] == 0x5a);
-  b.limit = 4096;
-  vt_free_target = (VTStorageBlock *)old - 1;
-  uint8_t *grown = videotoolbox_allocator_reallocate(old, 64, 0, &owner);
-  CHECK(grown);
-  CHECK(grown[31] == 0x5a && b.postfree_checks == 1 && b.used == sizeof(VTStorageBlock) + 64);
-  owner.hooks = NULL;
-  CHECK(!videotoolbox_allocator_allocate(8, 0, &owner));
-  CHECK(!videotoolbox_allocator_reallocate(grown, 128, 0, &owner));
-  CHECK(grown[0] == 0x5a);
-  videotoolbox_allocator_deallocate(grown, &owner);
-  CHECK(!b.used);
-  vt_probe_budget = NULL;
-  puts("actual CF allocator refusal/reallocation/old-free-before-credit/sealed-hook controls "
-       "passed");
+  uint8_t *grown = CFAllocatorReallocate(allocator, old, 64, 0);
+  CHECK(grown && grown[0] == 0x5a && grown[31] == 0x5a);
+  vt_fail_next_malloc = 1;
+  CHECK(!CFAllocatorReallocate(allocator, grown, 128, 0) && !vt_fail_next_malloc);
+  CHECK(grown[31] == 0x5a);
+  uint8_t *shrunk = CFAllocatorReallocate(allocator, grown, 8, 0);
+  CHECK(shrunk && shrunk[7] == 0x5a);
+  CFAllocatorDeallocate(allocator, shrunk);
+  CHECK(b.used == b.limit && b.reserves == reserves && vt_live_bytes);
+  CFRelease(allocator);
+  CHECK(!b.used && !vt_live_bytes);
+  avcodec_free_context(&context);
+  puts("CF allocator admission refusal/reallocation/final credit controls passed");
+}
+
+static CMVideoFormatDescriptionRef vt_make_format(AVCodecContext *context, const uint8_t *bytes,
+                                                  size_t size) {
+  CFDataRef data = videotoolbox_data_create(context, bytes, size);
+  if (!data)
+    return NULL;
+  const void *atom = CFSTR("hvcC"), *value = data;
+  CFDictionaryRef atoms = CFDictionaryCreate(NULL, &atom, &value, 1, &kCFTypeDictionaryKeyCallBacks,
+                                             &kCFTypeDictionaryValueCallBacks);
+  const void *key = kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms;
+  value = atoms;
+  CFDictionaryRef extensions = CFDictionaryCreate(
+      NULL, &key, &value, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  CHECK(atoms && extensions);
+  CMVideoFormatDescriptionRef format =
+      videotoolbox_format_desc_create(context, kCMVideoCodecType_HEVC, extensions, 3840, 2160);
+  CFRelease(extensions);
+  CFRelease(atoms);
+  CFRelease(data);
+  return format;
+}
+
+/* CoreFoundation traps on allocation refusal inside a CF object, so the budget may only refuse
+ * before creation, and a retained object must keep allocating after its decoder is gone. */
+static void vt_format_lifetime(size_t size) {
+  Budget b = {.limit = 1024 * 1024};
+  AVVideoStorageHooks *hooks = av_mallocz(sizeof(*hooks));
+  AVCodecContext *context = avcodec_alloc_context3(NULL);
+  uint8_t *bytes = av_malloc(size);
+  CHECK(hooks && context && bytes);
+  memset(bytes, 1, size);
+  hooks->opaque = &b;
+  hooks->reserve = reserve;
+  hooks->allocation_failed = vt_actual_allocation_failed;
+  context->video_storage = hooks;
+  vt_live_bytes = vt_peak_bytes = 0;
+  CMVideoFormatDescriptionRef format = NULL;
+  size_t refusals = 0;
+  while (!format) {
+    b.attempts = 0;
+    b.refuse_at = refusals + 1;
+    size_t failures = b.failures;
+    format = vt_make_format(context, bytes, size);
+    if (!format) {
+      CHECK(b.failures == failures + 1 && !b.used && !vt_live_bytes && !b.allocation_failures);
+      refusals++;
+    }
+  }
+  CHECK(refusals == 2 && b.used);
+  avcodec_free_context(&context);
+  memset(hooks, 0xaa, sizeof(*hooks));
+  av_free(hooks);
+  av_free(bytes);
+  size_t held = b.used;
+  vt_peak_bytes = vt_live_bytes;
+  CFStringRef description = CFCopyDescription(format);
+  CHECK(description && CFStringGetLength(description) > 0);
+  CFRelease(description);
+  fprintf(stderr, "VT format extradata=%zu admitted=%zu live=%zu peak=%zu\n", size, held,
+          vt_live_bytes, vt_peak_bytes);
+  CHECK(b.used == held && vt_peak_bytes <= held);
+  CFRelease(format);
+  CHECK(!b.used && !vt_live_bytes);
+  printf("VT format extradata=%zu admission refusal/late description/final credit passed\n", size);
 }
 
 static void vt_hardware_status(void *opaque, int hardware) {}
@@ -517,7 +580,6 @@ static void vt_current_owners(const char *path) {
   CHECK(vt_first_malloc_size == first_size && b.used > first_size);
   size_t first_credit = b.used;
   CFAllocatorRef held_allocator = CFRetain(CFGetAllocator(first));
-  CHECK(!CFAllocatorAllocate(held_allocator, 8, 0));
   const HEVCPPS *pps = hevc->pps;
   unsigned bytes;
   uint8_t *adapted = owned_pps_zero_as_one(pps, &bytes);
@@ -571,8 +633,8 @@ static void vt_current_owners(const char *path) {
   CHECK(videotoolbox_start(context) == 0);
   CHECK(vt.vt_ctx->session && vt.vt_ctx->cm_fmt_desc);
   CMVideoFormatDescriptionRef held_format = CFRetain(vt.vt_ctx->cm_fmt_desc);
-  CHECK(vt_format_credit > 0 &&
-        b.used >= held_configuration_credit + vt.allocated_size + vt_format_credit);
+  size_t format_credit = VT_STORAGE_OBJECT_OVERHEAD + second_size;
+  CHECK(b.used >= held_configuration_credit + vt.allocated_size + format_credit);
   size_t with_format = b.used, failures = b.failures;
   old_bits = vt.bitstream;
   old_capacity = vt.allocated_size;
@@ -588,7 +650,7 @@ static void vt_current_owners(const char *path) {
           "format_allocator_default=%d\n",
           with_format, b.used, held_configuration_credit, vt.allocated_size,
           CFGetAllocator(held_format) == kCFAllocatorSystemDefault);
-  CHECK(b.used == held_configuration_credit + vt.allocated_size + vt_format_credit);
+  CHECK(b.used == held_configuration_credit + vt.allocated_size + format_credit);
   CFRelease(held_format);
   CHECK(b.used == held_configuration_credit + vt.allocated_size);
   vt_free_target = vt.bitstream;
@@ -603,12 +665,15 @@ static void vt_current_owners(const char *path) {
   avcodec_free_context(&context);
   avformat_close_input(&format);
   CHECK(CFDataGetLength(first) == first_size && CFDataGetBytePtr(second)[0] == 1);
-  CHECK(!CFAllocatorAllocate(held_allocator, 8, 0));
+  void *late = CFAllocatorAllocate(held_allocator, 8, 0);
+  CHECK(late);
+  CFAllocatorDeallocate(held_allocator, late);
   CFRelease(second);
   CHECK(b.used == first_credit);
   CFRelease(first);
-  CHECK(!b.used);
+  CHECK(b.used == first_credit);
   CFRelease(held_allocator);
+  CHECK(!b.used);
   vt_probe_budget = NULL;
   printf("actual current PPS0/1 HVCC extent=%ld->%ld, held CFData/format, bitstream "
          "growth/refusal/failed restart/final-free passed\n",
@@ -630,6 +695,8 @@ int main(int argc, char **argv) {
   vt_refusal(argv[1], 1, 0);
   vt_refusal(argv[1], 0, 1);
   vt_refusal(argv[1], 1, 1);
+  vt_format_lifetime(128);
+  vt_format_lifetime(65536);
   vt_allocator_control();
   vt_current_owners(argv[1]);
   return 0;

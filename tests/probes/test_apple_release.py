@@ -2,6 +2,7 @@
 import io
 import json
 from pathlib import Path
+import plistlib
 import stat
 import subprocess
 import sys
@@ -16,7 +17,7 @@ import apple_release
 from apple_package import read_sdk_version
 from sdk_inventory import write_inventory
 from sdk_sbom import SBOM, read_sbom, write_sbom
-from dependencies import digest
+from dependencies import create_debug_symbols, digest
 import source_archive
 
 
@@ -52,13 +53,29 @@ class AppleReleaseTests(unittest.TestCase):
         self.package = self.root / '.local/KirinoPlayer'
         self.candidate = self.root / '.local/v0.1.0'
         self.binary = self.candidate / 'Binaries/KirinoAppleBridge.xcframework.zip'
-        self.framework = self.package / 'Artifacts/KirinoAppleBridge.xcframework/KirinoAppleBridge.framework'
+        xcframework = self.package / 'Artifacts/KirinoAppleBridge.xcframework'
+        self.framework = xcframework / 'macos-arm64/KirinoAppleBridge.framework'
         self.framework.mkdir(parents=True)
         reader = self.package / 'Artifacts/KirinoMediaReader.xcframework'
         reader.mkdir()
         (reader / 'KirinoMediaReader').write_bytes(b'static reader')
-        (self.framework / 'Payload').write_bytes(b'framework bytes')
+        source, obj = self.root / '.local/value.c', self.root / '.local/value.o'
+        source.write_text('int value(void) { return 1; }\n')
+        subprocess.run(['xcrun', 'clang', '-c', '-g',
+                        f'-ffile-prefix-map={self.root / ".local"}=/test-source',
+                        '-fdebug-compilation-dir=/test-build',
+                        source, '-o', obj], check=True)
+        subprocess.run(['xcrun', 'clang', '-dynamiclib', obj, '-o', self.framework / 'Payload'], check=True)
         (self.framework / 'KirinoAppleBridge').symlink_to('Payload')
+        self.symbols = self.framework.with_suffix('.framework.dSYM')
+        create_debug_symbols(self.framework / 'Payload', self.symbols, self.root / '.local/build.log')
+        (xcframework / 'Info.plist').write_bytes(plistlib.dumps({'AvailableLibraries': [{
+            'LibraryIdentifier': 'macos-arm64', 'LibraryPath': self.framework.name,
+            'DebugSymbolsPath': 'dSYMs',
+        }]}))
+        symbols = self.framework.parent / 'dSYMs'
+        symbols.mkdir()
+        self.symbols = self.symbols.rename(symbols / self.symbols.name)
         (self.package / 'Package.swift').write_text('// local package\n')
         (self.package / 'LICENSE').write_text('libkirino test license\n')
         (self.package / 'Licenses').mkdir()
@@ -134,13 +151,23 @@ class AppleReleaseTests(unittest.TestCase):
             self.assertNotEqual(sbom.build_revision, sbom.revision)
             self.assertIn(binary_sha.encode(), embedded)
         with zipfile.ZipFile(self.binary) as archive:
-            link = 'KirinoAppleBridge.xcframework/KirinoAppleBridge.framework/KirinoAppleBridge'
+            link = 'KirinoAppleBridge.xcframework/macos-arm64/KirinoAppleBridge.framework/KirinoAppleBridge'
             self.assertTrue(stat.S_ISLNK(archive.getinfo(link).external_attr >> 16))
             self.assertEqual(archive.read(link), b'Payload')
             self.assertEqual(archive.read('LICENSE'), b'libkirino test license\n')
             self.assertEqual(archive.read('Licenses/example.txt'), b'dependency test license\n')
             self.assertEqual(archive.read('NOTICE-arib-tables.md'), b'ARIB table test notice\n')
             self.assertEqual(archive.read('README.md').decode(), f'xcframework v0.1.0\n{source_url}\n')
+            self.assertTrue(any('.dSYM/Contents/Resources/DWARF/Payload' in name for name in archive.namelist()))
+
+    def test_refuses_package_without_debug_symbols_even_with_updated_inventory(self):
+        import shutil
+        shutil.rmtree(self.symbols)
+        write_inventory(self.package)
+        self.write_sbom()
+        with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+            apple_release.prepare(self.package, self.candidate)
+        self.assertFalse(self.candidate.exists())
 
     def test_refuses_source_drift_beyond_manifest(self):
         apple_release.prepare(self.package, self.candidate)

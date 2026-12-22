@@ -20,6 +20,9 @@ def prefix_path(destination):
     return f'.local/prefix/{directory}/{destination}'
 
 
+MANIFEST = json.dumps({'identity': {'debug_symbols': True}})
+
+
 class BuildMacOSAppTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -73,6 +76,7 @@ if command[0] == 'scripts/dependencies.py':
     if os.environ.get('DEPS_FAIL'):
         sys.exit(3)
     prefix.mkdir(parents=True)
+    (prefix / 'manifest.json').write_text(json.dumps({'identity': {'debug_symbols': True}}))
 elif command[0] == 'scripts/apple_package.py':
     assert not Path('.local/packages/KirinoPlayer').exists()
     assert Path('.local/build/package/old').is_file()
@@ -87,6 +91,8 @@ elif command[0] == 'scripts/apple_package.py':
             target = self.root / directory
             target.mkdir(parents=True)
             (target / 'old').write_text('preserve until ready')
+        for destination in DESTINATIONS:
+            (self.root / prefix_path(destination) / 'manifest.json').write_text(MANIFEST)
 
     def run_build(self, script='build_macos_app.sh', arguments=(), **environment):
         result = subprocess.run(['/bin/sh', str(self.root / 'scripts' / script), *arguments],
@@ -160,6 +166,17 @@ elif command[0] == 'scripts/apple_package.py':
                         *(['--app-extension'] if destination.startswith('macos-') else [])])
                     self.assertEqual(commands[:5], before)
                     self.assert_build_commands(commands[5:])
+
+    def test_prefix_without_debug_symbols_is_rebuilt(self):
+        (self.root / prefix_path('ios-arm64') / 'manifest.json').write_text('{"identity": {}}')
+        result, commands = self.run_build(script='build_package.sh')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('dependency prefix with dSYMs required', result.stderr)
+        expected = VERIFY_COMMANDS.copy()
+        expected.insert(3, ['scripts/dependencies.py', 'build', '--destination', 'ios-arm64',
+                            '--prefix', prefix_path('ios-arm64'), '--verify'])
+        self.assertEqual(commands[:5], expected)
+        self.assert_build_commands(commands[5:], app=False)
 
     def test_dependency_failure_preserves_existing_package(self):
         result, commands = self.run_build(PREFIX_ERROR='stale', PREFIX_DESTINATION='ios-simulator-arm64', DEPS_FAIL='1')

@@ -7,3 +7,4 @@ XcodeでこのディレクトリをローカルのSwiftパッケージとして�
 - [変更したFFmpegで再リンクする](Provenance/packaging/REBUILD.md#relink-reader)
 - [アプリからSBOMを取得する](Provenance/docs/guides/sbom.md)
 - [KirinoSDK.sbomData()の仕様](Provenance/docs/api/sdk.md)
+- [同梱のdSYMでクラッシュ情報を解析する](Provenance/docs/validation/sdk-release.md#クラッシュ情報を解析する)

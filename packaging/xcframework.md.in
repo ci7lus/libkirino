@@ -1,6 +1,7 @@
 # KirinoPlayer {{tag}}
 
-このXCFrameworkの対応ソースは[ソースアーカイブ]({{source_url}})から取得できます。展開後の`libkirino-source/packaging/REBUILD.md`に再ビルド手順があります。
+このXCFrameworkの対応ソースは[ソースアーカイブ]({{source_url}})から取得できます。展開後の`libkirino-source/packaging/REBUILD.md`に再ビルド手順があります。  
+動的ライブラリのdSYMはXCFramework内の`<環境>/dSYMs/`に同梱されます。解析にはクラッシュ情報とUUIDが一致するdSYMを使ってください。Swiftソースと静的ライブラリの`KirinoMediaReader`はアプリ・拡張のdSYMで解析します。詳しくは対応ソース内の`docs/validation/sdk-release.md`を参照してください。
 
 - [libkirinoのライセンス](LICENSE)
 - [依存ライブラリのライセンス](Licenses/)

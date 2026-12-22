@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import apple_consumer
 import apple_package
+from dependencies import create_debug_symbols
 
 
 class MacOSIntelBuildTests(unittest.TestCase):
@@ -57,13 +58,18 @@ class MacOSIntelBuildTests(unittest.TestCase):
                 output = root / destination
                 output.mkdir()
                 library = output / 'libvalue.dylib'
-                subprocess.run(['xcrun', 'clang', '-dynamiclib', '-target',
-                                apple_package.DESTINATIONS[destination][1],
-                                source, '-o', library, '-Wl,-headerpad_max_install_names',
+                compiler = ['xcrun', 'clang', '-target', apple_package.DESTINATIONS[destination][1]]
+                # dsymutil reads the DWARF from the object file, so keep it.
+                subprocess.run([*compiler, '-g', '-c', source, '-o', output / 'value.o'], check=True)
+                subprocess.run([*compiler, '-dynamiclib', output / 'value.o', '-o', library,
+                                '-Wl,-headerpad_max_install_names',
                                 '-Wl,-install_name,@rpath/libvalue.dylib'], check=True)
+                symbols = output / 'dSYMs'
+                symbols.mkdir()
+                create_debug_symbols(library, symbols / 'libvalue.dylib.dSYM', root / 'log')
                 framework = apple_package.native_frameworks(
                     {'libvalue.dylib': library}, destination, output, root / 'log',
-                    apple_package.read_sdk_version(ROOT))['libvalue.dylib']
+                    apple_package.read_sdk_version(ROOT), symbols=symbols)['libvalue.dylib']
                 frameworks.append(framework)
             merged = apple_package.merge_macos_frameworks(frameworks, root / 'universal', root / 'log')
             binary = merged / merged.stem

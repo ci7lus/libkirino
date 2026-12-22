@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -21,6 +23,46 @@ DESTINATIONS = {
 }
 APP_EXTENSION_FLAG = '-fapplication-extension'
 FFMPEG_PREFIX = '/usr/local'
+
+
+def debug_prefix_flags(prefix=None):
+    # The SDK path lands in DWARF too, and Xcode may be installed under a home directory.
+    flags = [f'-ffile-prefix-map={output("xcode-select", "--print-path")}=/xcode-developer',
+             f'-ffile-prefix-map={ROOT}=/libkirino-source',
+             f'-ffile-prefix-map={ROOT / ".local"}=/libkirino-build']
+    if prefix is not None:
+        flags.append(f'-ffile-prefix-map={prefix}=/libkirino-dependencies')
+    return flags
+
+
+def debug_uuids(path):
+    entries = re.findall(r'^UUID: ([0-9A-Fa-f-]{36}) \(([^)]+)\)',
+                         output('xcrun', 'dwarfdump', '--uuid', path), re.MULTILINE)
+    if not entries or len({arch for _, arch in entries}) != len(entries):
+        raise ValueError(f'missing or duplicate debug UUID: {path}')
+    return {arch: uuid.upper() for uuid, arch in entries}
+
+
+def validate_debug_symbols(binary, symbols):
+    uuids = debug_uuids(binary)
+    if uuids != debug_uuids(symbols):
+        raise ValueError(f'dSYM UUID mismatch: {binary.name}')
+    for arch in uuids:
+        info = output('xcrun', 'dwarfdump', f'--arch={arch}', '--debug-info', '--recurse-depth=1', symbols)
+        if not all(marker in info for marker in ('DW_TAG_compile_unit', 'DW_TAG_subprogram', 'DW_AT_stmt_list')):
+            raise ValueError(f'dSYM lacks debug information for {arch}: {binary.name}')
+
+
+def create_debug_symbols(binary, symbols, log):
+    if symbols.exists():
+        shutil.rmtree(symbols)
+    run(['xcrun', 'dsymutil', binary, '-o', symbols], ROOT, log)
+    # Relocation maps record local object paths for later relinking. Crash
+    # symbolication uses the linked DWARF and does not need these build inputs.
+    relocations = symbols / 'Contents/Resources/Relocations'
+    if relocations.exists():
+        shutil.rmtree(relocations)
+    validate_debug_symbols(binary, symbols)
 
 
 def architecture(destination):
@@ -145,7 +187,7 @@ def build(args):
                 'sdk_version': output('xcrun', '--sdk', sdk, '--show-sdk-version'),
                 'compiler': output(compiler, '--version'), 'strip': strip,
                 'metal': metal, 'metallib': metallib, 'metal_target': metal_target,
-                'cmake': cmake_version, 'builder': digest(Path(__file__))}
+                'cmake': cmake_version, 'builder': digest(Path(__file__)), 'debug_symbols': True}
     if args.app_extension:
         identity['application_extension_safe'] = True
     sources = {}
@@ -181,10 +223,9 @@ def build(args):
     buildroot /= prefix.name
     buildroot.mkdir(parents=True, exist_ok=True)
     log = buildroot / 'build.log'
-    extension_flags = []
+    compile_flags = ['-g', *debug_prefix_flags(stage)]
     if args.app_extension:
-        extension_flags = [f'-DCMAKE_{language}_FLAGS={APP_EXTENSION_FLAG}'
-                           for language in ('C', 'CXX', 'OBJC', 'OBJCXX')]
+        compile_flags.append(APP_EXTENSION_FLAG)
     env = os.environ.copy()
     # Never pick up Homebrew libraries/headers through the caller's build environment.
     for key in ('CPATH', 'LIBRARY_PATH', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS', 'PKG_CONFIG_PATH'):
@@ -197,13 +238,16 @@ def build(args):
             'tools/metal': metal, 'tools/metallib': metallib,
         })
         dep = lock['dependencies']['ffmpeg']
-        ff_flags = f'-target {target} -isysroot ./sdk'
+        ff_flags = (f'-target {target} -isysroot ./sdk '
+                    '-fdebug-compilation-dir=/libkirino-build/ffmpeg '
+                    '-ffile-prefix-map=src=/libkirino-dependencies/ffmpeg')
         if args.app_extension:
             ff_flags += ' ' + APP_EXTENSION_FLAG
         # FFmpeg embeds its configure arguments in each library.
         arch = architecture(args.destination)
         cpu_flags = ['--arch=aarch64'] if arch == 'arm64' else ['--arch=x86_64', '--disable-x86asm']
         cmd = ['./src/configure', *dep['configure'], f'--prefix={FFMPEG_PREFIX}',
+               '--enable-debug', '--enable-debug=2', '--disable-stripping',
                *cpu_flags, '--target-os=darwin', '--enable-cross-compile',
                '--cc=./tools/clang', '--strip=./tools/strip', '--sysroot=./sdk',
                f'--metalcc=./tools/metal -target {metal_target} -fmodules-cache-path=./metal-module-cache',
@@ -230,7 +274,8 @@ def build(args):
             cc = buildroot / name
             cmd = ['cmake', '-S', sources[name], '-B', cc, '-G', 'Ninja',
                    *lock['dependencies'][name]['configure'],
-                   *extension_flags,
+                   *(f'-DCMAKE_{language}_FLAGS={shlex.join(compile_flags)}'
+                     for language in ('C', 'CXX', 'OBJC', 'OBJCXX')),
                    f'-DCMAKE_INSTALL_PREFIX={stage}', f'-DCMAKE_PREFIX_PATH={stage}',
                    f'-DCMAKE_FIND_ROOT_PATH={stage}',
                    f'-DCMAKE_OSX_ARCHITECTURES={arch}',
@@ -278,6 +323,12 @@ def build(args):
             for library in sorted({file.resolve() for file in (stage / 'lib').glob('*.dylib')}):
                 if 'APP_EXTENSION_SAFE' not in output('otool', '-hv', library).split():
                     raise ValueError(f'library lacks APP_EXTENSION_SAFE: {library.name}')
+        symbols = stage / 'dSYMs'
+        symbols.mkdir()
+        for library in sorted({file.resolve() for file in (stage / 'lib').glob('*.dylib')}):
+            create_debug_symbols(library, symbols / f'{library.name}.dSYM', log)
+            run(['xcrun', 'strip', '-S', library], ROOT, log)
+            run(['codesign', '--force', '--sign', '-', '--timestamp=none', library], ROOT, log)
         files = [{'path': str(f.relative_to(stage)), 'size': f.stat().st_size, 'sha256': digest(f)}
                  for f in sorted(stage.rglob('*')) if f.is_file()]
         record = {'identity': identity, 'files': files, 'local_build_log': str(log),

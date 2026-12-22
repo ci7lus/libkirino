@@ -33,6 +33,9 @@ from apple_consumer import verify_prefix
 prefix, destination = Path(sys.argv[1]), sys.argv[2]
 try:
     verify_prefix(prefix, destination, media_extension=destination.startswith('macos-'))
+    import json
+    if json.loads((prefix / 'manifest.json').read_text())['identity'].get('debug_symbols') is not True:
+        raise ValueError('dependency prefix with dSYMs required')
 except (FileNotFoundError, ValueError) as error:
     print(f'Rebuilding missing or stale {destination} dependencies: {error}', file=sys.stderr)
     if not prefix.resolve().is_relative_to(Path.cwd().resolve() / '.local'):

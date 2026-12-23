@@ -12,12 +12,107 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
 
 
 class PackageTests(unittest.TestCase):
+    def test_cmake_debug_flags_preserve_dependency_paths_with_spaces(self):
+        import apple_consumer
+        import apple_package
+        import dependencies
+        with tempfile.TemporaryDirectory(prefix='kirino symbols ') as tmp:
+            root = Path(tmp).resolve()
+            commands = []
+            with patch.object(apple_consumer, 'run', side_effect=lambda command, log: commands.append(command)):
+                apple_consumer.build_native('macos-arm64', root, root, root / 'build.log', 1,
+                                            'Release', media_extension=True, package_archives=True)
+            flags = next(arg for arg in reversed(commands[0]) if arg.startswith('-DCMAKE_C_FLAGS='))
+            (root / 'CMakeLists.txt').write_text(
+                'cmake_minimum_required(VERSION 3.28)\nproject(symbols LANGUAGES C)\n'
+                'add_library(value SHARED value.c)\n')
+            (root / 'value.c').write_text('int value(void) { return 1; }\n')
+            build = root / 'build'
+            subprocess.run(['cmake', '-S', root, '-B', build, '-G', 'Ninja', flags,
+                            '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_OSX_ARCHITECTURES=arm64'],
+                           check=True, capture_output=True)
+            subprocess.run(['cmake', '--build', build], check=True, capture_output=True)
+            symbols = root / 'value.dSYM'
+            dependencies.create_debug_symbols(build / 'libvalue.dylib', symbols, root / 'build.log')
+            apple_package.validate_build_paths(symbols / 'Contents/Resources/DWARF/libvalue.dylib')
+
+    def test_debug_symbols_survive_framework_conversion_universal_merge_and_zip(self):
+        import apple_package
+        import dependencies
+        import apple_release
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            frameworks = []
+            for destination, (sdk, triple, _) in dependencies.DESTINATIONS.items():
+                folder = root / destination
+                folder.mkdir()
+                source, obj = folder / 'value.c', folder / 'value.o'
+                source.write_text('__attribute__((noinline)) static int hidden(int x) { return x + 1; }\n'
+                                  'int value(int x) { return hidden(x); }\n')
+                library = folder / 'libvalue.1.dylib'
+                subprocess.run(['xcrun', '--sdk', sdk, 'clang', '-c', '-O2', '-g',
+                                *dependencies.debug_prefix_flags(root),
+                                '-fdebug-compilation-dir=/test-build', '-target', triple,
+                                source, '-o', obj], check=True)
+                subprocess.run(['xcrun', '--sdk', sdk, 'clang', '-dynamiclib', '-target', triple,
+                                obj, '-o', library, '-Wl,-headerpad_max_install_names',
+                                '-Wl,-install_name,@rpath/libvalue.1.dylib'], check=True)
+                symbols = folder / 'dSYMs'
+                symbols.mkdir()
+                log = folder / 'build.log'
+                dependencies.create_debug_symbols(library, symbols / f'{library.name}.dSYM', log)
+                subprocess.run(['xcrun', 'strip', '-S', library], check=True)
+                framework = apple_package.native_frameworks(
+                    {library.name: library}, destination, folder, log,
+                    apple_package.read_sdk_version(ROOT), symbols=symbols)[library.name]
+                obj.unlink()  # Packaging must work without the dependency build objects.
+                source.unlink()
+                frameworks.append(framework)
+            merged = apple_package.merge_macos_frameworks(frameworks[:2], root / 'universal', log)
+            self.assertEqual(set(dependencies.debug_uuids(apple_package.framework_symbols(merged))),
+                             {'arm64', 'x86_64'})
+            command = ['xcodebuild', '-create-xcframework']
+            for framework in [merged, *frameworks[2:]]:
+                command += ['-framework', framework, '-debug-symbols', apple_package.framework_symbols(framework)]
+            output = root / 'Value.xcframework'
+            subprocess.run([*command, '-output', output], check=True, stdout=subprocess.DEVNULL)
+            apple_package.validate_xcframework_symbols(output)
+            apple_release.zip_bundle(output, root / 'Value.zip')
+            shutil.rmtree(output)
+            subprocess.run(['/usr/bin/ditto', '-x', '-k', root / 'Value.zip', root], check=True)
+            apple_package.validate_xcframework_symbols(output)
+            dwarf = output / 'macos-arm64_x86_64/dSYMs/KirinoNative_value_1.framework.dSYM/Contents/Resources/DWARF/KirinoNative_value_1'
+            entries = subprocess.check_output(['xcrun', 'nm', '-arch', 'arm64', '-an', dwarf], text=True)
+            address = next(line.split()[0] for line in entries.splitlines() if line.endswith(' _hidden'))
+            result = subprocess.check_output(['atos', '-arch', 'arm64', '-o', dwarf, '0x' + address], text=True)
+            self.assertIn('hidden', result)
+            self.assertIn('value.c:1', result)
+
+    def test_debug_symbols_reject_empty_information_and_wrong_uuid(self):
+        import dependencies
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, obj, binary = root / 'value.c', root / 'value.o', root / 'libvalue.dylib'
+            source.write_text('int value(void) { return 1; }\n')
+            subprocess.run(['xcrun', 'clang', '-dynamiclib', source, '-o', binary], check=True)
+            symbols = root / 'value.dSYM'
+            with self.assertRaisesRegex(ValueError, 'lacks debug information'):
+                dependencies.create_debug_symbols(binary, symbols, root / 'log')
+            subprocess.run(['xcrun', 'clang', '-c', '-g', source, '-o', obj], check=True)
+            subprocess.run(['xcrun', 'clang', '-dynamiclib', obj, '-o', binary], check=True)
+            dependencies.create_debug_symbols(binary, symbols, root / 'log')
+            source.write_text('int value(void) { return 2; }\n')
+            subprocess.run(['xcrun', 'clang', '-dynamiclib', source, '-o', binary], check=True)
+            with self.assertRaisesRegex(ValueError, 'UUID mismatch'):
+                dependencies.validate_debug_symbols(binary, symbols)
+
     def test_generated_manifest_passes_swift_format(self):
         import apple_package
         for targets in ([], ['KirinoNative_avcodec_63', 'KirinoNative_swresample_7']):
@@ -300,7 +395,8 @@ class PackageTests(unittest.TestCase):
             prefix.mkdir()
             lock = json.loads((ROOT / 'dependencies/lock.json').read_text())
             (prefix / 'manifest.json').write_text(json.dumps({
-                'identity': {'destination': 'macos-arm64', 'application_extension_safe': True, 'lock': lock}, 'files': []}))
+                'identity': {'destination': 'macos-arm64', 'application_extension_safe': True,
+                             'debug_symbols': True, 'lock': lock}, 'files': []}))
             output = root / 'package'
             args = argparse.Namespace(prefix=[f'macos-arm64={prefix}'], output=output,
                                       build_root=output / 'build', jobs=1)

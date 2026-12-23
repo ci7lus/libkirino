@@ -12,7 +12,7 @@ import sys
 import tarfile
 import tempfile
 
-from apple_package import ROOT, package_manifest, read_sdk_version
+from apple_package import ROOT, READER, package_manifest, read_sdk_version, validate_xcframework_symbols
 from sdk_inventory import PACKAGE_LOCAL_STATE, verify_inventory, write_inventory
 from sdk_sbom import first_party_targets, REPOSITORY, SBOM, SOURCE_ARCHIVE, read_sbom, write_sbom
 from dependencies import DESTINATIONS, digest
@@ -36,6 +36,9 @@ def built_package(package, version):
             or sbom.dirty or sbom.destinations.keys() != DESTINATIONS.keys()):
         raise ValueError('build a clean SDK for macOS, iOS devices and iOS Simulator at the current SDK version')
     verify_inventory(package, sbom.mtree_sha256)
+    for target in [*first_party_targets(sbom.destinations), *sbom.native_targets]:
+        if target != READER:
+            validate_xcframework_symbols(package / 'Artifacts' / f'{target}.xcframework')
     archive_path = package / SOURCE_ARCHIVE
     if archive_path.is_symlink() or digest(archive_path) != sbom.source_sha256:
         raise ValueError('SDK package source archive does not match its SBOM')

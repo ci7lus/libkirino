@@ -14,7 +14,8 @@ import sys
 import tempfile
 
 from apple_consumer import ROOT, build_native, linked, run, verify_prefix
-from dependencies import DESTINATIONS, architecture, digest, ensure_archive
+from dependencies import (DESTINATIONS, architecture, create_debug_symbols, debug_prefix_flags,
+                          digest, ensure_archive, validate_debug_symbols)
 import source_archive
 from sdk_inventory import write_inventory
 from sdk_sbom import (BRIDGE, READER, SBOM, SOURCE_ARCHIVE,
@@ -141,6 +142,27 @@ def framework_install_name(name, destination):
     return f'@rpath/{name}.framework/{version}{name}'
 
 
+def framework_symbols(framework):
+    return framework.with_suffix('.framework.dSYM')
+
+
+def validate_xcframework_symbols(xcframework):
+    info = plistlib.loads((xcframework / 'Info.plist').read_bytes())
+    libraries = info['AvailableLibraries']
+    if not libraries:
+        raise ValueError(f'empty XCFramework: {xcframework.name}')
+    for library in libraries:
+        folder = xcframework / library['LibraryIdentifier']
+        framework = folder / library['LibraryPath']
+        if not library.get('DebugSymbolsPath'):
+            raise ValueError(f'missing XCFramework debug symbols path: {framework.name}')
+        symbols = folder / library['DebugSymbolsPath'] / framework_symbols(framework).name
+        validate_debug_symbols(framework / framework.stem, symbols)
+        for file in symbols.rglob('*'):
+            if file.is_file():
+                validate_build_paths(file)
+
+
 def finish_framework(framework, destination, install_names, log, sdk_version, *, sbom=None):
     name = framework.stem
     binary = framework / name
@@ -191,7 +213,7 @@ def finish_framework(framework, destination, install_names, log, sdk_version, *,
     run(['codesign', '--force', '--sign', '-', '--timestamp=none', framework], log)
 
 
-def native_frameworks(closure, destination, root, log, sdk_version):
+def native_frameworks(closure, destination, root, log, sdk_version, *, symbols=None):
     names = {name: framework_name(name) for name in closure}
     if len({name.lower() for name in names.values()}) != len(names):
         raise ValueError('native framework name collision')
@@ -205,6 +227,16 @@ def native_frameworks(closure, destination, root, log, sdk_version):
         framework = root / f'{names[name]}.framework'
         framework.mkdir()
         shutil.copy2(source, framework / names[name])
+        if symbols is not None:
+            original = symbols / f'{source.name}.dSYM'
+            validate_debug_symbols(source, original)
+            target = framework_symbols(framework)
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(original, target)
+            (target / 'Contents/Resources/DWARF' / source.name).rename(
+                target / 'Contents/Resources/DWARF' / names[name])
+            validate_debug_symbols(framework / names[name], target)
         finish_framework(framework, destination, install_names, log, sdk_version)
         frameworks[name] = framework
     return frameworks
@@ -222,12 +254,21 @@ def build_slice(destination, prefix, root, log, jobs, sdk_version, *, sbom=None)
     bridge_headers(framework)
     binary = framework / BRIDGE
     source = ROOT / 'apple/Sources/KirinoAppleBridge'
-    run(['xcrun', '--sdk', sdk, 'clang++', '-dynamiclib', '-std=c++20', '-fobjc-arc', '-O2',
+    objects = root / 'bridge-objects'
+    objects.mkdir(exist_ok=True)
+    compiled = []
+    for index, file in enumerate(sorted(source.rglob('*.mm'))):
+        obj = objects / f'{index}.o'
+        run(['xcrun', '--sdk', sdk, 'clang++', '-c', '-std=c++20', '-fobjc-arc', '-O2',
+             '-g', *debug_prefix_flags(prefix), '-target', triple, '-isysroot', sdk_path,
+             '-I', source / 'include', '-I', ROOT / 'core/src', '-I', prefix / 'include',
+             file, '-o', obj], log)
+        compiled.append(obj)
+    run(['xcrun', '--sdk', sdk, 'clang++', '-dynamiclib',
          '-target', triple, '-isysroot', sdk_path, '-Wl,-headerpad_max_install_names',
          '-install_name', f'@rpath/{BRIDGE}.framework/{BRIDGE}',
          '-Wl,-exported_symbol,_kirino_*',
-         '-I', source / 'include', '-I', ROOT / 'core/src',
-         '-I', prefix / 'include', *sorted(source.rglob('*.mm')),
+         *compiled,
          '-Xlinker', '-force_load', '-Xlinker', root / 'core/libkirino_core.a',
          '-Xlinker', '-force_load', '-Xlinker', root / 'core/libkirino_analysis.a',
          '-L', prefix / 'lib', '-lavformat', '-lavcodec', '-lavfilter', '-lavutil', '-lswscale', '-lswresample',
@@ -235,13 +276,16 @@ def build_slice(destination, prefix, root, log, jobs, sdk_version, *, sbom=None)
          '-framework', 'Foundation', '-framework', 'CoreMedia', '-framework', 'CoreVideo',
          '-framework', 'AudioToolbox', '-framework', 'CoreGraphics', '-framework', 'IOSurface',
          '-framework', 'Metal', '-o', binary], log)
+    create_debug_symbols(binary, framework_symbols(framework), log)
+    run(['xcrun', 'strip', '-S', binary], log)
     validate_exports(binary, 'kirino_', (framework / 'Headers').glob('*.h'))
     closure = runtime_closure(binary, [prefix / 'lib'])
     libraries = root / 'libraries'
     if libraries.exists():
         shutil.rmtree(libraries)
     libraries.mkdir()
-    frameworks = native_frameworks(closure, destination, libraries, log, sdk_version)
+    frameworks = native_frameworks(closure, destination, libraries, log, sdk_version,
+                                   symbols=prefix / 'dSYMs')
     install_names = {
         subprocess.check_output(['otool', '-D', source], text=True).splitlines()[-1].strip():
         framework_install_name(frameworks[name].stem, destination)
@@ -272,6 +316,14 @@ def merge_macos_frameworks(frameworks, root, log):
     shutil.copytree(frameworks[0], merged, symlinks=True)
     run(['lipo', '-create', *(framework / binary_path for framework in frameworks),
          '-output', merged / binary_path], log)
+    symbols = framework_symbols(merged)
+    if symbols.exists():
+        shutil.rmtree(symbols)
+    shutil.copytree(framework_symbols(frameworks[0]), symbols)
+    dwarf = Path('Contents/Resources/DWARF') / name
+    run(['lipo', '-create', *(framework_symbols(framework) / dwarf for framework in frameworks),
+         '-output', symbols / dwarf], log)
+    validate_debug_symbols(merged / binary_path, symbols)
     run(['codesign', '--force', '--sign', '-', '--timestamp=none', merged], log)
     return merged
 
@@ -366,6 +418,8 @@ def generate(args):
         prefix = Path(path).resolve()
         manifest_hash = verify_prefix(prefix, destination, media_extension=destination.startswith('macos-'))
         identity = json.loads((prefix / 'manifest.json').read_text())['identity']
+        if identity.get('debug_symbols') is not True:
+            raise ValueError(f'dependency prefix with dSYMs required; rebuild dependencies: {destination}')
         if identity['lock']['dependencies'] != lock['dependencies']:
             raise ValueError(f'dependency lock mismatch: {destination}')
         if 'work_source_hashes' in identity:
@@ -426,11 +480,12 @@ def generate(args):
                 if DESTINATIONS[destination][0] == 'macosx':
                     macos_frameworks.append(selected)
                 else:
-                    command += ['-framework', selected]
+                    command += ['-framework', selected, '-debug-symbols', framework_symbols(selected)]
             if macos_frameworks:
-                command += ['-framework', merge_macos_frameworks(
-                    macos_frameworks, root / 'macos-universal', log)]
+                selected = merge_macos_frameworks(macos_frameworks, root / 'macos-universal', log)
+                command += ['-framework', selected, '-debug-symbols', framework_symbols(selected)]
             run([*command, '-output', artifacts / f'{target}.xcframework'], log)
+            validate_xcframework_symbols(artifacts / f'{target}.xcframework')
         mac_roots = {d: root / d for d in bindings if d.startswith('macos-')}
         if mac_roots:
             build_reader(mac_roots, artifacts / f'{READER}.xcframework', log)

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -154,6 +155,13 @@ def build_native(destination, prefix, root, log, jobs, configuration='Debug',
         configure.extend(f'-DCMAKE_{language}_FLAGS={APP_EXTENSION_FLAG}'
                          for language in ('C', 'CXX', 'OBJCXX'))
         target = 'kirino_media_reader'
+    if package_archives:
+        from dependencies import debug_prefix_flags
+        flags = ['-g', *debug_prefix_flags(prefix)]
+        if media_extension:
+            flags.append(APP_EXTENSION_FLAG)
+        configure.extend(f'-DCMAKE_{language}_FLAGS={shlex.join(flags)}'
+                         for language in ('C', 'CXX', 'OBJCXX'))
     core = root / 'core'
     run(['cmake', '-S', ROOT, '-B', core, *configure], log)
     run(['cmake', '--build', core, '--target', target, '--parallel', str(jobs)], log)

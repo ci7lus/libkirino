@@ -8,7 +8,7 @@
 | [0002-yadif-metal-errors-and-coordinate-bounds](0002-yadif-metal-errors-and-coordinate-bounds.patch) | YADIFのMetal処理で発生したエラーを呼び出し元に返します。シェーダーの読み取り座標を、対象フィールドと同じパリティの行に収めます。 |
 | [0003-mpegts-recognize-arib-superimpose](0003-mpegts-recognize-arib-superimpose.patch) | MPEG-TSのデータコンポーネント0x0008で、コンポーネントタグ0x30〜0x37を字幕、0x38〜0x3fを文字スーパーとして識別します。 |
 | [0004-mpegts-stream-retirement](0004-mpegts-stream-retirement.patch) | 除去されたMPEG-TSストリームのPESとパーサーに残るデータを個別に排出します。圧縮データに容量上限を設け、打ち切り位置以降の入力を計数します。 |
-| [0005-video-storage-admission](0005-video-storage-admission.patch) | デコード用の映像バッファを割り当てる際に容量を予約し、所有者が解放するまで使用量に計上します。 |
+| [0005-video-storage-admission](0005-video-storage-admission.patch) | デコード用の映像バッファを割り当てる際に容量を予約し、所有者が解放するまで使用量に計上します。VideoToolboxへ渡す設定データと形式情報は、作成後にもOSがメモリーを確保するため、作成前に必要な容量をまとめて予約します。 |
 | [0006-yadif-operation-texture-cache](0006-yadif-operation-texture-cache.patch) | MetalのテクスチャキャッシュをYADIFの処理単位で管理します。 |
 | [0007-parser-storage-admission](0007-parser-storage-admission.patch) | H.264・HEVCのNAL配列、RBSP、パラメーターセットなどの容量を、対応する所有者が解放するまで計上します。 |
 | [0008-aac-element-side-data](0008-aac-element-side-data.patch) | AAC・AAC-LATMで、DSEのペイロードと適用したPCEを符号化順にフレームの付加データとして渡します。 |

@@ -199,7 +199,7 @@
  } VTHWFrame;
  
  static void videotoolbox_buffer_release(void *opaque, uint8_t *data)
-@@ -74,44 +77,221 @@
+@@ -74,44 +77,224 @@
      VTHWFrame *ref = (VTHWFrame *)data;
      av_buffer_unref(&ref->hw_frames_ctx);
      CVPixelBufferRelease(ref->pixbuf);
@@ -209,31 +209,41 @@
  }
  
 -int ff_videotoolbox_buffer_copy(VTContext *vtctx,
+-                                const uint8_t *buffer,
+-                                uint32_t size)
++/* Bookkeeping CoreFoundation adds to one object, including a debug description
++ * built later. Extension data is admitted separately at its actual size. */
++#define VT_STORAGE_OBJECT_OVERHEAD 8192
++
 +typedef union VTStorageBlock {
-+    struct { AVBufferRef *lease; size_t size; } storage;
++    size_t size;
 +    max_align_t alignment;
 +} VTStorageBlock;
 +
 +typedef struct VTStorageAllocator {
 +    atomic_uint references;
-+    const AVVideoStorageHooks *hooks;
-+    int error;
++    AVBufferRef *lease;
 +} VTStorageAllocator;
 +
 +static int videotoolbox_storage_reserve(const AVVideoStorageHooks *hooks,
 +                                       size_t bytes, AVBufferRef **lease)
-+{
+ {
+-    void *tmp;
 +    AVVideoStorageRequest request = { .kind = AV_VIDEO_STORAGE_WORKSPACE, .bytes = bytes };
 +    *lease = NULL;
 +    return hooks ? hooks->reserve(hooks->opaque, &request, lease) : 0;
 +}
-+
+ 
+-    tmp = av_fast_realloc(vtctx->bitstream,
+-                          &vtctx->allocated_size,
+-                          size);
 +static void videotoolbox_allocation_failed(const AVVideoStorageHooks *hooks)
 +{
 +    if (hooks && hooks->allocation_failed)
 +        hooks->allocation_failed(hooks->opaque);
 +}
-+
+ 
+-    if (!tmp)
 +static const void *videotoolbox_allocator_retain(const void *opaque)
 +{
 +    VTStorageAllocator *owner = (VTStorageAllocator *)opaque;
@@ -244,46 +254,29 @@
 +static void videotoolbox_allocator_release(const void *opaque)
 +{
 +    VTStorageAllocator *owner = (VTStorageAllocator *)opaque;
-+    if (atomic_fetch_sub_explicit(&owner->references, 1, memory_order_acq_rel) == 1)
++    if (atomic_fetch_sub_explicit(&owner->references, 1, memory_order_acq_rel) == 1) {
++        AVBufferRef *lease = owner->lease;
 +        av_free(owner);
++        av_buffer_unref(&lease);
++    }
 +}
 +
 +static void *videotoolbox_allocator_allocate(CFIndex bytes, CFOptionFlags flags, void *opaque)
 +{
-+    VTStorageAllocator *owner = opaque;
 +    VTStorageBlock *block;
-+    AVBufferRef *lease = NULL;
-+    size_t size;
-+    if (!owner->hooks || bytes <= 0 || (uint64_t)bytes > SIZE_MAX - sizeof(*block))
++    if (bytes <= 0 || (uint64_t)bytes > SIZE_MAX - sizeof(*block))
 +        return NULL;
-+    size = bytes + sizeof(*block);
-+    int ret = videotoolbox_storage_reserve(owner->hooks, size, &lease);
-+    if (ret < 0) {
-+        if (!owner->error) owner->error = ret;
++    block = av_malloc(bytes + sizeof(*block));
++    if (!block)
 +        return NULL;
-+    }
-+    block = av_malloc(size);
-+    if (!block) {
-+        av_buffer_unref(&lease);
-+        if (!owner->error) owner->error = AVERROR(ENOMEM);
-+        videotoolbox_allocation_failed(owner->hooks);
-+        return NULL;
-+    }
-+    block->storage.lease = lease;
-+    block->storage.size = bytes;
++    block->size = bytes;
 +    return block + 1;
 +}
 +
 +static void videotoolbox_allocator_deallocate(void *pointer, void *opaque)
 +{
-+    VTStorageBlock *block;
-+    AVBufferRef *lease;
-+    if (!pointer)
-+        return;
-+    block = (VTStorageBlock *)pointer - 1;
-+    lease = block->storage.lease;
-+    av_free(block);
-+    av_buffer_unref(&lease);
++    if (pointer)
++        av_free((VTStorageBlock *)pointer - 1);
 +}
 +
 +static void *videotoolbox_allocator_reallocate(void *pointer, CFIndex bytes,
@@ -301,27 +294,34 @@
 +    if (!replacement)
 +        return NULL;
 +    block = (VTStorageBlock *)pointer - 1;
-+    memcpy(replacement, pointer, FFMIN(bytes, block->storage.size));
++    memcpy(replacement, pointer, FFMIN(bytes, block->size));
 +    videotoolbox_allocator_deallocate(pointer, opaque);
 +    return replacement;
 +}
 +
-+static CFAllocatorRef videotoolbox_allocator_create(AVCodecContext *avctx, VTStorageAllocator **out)
++/* CoreFoundation and CoreMedia crash when an allocation inside an object is
++ * refused, and may allocate from a retained object after the codec context is
++ * gone. Admit the whole object here, where refusal is an ordinary error. The
++ * allocator then never consults the borrowed hooks; it owns the lease until the
++ * last object using it is freed. */
++static CFAllocatorRef videotoolbox_allocator_create(AVCodecContext *avctx, size_t data_size)
 +{
 +    VTStorageAllocator *owner;
 +    CFAllocatorContext context = {0};
 +    CFAllocatorRef allocator;
-+    *out = NULL;
-+    if (!avctx->video_storage)
-+        return kCFAllocatorDefault;
++    AVBufferRef *lease;
++    if (data_size > SIZE_MAX - VT_STORAGE_OBJECT_OVERHEAD ||
++        videotoolbox_storage_reserve(avctx->video_storage,
++                                     data_size + VT_STORAGE_OBJECT_OVERHEAD, &lease) < 0)
++        return NULL;
 +    owner = av_mallocz(sizeof(*owner));
 +    if (!owner) {
++        av_buffer_unref(&lease);
 +        videotoolbox_allocation_failed(avctx->video_storage);
 +        return NULL;
 +    }
 +    atomic_init(&owner->references, 1);
-+    owner->hooks = avctx->video_storage;
-+    *out = owner;
++    owner->lease = lease;
 +    context.info = owner;
 +    context.retain = videotoolbox_allocator_retain;
 +    context.release = videotoolbox_allocator_release;
@@ -329,34 +329,44 @@
 +    context.reallocate = videotoolbox_allocator_reallocate;
 +    context.deallocate = videotoolbox_allocator_deallocate;
 +    allocator = CFAllocatorCreate(kCFAllocatorDefault, &context);
-+    if (!allocator) {
-+        owner->error = AVERROR(ENOMEM);
-+        videotoolbox_allocation_failed(owner->hooks);
-+    }
++    videotoolbox_allocator_release(owner);
++    if (!allocator)
++        videotoolbox_allocation_failed(avctx->video_storage);
 +    return allocator;
-+}
-+
-+static void videotoolbox_allocator_seal_borrowed_hooks(CFAllocatorRef allocator, VTStorageAllocator *owner)
-+{
-+    if (owner)
-+        owner->hooks = NULL;
-+    if (allocator)
-+        CFRelease(allocator);
-+    if (owner)
-+        videotoolbox_allocator_release(owner);
 +}
 +
 +static CFDataRef videotoolbox_data_create(AVCodecContext *avctx, const uint8_t *bytes, size_t size)
 +{
-+    VTStorageAllocator *owner;
-+    CFAllocatorRef allocator = videotoolbox_allocator_create(avctx, &owner);
-+    CFDataRef data = NULL;
-+    if (!avctx->video_storage || allocator)
-+        data = CFDataCreate(allocator, bytes, size);
-+    if (!data && owner && !owner->error)
-+        videotoolbox_allocation_failed(owner->hooks);
-+    videotoolbox_allocator_seal_borrowed_hooks(allocator, owner);
++    CFAllocatorRef allocator;
++    CFDataRef data;
++    if (!avctx->video_storage)
++        return CFDataCreate(kCFAllocatorDefault, bytes, size);
++    allocator = videotoolbox_allocator_create(avctx, size);
++    if (!allocator)
++        return NULL;
++    data = CFDataCreate(allocator, bytes, size);
++    if (!data)
++        videotoolbox_allocation_failed(avctx->video_storage);
++    CFRelease(allocator);
 +    return data;
++}
++
++static void videotoolbox_add_data_size(const void *key, const void *value, void *opaque)
++{
++    size_t *size = opaque;
++    if (CFGetTypeID(value) == CFDataGetTypeID())
++        *size += CFDataGetLength(value);
++}
++
++/* CoreMedia copies the sample description atoms into the format description. */
++static size_t videotoolbox_extension_data_size(CFDictionaryRef extensions)
++{
++    CFDictionaryRef atoms = extensions ? CFDictionaryGetValue(extensions,
++        kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) : NULL;
++    size_t size = 0;
++    if (atoms)
++        CFDictionaryApplyFunction(atoms, videotoolbox_add_data_size, &size);
++    return size;
 +}
 +
 +static int videotoolbox_buffer_reserve(AVCodecContext *avctx, size_t required)
@@ -385,7 +395,7 @@
 +    if (!replacement) {
 +        av_buffer_unref(&lease);
 +        videotoolbox_allocation_failed(avctx->video_storage);
-+        return AVERROR(ENOMEM);
+         return AVERROR(ENOMEM);
 +    }
 +    if (vtctx->bitstream_size)
 +        memcpy(replacement, vtctx->bitstream, vtctx->bitstream_size);
@@ -396,21 +406,12 @@
 +    vtctx->bitstream_lease = lease;
 +    return 0;
 +}
-+
-+int ff_videotoolbox_buffer_copy(AVCodecContext *avctx,
-                                 const uint8_t *buffer,
-                                 uint32_t size)
- {
--    void *tmp;
--
--    tmp = av_fast_realloc(vtctx->bitstream,
--                          &vtctx->allocated_size,
--                          size);
--
--    if (!tmp)
--        return AVERROR(ENOMEM);
--
+ 
 -    vtctx->bitstream = tmp;
++int ff_videotoolbox_buffer_copy(AVCodecContext *avctx,
++                                const uint8_t *buffer,
++                                uint32_t size)
++{
 +    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
 +    int ret = videotoolbox_buffer_reserve(avctx, size);
 +    if (ret < 0)
@@ -443,11 +444,10 @@
      memcpy(vtctx->bitstream + vtctx->bitstream_size, buffer, size);
      vtctx->bitstream_size += size;
  
-@@ -166,6 +346,16 @@
-     if (!buf) {
+@@ -167,6 +350,16 @@
          av_freep(&data);
          return AVERROR(ENOMEM);
-+    }
+     }
 +    if (avctx->video_storage) {
 +        const AVVideoStorageHooks *hooks = avctx->video_storage;
 +        AVVideoStorageRequest request = { .kind = AV_VIDEO_STORAGE_IMAGE,
@@ -457,10 +457,11 @@
 +            av_buffer_unref(&buf);
 +            return ret;
 +        }
-     }
++    }
      frame->buf[0] = buf;
  
-@@ -220,12 +410,18 @@
+     fdd = frame->private_ref;
+@@ -220,12 +413,18 @@
      int pps_size = escape_ps(NULL, h->ps.pps->data, h->ps.pps->data_size);
      int vt_extradata_size;
      uint8_t *vt_extradata;
@@ -480,7 +481,7 @@
  
      p = vt_extradata;
  
-@@ -250,8 +446,9 @@
+@@ -250,8 +449,9 @@
      if (vtctx)
          memcpy(vtctx->sps, h->ps.sps->data + 1, 3);
  
@@ -491,7 +492,7 @@
      return data;
  }
  
-@@ -269,12 +466,16 @@
+@@ -269,12 +469,16 @@
      uint8_t *p;
      int vt_extradata_size = 23 + 3 + 3 + 3;
      uint8_t *vt_extradata;
@@ -509,7 +510,7 @@
              num_##t##ps++; \
          } \
      }
-@@ -283,9 +484,14 @@
+@@ -283,9 +487,14 @@
      COUNT_SIZE_PS(S, s)
      COUNT_SIZE_PS(P, p)
  
@@ -525,7 +526,7 @@
      p = vt_extradata;
  
      /* unsigned int(8) configurationVersion = 1; */
-@@ -411,8 +617,9 @@
+@@ -411,8 +620,9 @@
  
      av_assert0(p - vt_extradata == vt_extradata_size);
  
@@ -536,7 +537,7 @@
      return data;
  }
  
-@@ -421,11 +628,10 @@
+@@ -421,11 +631,10 @@
                                       const uint8_t *buffer,
                                       uint32_t size)
  {
@@ -549,12 +550,15 @@
      }
  
      return 0;
-@@ -459,15 +665,9 @@
+@@ -459,16 +668,10 @@
                                              uint32_t size)
  {
      VTContext *vtctx = avctx->internal->hwaccel_priv_data;
 -    void *tmp;
--
++    int ret = videotoolbox_buffer_reserve(avctx, (size_t)vtctx->bitstream_size + size + 4);
++    if (ret < 0)
++        return ret;
+ 
 -    tmp = av_fast_realloc(vtctx->bitstream,
 -                          &vtctx->allocated_size,
 -                          vtctx->bitstream_size+size+4);
@@ -562,13 +566,11 @@
 -        return AVERROR(ENOMEM);
 -
 -    vtctx->bitstream = tmp;
-+    int ret = videotoolbox_buffer_reserve(avctx, (size_t)vtctx->bitstream_size + size + 4);
-+    if (ret < 0)
-+        return ret;
- 
+-
      AV_WB32(vtctx->bitstream + vtctx->bitstream_size, size);
      memcpy(vtctx->bitstream + vtctx->bitstream_size + 4, buffer, size);
-@@ -529,6 +729,7 @@
+ 
+@@ -529,6 +732,7 @@
          return 0;
  
      av_freep(&vtctx->bitstream);
@@ -576,7 +578,7 @@
      if (vtctx->frame)
          CVPixelBufferRelease(vtctx->frame);
  
-@@ -560,6 +761,14 @@
+@@ -560,6 +764,14 @@
      }
  
      ref = (VTHWFrame *)frame->buf[0]->data;
@@ -591,7 +593,7 @@
  
      if (ref->pixbuf)
          CVPixelBufferRelease(ref->pixbuf);
-@@ -770,7 +979,7 @@
+@@ -770,7 +982,7 @@
      return status;
  }
  
@@ -600,16 +602,16 @@
                                                                     CFDictionaryRef decoder_spec,
                                                                     int width,
                                                                     int height)
-@@ -778,12 +987,21 @@
+@@ -778,12 +990,22 @@
      CMFormatDescriptionRef cm_fmt_desc;
      OSStatus status;
  
 -    status = CMVideoFormatDescriptionCreate(kCFAllocatorDefault,
-+    VTStorageAllocator *owner;
-+    CFAllocatorRef allocator = videotoolbox_allocator_create(avctx, &owner);
-+    if (avctx->video_storage && !allocator) {
-+        videotoolbox_allocator_seal_borrowed_hooks(allocator, owner);
-+        return NULL;
++    CFAllocatorRef allocator = kCFAllocatorDefault;
++    if (avctx->video_storage) {
++        allocator = videotoolbox_allocator_create(avctx, videotoolbox_extension_data_size(decoder_spec));
++        if (!allocator)
++            return NULL;
 +    }
 +    status = CMVideoFormatDescriptionCreate(allocator,
                                              codec_type,
@@ -617,13 +619,14 @@
                                              height,
                                              decoder_spec, // Dictionary of extension
                                              &cm_fmt_desc);
-+    if (status == kCMFormatDescriptionError_AllocationFailed && owner && !owner->error)
-+        videotoolbox_allocation_failed(owner->hooks);
-+    videotoolbox_allocator_seal_borrowed_hooks(allocator, owner);
++    if (allocator)
++        CFRelease(allocator);
++    if (status == kCMFormatDescriptionError_AllocationFailed)
++        videotoolbox_allocation_failed(avctx->video_storage);
  
      if (status)
          return NULL;
-@@ -853,6 +1071,11 @@
+@@ -853,6 +1075,11 @@
                              kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
                           kCFBooleanTrue);
  
@@ -635,7 +638,7 @@
      avc_info = CFDictionaryCreateMutable(kCFAllocatorDefault,
                                           1,
                                           &kCFTypeDictionaryKeyCallBacks,
-@@ -867,11 +1090,21 @@
+@@ -867,11 +1094,21 @@
          break;
      case kCMVideoCodecType_H264 :
          data = ff_videotoolbox_avcc_extradata_create(avctx);
@@ -657,7 +660,7 @@
          if (data)
              CFDictionarySetValue(avc_info, CFSTR("hvcC"), data);
          break;
-@@ -985,7 +1218,7 @@
+@@ -985,7 +1222,7 @@
          return -1;
      }
  
@@ -666,7 +669,7 @@
                                                                  decoder_spec,
                                                                  avctx->width,
                                                                  avctx->height);
-@@ -1016,6 +1249,21 @@
+@@ -1016,6 +1253,21 @@
      if (buf_attr)
          CFRelease(buf_attr);
  
@@ -688,19 +691,18 @@
      switch (status) {
      case kVTVideoDecoderNotAvailableNowErr:
          av_log(avctx, AV_LOG_VERBOSE, "VideoToolbox session not available.\n");
-@@ -1144,9 +1392,8 @@
+@@ -1144,9 +1396,8 @@
                                           const uint8_t *buffer,
                                           uint32_t size)
  {
 -    VTContext *vtctx = avctx->internal->hwaccel_priv_data;
--
+ 
 -    return ff_videotoolbox_buffer_copy(vtctx, buffer, size);
-+
 +    return ff_videotoolbox_buffer_copy(avctx, buffer, size);
  }
  
  static int videotoolbox_mpeg_decode_slice(AVCodecContext *avctx,
-@@ -1169,14 +1416,13 @@
+@@ -1169,14 +1420,13 @@
                                             const uint8_t *buffer,
                                             uint32_t size)
  {
@@ -716,7 +718,7 @@
  }
  
  static int videotoolbox_prores_decode_slice(AVCodecContext *avctx,
-@@ -1202,9 +1448,8 @@
+@@ -1202,9 +1452,8 @@
                                             const uint8_t *buffer,
                                             uint32_t size)
  {

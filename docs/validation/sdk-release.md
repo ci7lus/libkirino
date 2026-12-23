@@ -8,6 +8,29 @@ Xcodeで`https://github.com/ci7lus/libkirino.git`をパッケージ依存関係�
 手動で導入する場合は、同じリリースから`KirinoPlayer-<タグ>.zip`と`SHA256SUMS`を取得します。`shasum -a 256`でZIPのSHA-256を求め、対応する行と照合してください。ZIPを展開し、`KirinoPlayer`ディレクトリをXcodeのローカルパッケージとして追加します。  
 macOSのMediaExtensionには同じパッケージの[`KirinoMediaReader`](../guides/media-reader.md)を使います。SDKに同梱する`CorrespondingSource.tar.xz`は、リリースの`KirinoPlayer-<タグ>-Source.tar.xz`からも取得できます。展開した`libkirino-source/packaging/REBUILD.md`に、SDKの再ビルド手順と、[変更したFFmpegでアプリと拡張を再リンクする手順](../../packaging/REBUILD.md#relink-reader)があります。
 
+## クラッシュ情報を解析する
+
+動的ライブラリのXCFrameworkには各環境のバイナリと同じUUIDのdSYMが同梱されます。SDKのZIPとSwiftPM用の各XCFrameworkのZIPの両方に含まれます。展開後の配置は`<名前>.xcframework/<環境>/dSYMs/<名前>.framework.dSYM`です。  
+`KirinoPlayer`のSwiftソースはアプリのビルド時にコンパイルされ、静的ライブラリの`KirinoMediaReader`は拡張のバイナリへリンクされます。この2つに専用のdSYMは同梱されません。アプリと拡張のRelease構成でDebug Information Formatを`DWARF with dSYM File`（`DEBUG_INFORMATION_FORMAT=dwarf-with-dsym`）に設定し、配布したアプリのXcodeアーカイブを保管してください。  
+解析するクラッシュ情報のBinary Imagesセクションで、対象のライブラリ、アーキテクチャ、UUIDを確認します。同じリリースのSDKを展開し、次の例でバイナリとdSYMのUUIDを照合してください。macOSのUniversal版はarm64とx86_64のUUIDがそれぞれ表示されます。
+
+```sh
+SLICE=Artifacts/KirinoAppleBridge.xcframework/macos-arm64_x86_64
+DSYM="$SLICE/dSYMs/KirinoAppleBridge.framework.dSYM"
+xcrun dwarfdump --uuid "$SLICE/KirinoAppleBridge.framework/KirinoAppleBridge"
+xcrun dwarfdump --uuid "$DSYM"
+```
+
+Xcodeでの解析には展開したdSYMを利用します。コマンドでアドレスを調べる場合は、`LOAD_ADDRESS`にBinary Imagesにある対象ライブラリの先頭アドレス、`CRASH_ADDRESS`に調べるスタックフレームのアドレスを設定し、次を実行してください。`-arch`にはクラッシュ情報のアーキテクチャを指定します。
+
+```sh
+atos -arch arm64 -o "$DSYM/Contents/Resources/DWARF/KirinoAppleBridge" \
+  -l "$LOAD_ADDRESS" "$CRASH_ADDRESS"
+```
+
+最適化のため、インライン展開などでソース行とスタックフレームが1対1で対応しない場合があります。ビルド時のローカルパスは固定のパスに置換され、dSYMにソース本文は含まれません。コードを確認するには同じリリースの対応ソースを使ってください。  
+別のビルドのdSYMは、ソースとバージョンが同じでもUUIDが異なると使えません。配布したバイナリに対応するdSYMを保管してください。詳細はAppleの[dSYMの確認手順](https://developer.apple.com/documentation/xcode/locating-a-missing-debug-symbol-file)を参照してください。
+
 ## GitHub Actionsで公開する
 
 PRを自動作成するには、リポジトリの**Settings → Actions → General**で**Allow GitHub Actions to create and approve pull requests**を有効にします。

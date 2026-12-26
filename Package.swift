@@ -27,68 +27,68 @@ let package = Package(
     .binaryTarget(
       name: "KirinoAppleBridge",
       url:
-        "https://github.com/ci7lus/libkirino/releases/download/v0.2.0/KirinoAppleBridge.xcframework.zip",
-      checksum: "6dec377e655126c6d7c093c7b7f638805adcc6695300d0f780e7123bbd5fa9e3"),
+        "https://github.com/ci7lus/libkirino/releases/download/v0.2.1/KirinoAppleBridge.xcframework.zip",
+      checksum: "cce3582bbf6889c5f8b4c7355c43af35725d747d9214862f9ba13afa2dbb9a2f"),
     .binaryTarget(
       name: "KirinoNative_aribcaption",
       url:
-        "https://github.com/ci7lus/libkirino/releases/download/v0.2.0/KirinoNative_aribcaption.xcframework.zip",
-      checksum: "31116f8d112c15e0fc13012898d05144a518102fb375d620af0025b804bc357e"),
+        "https://github.com/ci7lus/libkirino/releases/download/v0.2.1/KirinoNative_aribcaption.xcframework.zip",
+      checksum: "e4bc48fb8979b769c9fed2f781d41ec7d784de56a7654472e3852128f15048dc"),
     .binaryTarget(
       name: "KirinoNative_aribtlv_0",
       url:
-        "https://github.com/ci7lus/libkirino/releases/download/v0.2.0/KirinoNative_aribtlv_0.xcframework.zip",
-      checksum: "f13bd087d3b98982ea9ac2762324b2c6b429d26f96ad503a1ee62d81a5c05a0a"),
+        "https://github.com/ci7lus/libkirino/releases/download/v0.2.1/KirinoNative_aribtlv_0.xcframework.zip",
+      checksum: "4b8d449b541f54e3ea913ec4348c2a34e628f24353eb949599a631d21903fae7"),
     .binaryTarget(
       name: "KirinoNative_avcodec_63",
       url:
-        "https://github.com/ci7lus/libkirino/releases/download/v0.2.0/KirinoNative_avcodec_63.xcframework.zip",
-      checksum: "d6f1af62352792da68c53e10275372f5b68cef73491630943edbb064b967aa9a"),
+        "https://github.com/ci7lus/libkirino/releases/download/v0.2.1/KirinoNative_avcodec_63.xcframework.zip",
+      checksum: "58f3cbf64dbf7af3d1cb97fe875d9a5a9ca0e0dfa14491d9f03d09688aaad1aa"),
     .binaryTarget(
       name: "KirinoNative_avfilter_12",
       url:
-        "https://github.com/ci7lus/libkirino/releases/download/v0.2.0/KirinoNative_avfilter_12.xcframework.zip",
-      checksum: "6af800089f816fad4178061f03c2f9af334059f345da925617faf09f6f628b54"),
+        "https://github.com/ci7lus/libkirino/releases/download/v0.2.1/KirinoNative_avfilter_12.xcframework.zip",
+      checksum: "a0fc20521c7fce9de5c964b892ff2d093014d67a74d4d46f8561798d791a6ef4"),
     .binaryTarget(
       name: "KirinoNative_avformat_63",
       url:
-        "https://github.com/ci7lus/libkirino/releases/download/v0.2.0/KirinoNative_avformat_63.xcframework.zip",
-      checksum: "51635ea095567fd23f105418aff76d5d77eb3fb9c2bb73933b64ce9012618937"),
+        "https://github.com/ci7lus/libkirino/releases/download/v0.2.1/KirinoNative_avformat_63.xcframework.zip",
+      checksum: "dbc84eb2fc3383efd018346abf15aeb11e57da1faef3d3a510327561f4e9b5e5"),
     .binaryTarget(
       name: "KirinoNative_avutil_61",
       url:
-        "https://github.com/ci7lus/libkirino/releases/download/v0.2.0/KirinoNative_avutil_61.xcframework.zip",
-      checksum: "82cfee32155b21467920896dcb6159e3bf0d5b82aafe62f9b6b4fb9b0b686970"),
+        "https://github.com/ci7lus/libkirino/releases/download/v0.2.1/KirinoNative_avutil_61.xcframework.zip",
+      checksum: "ae49d4e82d1b2d7304a2aca61a4ed02cecf51c445fc88b8cb63fdf14d6fac626"),
     .binaryTarget(
       name: "KirinoNative_plutosvg_0",
       url:
-        "https://github.com/ci7lus/libkirino/releases/download/v0.2.0/KirinoNative_plutosvg_0.xcframework.zip",
-      checksum: "49bb1954b570537a9d02c9cefc3fdb7e5eb866cb7ea0d69b00447de041791a48"),
+        "https://github.com/ci7lus/libkirino/releases/download/v0.2.1/KirinoNative_plutosvg_0.xcframework.zip",
+      checksum: "4713c1fe149159e707bfe5191f2a7fa030bd5ac2db9b64004d3a5c8a99bcc986"),
     .binaryTarget(
       name: "KirinoNative_plutovg_1",
       url:
-        "https://github.com/ci7lus/libkirino/releases/download/v0.2.0/KirinoNative_plutovg_1.xcframework.zip",
-      checksum: "096292d8ca971afea272477522665b290a03370dae6ba0714b22992de4bfc6da"),
+        "https://github.com/ci7lus/libkirino/releases/download/v0.2.1/KirinoNative_plutovg_1.xcframework.zip",
+      checksum: "c679f49b0ce15d5aef27c60aafbaa988c57905032bcc78423d1ebc1430ba5aac"),
     .binaryTarget(
       name: "KirinoNative_png16_16",
       url:
-        "https://github.com/ci7lus/libkirino/releases/download/v0.2.0/KirinoNative_png16_16.xcframework.zip",
-      checksum: "6556c9889c7e8246a8348061b0cc000d871b2cfb0e7e510438978037f6d82c07"),
+        "https://github.com/ci7lus/libkirino/releases/download/v0.2.1/KirinoNative_png16_16.xcframework.zip",
+      checksum: "4501db16f3b7bfa7d5884868ac6dce2a372ac94bf83f07673dcb63bff63258a3"),
     .binaryTarget(
       name: "KirinoNative_swresample_7",
       url:
-        "https://github.com/ci7lus/libkirino/releases/download/v0.2.0/KirinoNative_swresample_7.xcframework.zip",
-      checksum: "8d869f1e4f03849ed2c59362afbbe08c1f1f62f6bfce08ec238b58c2c17139a5"),
+        "https://github.com/ci7lus/libkirino/releases/download/v0.2.1/KirinoNative_swresample_7.xcframework.zip",
+      checksum: "8cf0269503089d19543b6242657ad774ee90ec494179266daba6c41d58790e10"),
     .binaryTarget(
       name: "KirinoNative_swscale_10",
       url:
-        "https://github.com/ci7lus/libkirino/releases/download/v0.2.0/KirinoNative_swscale_10.xcframework.zip",
-      checksum: "8053a20de84b6d487f5b0381a8709bfdc2432cd6608edcb127f9532fb7b498d6"),
+        "https://github.com/ci7lus/libkirino/releases/download/v0.2.1/KirinoNative_swscale_10.xcframework.zip",
+      checksum: "0dfbd1ebd0a5116c7980296e37abf2f8b8ac783c8562064a7fe3336a49015f65"),
     .binaryTarget(
       name: "KirinoMediaReader",
       url:
-        "https://github.com/ci7lus/libkirino/releases/download/v0.2.0/KirinoMediaReader.xcframework.zip",
-      checksum: "f3294abfd3026532c52351350207bc4f73ee64e6109add81e964b5eaf6cdc09e"),
+        "https://github.com/ci7lus/libkirino/releases/download/v0.2.1/KirinoMediaReader.xcframework.zip",
+      checksum: "39c9a5239c17aa40403d04f342efaf8ad4577c6c983fc0ee2027d2ec16eb19a3"),
     .target(
       name: "KirinoPlayer",
       dependencies: [

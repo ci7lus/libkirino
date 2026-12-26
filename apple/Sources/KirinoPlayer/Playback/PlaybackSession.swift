@@ -2094,6 +2094,8 @@ public actor PlaybackSession {
   private let intent = PlaybackIntent()
   private var playbackRate: Double = 1
   private var dvrTemporaryRate: Double?
+  /// The rate media is consumed at, which differs from the chosen one while catching up.
+  private var consumptionRate: Double { dvrTemporaryRate ?? playbackRate }
   private var dvrReturnID: UUID?
   private var dvrReturnGate: DVRReturnCommitGate?
   private var dvrPlaybackMode = DVRPlaybackMode.history
@@ -4890,7 +4892,7 @@ public actor PlaybackSession {
     }
     return limits.steadyMonitorInterval(
       videoLead: CMTimeSubtract(videoSupply.submittedEnd, positionClock.cmTime),
-      rate: playbackRate)
+      rate: consumptionRate)
   }
 
   private func monitorStep(id: UUID) async -> PlaybackMonitorInterval? {
@@ -5575,7 +5577,7 @@ public actor PlaybackSession {
       pending.first(.audio) != nil
     else { return false }
     return limits.audioCanWait(
-      lead: CMTimeSubtract(audioSupply.submittedEnd, position), rate: playbackRate)
+      lead: CMTimeSubtract(audioSupply.submittedEnd, position), rate: consumptionRate)
   }
 
   private var hasPendingAudio: Bool {
@@ -6138,7 +6140,7 @@ public actor PlaybackSession {
       rate: state == .playing && anchored && startup == .running && !outputRecovering
         && !audioInterruption.blocksOutput && !audioRoute.blocksOutput
         && hasEffectiveOutput
-        ? (dvrTemporaryRate ?? playbackRate) : 0
+        ? consumptionRate : 0
     )
   }
   private func setState(_ value: PlaybackState) {

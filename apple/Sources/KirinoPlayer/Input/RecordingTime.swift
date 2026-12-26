@@ -115,4 +115,15 @@ public struct RecordingTimeInformation: Sendable, Equatable {
       knownSeekRange = nil
     }
   }
+  /// Whether only the observed end and the read counters, which move with every read, differ.
+  func differsOnlyInReadProgress(from other: Self) -> Bool {
+    sourceID == other.sourceID && headObservation == other.headObservation
+      && tailObservation == other.tailObservation && duration == other.duration
+      && observedStart == other.observedStart
+      && (observedEnd == nil) == (other.observedEnd == nil)
+      && confidence == other.confidence && basis == other.basis && reason == other.reason
+      && mediaTimelineDiscontinuous == other.mediaTimelineDiscontinuous
+      && originObserved == other.originObserved && completeInput == other.completeInput
+      && observedBegin == other.observedBegin && knownSeekRange == other.knownSeekRange
+  }
 }

@@ -605,6 +605,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       kirino_apple_worker_input_info(worker, &format)
       var time = recordingTime(worker)
       var capabilities = prepared.capabilities(for: opened.raw, format: format, time: time)
+      var reportedCapabilities = capabilities
       let summary = copyCatalog(catalog, capabilities: capabilities)
       kirino_media_catalog_release(catalog)
       var attachedApplication: (observation: MMTApplicationReception, service: PlaybackServiceID)?
@@ -1009,10 +1010,10 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           _ = events.send(.seekPrepared(.end, generation: generation))
         }
         time = recordingTime(worker)
-        let currentCapabilities = prepared.capabilities(
-          for: opened.raw, format: format, time: time)
-        if currentCapabilities != capabilities {
-          capabilities = currentCapabilities
+        capabilities = prepared.capabilities(for: opened.raw, format: format, time: time)
+        // Live input moves its read position on every pass. Published information carries it.
+        if !capabilities.differsOnlyInReadProgress(from: reportedCapabilities) {
+          reportedCapabilities = capabilities
           guard events.send(.capabilities(capabilities, generation: generation)) else {
             return
           }

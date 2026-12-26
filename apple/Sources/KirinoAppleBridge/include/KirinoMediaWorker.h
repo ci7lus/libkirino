@@ -123,6 +123,15 @@ KirinoStatus kirino_apple_worker_open_prepared(KirinoAppleOpenInput **, KirinoAn
                                                KirinoAppleWorker **, KirinoDemuxOpenInfo *,
                                                KirinoAppleFailureDetail *);
 
+/* How a decoded picture became an output picture. NONE is not video or not
+ * observed. Film restored from 3:2 pulldown is INVERSE_TELECINE. */
+typedef enum {
+  KIRINO_APPLE_VIDEO_PROCESSING_NONE,
+  KIRINO_APPLE_VIDEO_PROCESSING_PROGRESSIVE,
+  KIRINO_APPLE_VIDEO_PROCESSING_DEINTERLACED,
+  KIRINO_APPLE_VIDEO_PROCESSING_INVERSE_TELECINE
+} KirinoAppleVideoProcessing;
+
 typedef struct {
   KirinoMediaKind kind;
   KirinoTrackID track_id;
@@ -137,6 +146,7 @@ typedef struct {
   uint8_t video_output_index;
   KirinoSourcePosition source_position;
   bool video_software_decoded;
+  KirinoAppleVideoProcessing video_processing;
 } KirinoAppleMediaView;
 
 /* All calls on one dedicated worker. Cancellation uses the retained source.
@@ -151,6 +161,8 @@ typedef struct {
   KirinoObservationID observation;
   uint64_t epoch, catalog_revision, audio_revision, video_revision;
   KirinoDecodedTrackFormat audio, video;
+  /* The last output picture of the current video decoder, ahead of display. */
+  KirinoAppleVideoProcessing video_processing;
 } KirinoApplePlaybackStatistics;
 
 /* Reads the current worker-owned decoders and demux on the worker thread.

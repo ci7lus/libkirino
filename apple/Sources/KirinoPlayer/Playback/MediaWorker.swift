@@ -858,7 +858,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           let count = kirino_apple_worker_playback_statistics(
             worker, &native, buffer.baseAddress, buffer.count)
           return WorkerPlaybackStatistics(
-            generation: generation, native: native,
+            generation: generation, native: native, deinterlace: deinterlace,
             trackBitrates: buffer.prefix(count).map(TrackBitrate.init))
         }
         lock.withLock { statisticsSnapshot = snapshot }

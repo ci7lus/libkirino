@@ -80,7 +80,7 @@ swift test --package-path apple --scratch-path .local/build/apple
 
 ## 静的解析
 
-[GitHub ActionsのCI](../.github/workflows/ci.yml)はビルドと並行してGit管理下のファイルの書式を検査し、違反があれば失敗します。C、C++、Objective-C、Objective-C++のソースとヘッダーにはclang-format 21.1.6を、SwiftにはXcode付属のswift-formatを使います。`.clang-format-ignore`に指定した生成済みの外字表は検査対象外です。
+[GitHub ActionsのCI](../.github/workflows/ci.yml)はビルドの前にGit管理下のファイルの書式を検査し、違反があればビルドに進まず失敗します。C、C++、Objective-C、Objective-C++のソースとヘッダーにはclang-format 21.1.6を、SwiftにはXcode付属のswift-formatを使います。`.clang-format-ignore`に指定した生成済みの外字表は検査対象外です。
 
 ```sh
 python3 -m venv .local/tools/ci-lint

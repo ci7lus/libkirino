@@ -36,6 +36,7 @@ BWDIF（`.bwdif`）を選ぶと、前後のフィールドでの動きと上下�
 同じ3:2の周期が2回続けて検出されると、2周期目から5フレーム分のフィールドが4枚の画像に組み直されます。出力は毎秒24000/1001フレーム（約23.976 fps）です。5フレーム分の表示時間は保たれ、音声の時刻は変わりません。  
 周期の判定に必要な先読みは最大4フレーム分（約133 ms）です。最初の周期、周期が崩れた区間、末尾の不完全な周期には、指定した方式と出力頻度が使われます。異なる入力のフィールドを組み合わせたときに細い横縞が集中する場合は、その周期の4枚のうち該当する1枚だけが補正されます。横縞が出る範囲の境界で明るさの変化が小さい方のフィールドが残り、もう一方の走査線が上下の画素を使って補間されます。圧縮ノイズや動くテロップがあると、周期が見落とされたり誤って検出されたりする場合があります。  
 復元した画像の`VideoSampleIdentity.decodedFrameSerial`は、復元に使われた最初の入力フレームの番号です。`outputIndex`は0です。  
+実際に適用されている処理は、[再生統計](#playback-statistics)の`videoProcessing`で確認できます。  
 選んだ設定は録画のシーク、`pause()`後のライブ再接続、DVRを含め、そのセッションでのすべての再生に適用されます。設定を変更するには新しいセッションを作成してください。
 
 ```swift
@@ -312,6 +313,8 @@ HLGおよびプログレッシブHEVC Main 10のPQでは、P010と元の色情�
 `decodedAudio`と`decodedVideo`から、デコーダーで判明したプロファイルとレベルも取得できます。  
 `decodedVideo.nominalFrameRate`にはデコーダーが読み取った公称FPSが入ります。  
 デコード方式は、ハードウェアの利用を確認できた場合が`.hardware`、ソフトウェアで処理した場合が`.software`、方式を特定できない場合が`.unknown`です。公称FPS、プロファイル、レベルは、取得できた項目だけが値を持ちます。  
+`videoProcessing`は、最後に処理した映像への[デインタレース](#deinterlace)の適用状態を返します。プログレッシブ映像をそのまま出力した場合は`.progressive`、補間した場合は方式と出力頻度を持つ`.deinterlaced`、逆テレシネで復元した場合は`.inverseTelecine`です。逆テレシネを有効にしていても、復元しなかった映像では`.progressive`か`.deinterlaced`になります。  
+映像の処理は表示より先に進むため、処理が切り替わるときは画面より先に値が変わります。再生の開始、シーク、映像の切り替えなどの後は、最初の映像を処理するまで`nil`です。  
 `trackBitrates`は、選択サービスで観測できた映像と音声の圧縮ビットレートをトラックごとに返します。  
 単位はbit/sです。トラックごとに、メディア時刻が連続した1秒以上の区間を観測すると値が得られます。  
 バイト数は圧縮ペイロードだけを数えます。時刻が途切れたりトラックの設定が変わったりすると、次の区間が完了するまで該当トラックの値は空になります。各値はトラックIDと観測区間を持ちます。
@@ -320,6 +323,7 @@ HLGおよびプログレッシブHEVC Main 10のPQでは、P010と元の色情�
 let tracks = await session.trackInformation()
 let statistics = await session.playbackStatistics()
 let video = statistics.decodedVideo
+let isFilmRestored = statistics.videoProcessing == .inverseTelecine
 let videoBitrate = statistics.trackBitrates.first { $0.trackID == video?.trackID }
 ```
 

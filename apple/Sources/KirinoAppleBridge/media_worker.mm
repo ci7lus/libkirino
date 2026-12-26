@@ -88,6 +88,7 @@ struct DecoderSlot {
   KirinoTrackID id{};
   KirinoTrackID public_id{};
   uint64_t media_revision = 0;
+  KirinoAppleVideoProcessing video_processing = KIRINO_APPLE_VIDEO_PROCESSING_NONE;
   CMTime minimum_time = kCMTimeInvalid;
   uint64_t alignment_offset = 0, replay_bytes = 0;
   std::chrono::steady_clock::time_point alignment_started{};
@@ -1314,6 +1315,8 @@ struct KirinoAppleWorker {
                    frame_serial,
                    output_index,
                    source_position};
+    media->view.video_processing = output_index ? KIRINO_APPLE_VIDEO_PROCESSING_DEINTERLACED
+                                                : KIRINO_APPLE_VIDEO_PROCESSING_PROGRESSIVE;
     if (clock && same_identity(clock->point.track, identity))
       media->clock = kirino::timing::bind_media_clock(
           clock, {pts.value, pts.timescale, epoch, true},
@@ -1457,8 +1460,11 @@ struct KirinoAppleWorker {
           video_sample(pending_pixel, pts, duration, view.epoch, track, view.format_id,
                        slot->public_id, slot->media_revision, film ? film->clock : frame->clock,
                        frame_serial, 0, view.source_position, out);
-      if (result == KIRINO_OK)
+      if (result == KIRINO_OK) {
         (*out)->view.video_software_decoded = !view.hardware;
+        if (film)
+          (*out)->view.video_processing = KIRINO_APPLE_VIDEO_PROCESSING_INVERSE_TELECINE;
+      }
       CVPixelBufferRelease(pending_pixel);
       pending_pixel = nullptr;
       return result;
@@ -1504,6 +1510,7 @@ struct KirinoAppleWorker {
     slot.packets.clear();
     slot.packet_bytes = 0;
     slot.ready.reset();
+    slot.video_processing = KIRINO_APPLE_VIDEO_PROCESSING_NONE;
     // The held frame precedes the random access point recovery waits for.
     slot.conversion_pending.reset();
     slot.telecine.reset();
@@ -1924,6 +1931,7 @@ struct KirinoAppleWorker {
       ++produced_audio_buffers;
     else
       ++produced_video_frames;
+    slot.video_processing = media->view.video_processing;
     slot.ready = std::move(media);
     slot.sequence = ++sequence;
     ++work_revision;
@@ -2943,6 +2951,7 @@ extern "C" size_t kirino_apple_worker_playback_statistics(KirinoAppleWorker *wor
   if (const auto *slot = worker->lane(KIRINO_MEDIA_VIDEO)) {
     out->video_revision = slot->media_revision;
     kirino_decoder_format(slot->decoder.get(), &out->video);
+    out->video_processing = slot->video_processing;
   }
   return kirino_demux_track_bitrates(worker->demux.get(), bitrates, capacity);
 }

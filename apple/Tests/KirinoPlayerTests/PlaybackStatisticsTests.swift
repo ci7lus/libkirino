@@ -5,10 +5,14 @@ import XCTest
 @testable import KirinoPlayer
 
 final class PlaybackStatisticsTests: XCTestCase, @unchecked Sendable {
+  private func fixture(_ name: String) -> URL {
+    URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+      .appendingPathComponent(".local/fixtures/\(name).ts")
+  }
+
   @OutputActor func testNativePlaybackPublishesFormatAndTrackBitrates() async throws {
-    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    let url = root.appendingPathComponent(".local/fixtures/group3-images.ts")
+    let url = fixture("group3-images")
     let backend = FakeOutput()
     backend.autoComplete = true
     let session = PlaybackSession(
@@ -66,5 +70,40 @@ final class PlaybackStatisticsTests: XCTestCase, @unchecked Sendable {
     XCTAssertTrue(stopped.trackBitrates.isEmpty)
     XCTAssertNotEqual(stopped.generation, statistics.generation)
     XCTAssertEqual(statistics.decodedVideo?.trackID, video.id)
+  }
+
+  @OutputActor func testVideoProcessingReportsWhatAppliesToTheVideo() async throws {
+    let film = DeinterlaceMode(.bwdif, output: .perFrame, inverseTelecine: true)
+    let cases: [(String, DeinterlaceMode, VideoProcessing)] = [
+      ("group3-images", film, .progressive),
+      ("audio-delivery-interlaced", film, .deinterlaced(.bwdif, output: .perFrame)),
+      ("audio-delivery-interlaced", DeinterlaceMode(), .deinterlaced(.yadif, output: .perField)),
+      ("telecine", film, .inverseTelecine),
+    ]
+    for (name, mode, expected) in cases {
+      let backend = FakeOutput()
+      backend.autoComplete = true
+      let session = PlaybackSession(
+        output: AppleOutput(backend: backend), workerFactory: { MediaWorker(deinterlace: mode) })
+      addTeardownBlock { await session.stop() }
+      // Accept one picture, so that reading ahead stops inside the film cycles.
+      backend.onVideoSample = { [weak backend] _ in backend?.videoResult = .backpressure }
+      let idle = await session.playbackStatistics()
+      XCTAssertNil(idle.videoProcessing)
+
+      _ = try await session.prepare(PlaybackSourceContext(.file(fixture(name))))
+      try await session.play()
+      let deadline = ContinuousClock.now + .seconds(6)
+      var processing = await session.playbackStatistics().videoProcessing
+      while ContinuousClock.now < deadline, processing != expected {
+        try await Task.sleep(for: .milliseconds(25))
+        processing = await session.playbackStatistics().videoProcessing
+      }
+      XCTAssertEqual(processing, expected, "\(name) \(mode)")
+
+      await session.stop()
+      let stopped = await session.playbackStatistics()
+      XCTAssertNil(stopped.videoProcessing)
+    }
   }
 }

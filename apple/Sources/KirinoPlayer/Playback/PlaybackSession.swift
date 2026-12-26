@@ -622,7 +622,7 @@ public actor PlaybackSession {
   public func playbackStatistics() -> PlaybackStatistics {
     let empty = PlaybackStatistics(
       sourceID: source?.sourceID, generation: generation, epoch: epoch, nativeEpoch: nativeEpoch,
-      decodedAudio: nil, decodedVideo: nil, trackBitrates: [])
+      decodedAudio: nil, decodedVideo: nil, videoProcessing: nil, trackBitrates: [])
     guard let catalog, let stats = run?.worker.playbackStatistics,
       stats.generation == generation, stats.nativeEpoch == nativeEpoch,
       stats.serviceID == catalog.serviceID, stats.observation == catalog.observation,
@@ -645,7 +645,9 @@ public actor PlaybackSession {
     }
     return PlaybackStatistics(
       sourceID: catalog.sourceID, generation: generation, epoch: epoch, nativeEpoch: nativeEpoch,
-      decodedAudio: decodedAudio, decodedVideo: decodedVideo, trackBitrates: trackBitrates)
+      decodedAudio: decodedAudio, decodedVideo: decodedVideo,
+      videoProcessing: decodedVideo == nil ? nil : stats.videoProcessing,
+      trackBitrates: trackBitrates)
   }
   private func currentTrackInformation() -> TrackInformationSnapshot {
     let availability: InformationState =

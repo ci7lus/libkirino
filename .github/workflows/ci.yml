@@ -10,28 +10,6 @@ permissions:
   contents: read
 
 jobs:
-  format:
-    runs-on: macos-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: clang-format
-        shell: bash
-        run: |
-          python3 -m venv .local/tools/ci-lint
-          .local/tools/ci-lint/bin/python -m pip install 'clang-format==21.1.6'
-          git ls-files -z -- '*.c' '*.cpp' '*.h' '*.hpp' '*.m' '*.mm' |
-            xargs -0 .local/tools/ci-lint/bin/clang-format --dry-run --Werror
-      - name: swift-format
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          xcrun swift-format --version
-          git ls-files -z -- '*.swift' |
-            xargs -0 xcrun swift-format lint --strict --parallel --configuration .swift-format
-
   ci:
     runs-on: macos-latest
     timeout-minutes: 45
@@ -46,6 +24,20 @@ jobs:
           brew install cmake ninja ffmpeg python@3.13
           echo "$(brew --prefix python@3.13)/libexec/bin" >> "$GITHUB_PATH"
           xcrun --sdk macosx metal -v || xcodebuild -downloadComponent MetalToolchain
+      - name: clang-format
+        shell: bash
+        run: |
+          python3 -m venv .local/tools/ci-lint
+          .local/tools/ci-lint/bin/python -m pip install 'clang-format==21.1.6'
+          git ls-files -z -- '*.c' '*.cpp' '*.h' '*.hpp' '*.m' '*.mm' |
+            xargs -0 .local/tools/ci-lint/bin/clang-format --dry-run --Werror
+      - name: swift-format
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          xcrun swift-format --version
+          git ls-files -z -- '*.swift' |
+            xargs -0 xcrun swift-format lint --strict --parallel --configuration .swift-format
       - name: Build and test with generated inputs
         env:
           CMAKE_EXPORT_COMPILE_COMMANDS: "ON"
@@ -60,7 +52,6 @@ jobs:
       - name: clang-tidy
         if: ${{ !cancelled() && (success() || hashFiles('.local/build/core/compile_commands.json') != '') }}
         run: |
-          python3 -m venv .local/tools/ci-lint
           .local/tools/ci-lint/bin/python -m pip install 'clang-tidy==21.1.6'
           swift build --package-path apple --scratch-path .local/build/clang-tidy-bridge \
             --build-system native --disable-index-store --print-manifest-job-graph > /dev/null

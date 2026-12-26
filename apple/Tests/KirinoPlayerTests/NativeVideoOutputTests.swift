@@ -119,6 +119,11 @@ private final class NativeOutputDriver {
     }
     XCTFail("finite image scope did not refuse independent copies")
   }
+  var videoProcessing: KirinoAppleVideoProcessing {
+    var statistics = KirinoApplePlaybackStatistics()
+    _ = kirino_apple_worker_playback_statistics(worker, &statistics, nil, 0)
+    return statistics.video_processing
+  }
   func releasePressure() { pressureCopies.removeAll() }
   func releaseOnePressureImage() { pressureCopies.removeLast() }
   func drain(maxSteps: Int = 8192) throws {
@@ -400,6 +405,8 @@ final class NativeVideoOutputTests: XCTestCase, @unchecked Sendable {
     }
     XCTAssertTrue(pending)
     XCTAssertGreaterThan(driver.view.video_overflows, overflows)
+    XCTAssertEqual(driver.records[recovered...].filter(\.video).count, 0)
+    XCTAssertEqual(driver.videoProcessing, KIRINO_APPLE_VIDEO_PROCESSING_NONE)
     driver.releasePressure()
     held?.release()
     held = nil

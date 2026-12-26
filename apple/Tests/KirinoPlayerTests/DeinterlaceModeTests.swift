@@ -13,6 +13,7 @@ private struct NativeVideo: Equatable {
   let index: UInt8
   let evenLines, oddLines: Data
   let hasClock: Bool
+  let processing: KirinoAppleVideoProcessing
 }
 @OutputActor private final class VideoDurations {
   var values: [CMTime] = []
@@ -81,7 +82,11 @@ final class DeinterlaceModeTests: XCTestCase, @unchecked Sendable {
             NativeVideo(
               pts: pts, end: CMTimeAdd(pts, CMSampleBufferGetDuration(sample)),
               frame: view.video_frame_serial, index: view.video_output_index,
-              evenLines: even, oddLines: odd, hasClock: proof != nil))
+              evenLines: even, oddLines: odd, hasClock: proof != nil,
+              processing: view.video_processing))
+          var statistics = KirinoApplePlaybackStatistics()
+          _ = kirino_apple_worker_playback_statistics(worker, &statistics, nil, 0)
+          XCTAssertEqual(statistics.video_processing, view.video_processing)
         }
       }
       if status == KIRINO_END { return result }
@@ -179,6 +184,11 @@ final class DeinterlaceModeTests: XCTestCase, @unchecked Sendable {
           XCTAssertEqual(a.end, b.pts)
         }
         let restored = frames.filter { $0.index == 0 }
+        XCTAssertEqual(
+          Set(restored.map(\.processing)), [KIRINO_APPLE_VIDEO_PROCESSING_INVERSE_TELECINE])
+        XCTAssertEqual(
+          Set((reference + frames.filter { $0.index != 0 }).map(\.processing)),
+          [KIRINO_APPLE_VIDEO_PROCESSING_DEINTERLACED])
         XCTAssertGreaterThan(reference.filter(\.hasClock).count, 0)
         XCTAssertEqual(restored.filter(\.hasClock).count, restored.count)
         for (n, frame) in restored.enumerated() {
@@ -233,6 +243,11 @@ final class DeinterlaceModeTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(frames.last { $0.frame == 20 }?.index, 0)
         XCTAssertEqual(frames.filter { (21...24).contains($0.frame) }.map(\.index), [0, 0, 0, 0])
         XCTAssertEqual(frames.first { $0.frame == 25 }?.index, 1)
+        XCTAssertEqual(
+          (20...25).map { n in frames.last { $0.frame == n }?.processing },
+          [KIRINO_APPLE_VIDEO_PROCESSING_INVERSE_TELECINE]
+            + Array(repeating: KIRINO_APPLE_VIDEO_PROCESSING_PROGRESSIVE, count: 4)
+            + [KIRINO_APPLE_VIDEO_PROCESSING_DEINTERLACED])
         let tail = frames.filter { $0.frame >= 21 }
         let expected = reference.filter { $0.frame >= 21 }
         XCTAssertEqual(tail.count, expected.count)

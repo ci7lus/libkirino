@@ -50,6 +50,26 @@ public struct DecodedVideoStatistics: Sendable, Equatable {
   }
 }
 
+/// How decoded video becomes output pictures.
+public enum VideoProcessing: Sendable, Hashable {
+  /// Progressive video, output as decoded.
+  case progressive
+  /// Interlaced video, interpolated by the session's method and output rate.
+  case deinterlaced(DeinterlaceMode.Algorithm, output: DeinterlaceMode.Output)
+  /// Film pictures restored from 3:2 pulldown.
+  case inverseTelecine
+
+  init?(_ value: KirinoAppleVideoProcessing, mode: DeinterlaceMode) {
+    switch value {
+    case KIRINO_APPLE_VIDEO_PROCESSING_PROGRESSIVE: self = .progressive
+    case KIRINO_APPLE_VIDEO_PROCESSING_DEINTERLACED:
+      self = .deinterlaced(mode.algorithm, output: mode.output)
+    case KIRINO_APPLE_VIDEO_PROCESSING_INVERSE_TELECINE: self = .inverseTelecine
+    default: return nil
+    }
+  }
+}
+
 public struct DecodedAudioStatistics: Sendable, Equatable {
   public let trackID: PlaybackTrackID
   public let configurationRevision, formatID: UInt64
@@ -95,6 +115,10 @@ public struct PlaybackStatistics: Sendable, Equatable {
   public let nativeEpoch: UInt64?
   public let decodedAudio: DecodedAudioStatistics?
   public let decodedVideo: DecodedVideoStatistics?
+  /// The most recently processed picture, slightly ahead of the displayed one. Nil until
+  /// the current video produces a picture. With inverse telecine enabled, `deinterlaced`
+  /// means it does not apply to that picture.
+  public let videoProcessing: VideoProcessing?
   public let trackBitrates: [TrackBitrate]
 }
 
@@ -105,9 +129,13 @@ struct WorkerPlaybackStatistics: Sendable {
   let observation: AcquisitionIdentity
   let decodedAudio: DecodedAudioStatistics?
   let decodedVideo: DecodedVideoStatistics?
+  let videoProcessing: VideoProcessing?
   let trackBitrates: [TrackBitrate]
 
-  init(generation: UInt64, native: KirinoApplePlaybackStatistics, trackBitrates: [TrackBitrate]) {
+  init(
+    generation: UInt64, native: KirinoApplePlaybackStatistics, deinterlace: DeinterlaceMode,
+    trackBitrates: [TrackBitrate]
+  ) {
     self.generation = generation
     nativeEpoch = native.epoch
     catalogRevision = native.catalog_revision
@@ -117,6 +145,7 @@ struct WorkerPlaybackStatistics: Sendable {
     observation = AcquisitionIdentity(native.observation)
     decodedAudio = DecodedAudioStatistics(native.audio, epoch: native.epoch)
     decodedVideo = DecodedVideoStatistics(native.video, epoch: native.epoch)
+    videoProcessing = VideoProcessing(native.video_processing, mode: deinterlace)
     self.trackBitrates = trackBitrates
   }
 }

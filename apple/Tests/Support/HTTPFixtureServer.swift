@@ -140,6 +140,8 @@ final class HTTPFixtureServer: @unchecked Sendable {
       } else if !done && error == nil && received.count < 16384 {
         self.receive(connection, data: received)
       } else {
+        // A cancelled request can close its connection before sending anything.
+        self.forget(connection)
         connection.cancel()
       }
     }
@@ -302,16 +304,19 @@ final class HTTPFixtureServer: @unchecked Sendable {
       [weak self] _, _, done, error in
       guard let self else { return }
       if done || error != nil {
-        self.lock.withLock {
-          if let index = self.connections.firstIndex(where: { $0 === connection }) {
-            self.connections.remove(at: index)
-            self.closedByPeer += 1
-          }
-        }
+        if self.forget(connection) { self.lock.withLock { self.closedByPeer += 1 } }
         connection.cancel()
       } else {
         self.watchPeerClose(connection)
       }
+    }
+  }
+
+  @discardableResult private func forget(_ connection: NWConnection) -> Bool {
+    lock.withLock {
+      guard let index = connections.firstIndex(where: { $0 === connection }) else { return false }
+      connections.remove(at: index)
+      return true
     }
   }
 }

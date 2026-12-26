@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import Foundation
 import KirinoAppleBridge
+import Network
 import XCTest
 
 @testable import KirinoPlayer
@@ -703,6 +704,27 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
       _ = try await opening.value
       XCTFail("open ignored cancellation")
     } catch { inputAssertEqual(error as? InputFailure, .cancelled) }
+  }
+
+  func testFixtureForgetsConnectionClosedBeforeRequest() async throws {
+    let server = try HTTPFixtureServer(.persistent, body: Data())
+    defer { server.stop() }
+    let port = try XCTUnwrap(NWEndpoint.Port(rawValue: server.port))
+    let peer = NWConnection(host: "127.0.0.1", port: port, using: .tcp)
+    peer.start(queue: DispatchQueue(label: "kirino.test.silent-peer"))
+    try await waitForConnections(1, on: server)
+    XCTAssertEqual(server.activeConnections, 1)
+    peer.cancel()
+    try await waitForConnections(0, on: server)
+    XCTAssertEqual(server.activeConnections, 0)
+    XCTAssertTrue(server.requests.isEmpty)
+  }
+
+  private func waitForConnections(_ count: Int, on server: HTTPFixtureServer) async throws {
+    let deadline = ContinuousClock.now + .seconds(3)
+    while server.activeConnections != count && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(2))
+    }
   }
 
   func testCancellationRacingRequestCreationLeavesNoConnection() async throws {

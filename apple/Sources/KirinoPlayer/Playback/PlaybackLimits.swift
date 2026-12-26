@@ -65,6 +65,15 @@ struct PlaybackLimits: Sendable {
       milliseconds: retrySoon ? monitorMilliseconds : steadyMonitorMilliseconds,
       protectsVideoDeadline: leadMilliseconds <= Double(steadyMonitorMilliseconds * 3))
   }
+  /// How long a full audio renderer may drain before it is asked again. On iOS each
+  /// question is a round trip to the media server.
+  let audioRefusalPause = Duration.milliseconds(100)
+  /// Audio may wait only while this much is still ahead of the clock.
+  let audioWaitLeadMilliseconds = 250
+  func audioCanWait(lead: CMTime, rate: Double) -> Bool {
+    guard lead.isNumeric, rate > 0 else { return false }
+    return lead.seconds * 1000 / rate >= Double(audioWaitLeadMilliseconds)
+  }
   /// Steady pumping may reuse the displayed-frame copy for one display refresh.
   let steadyDisplayedReuse = Duration.milliseconds(16)
   /// How far behind the clock the renderer may still put a frame on screen.

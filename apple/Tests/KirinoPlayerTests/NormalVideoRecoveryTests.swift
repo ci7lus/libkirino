@@ -2,6 +2,7 @@ import AVFoundation
 // SPDX-License-Identifier: MPL-2.0
 import CoreMedia
 import XCTest
+import os
 
 @testable import KirinoPlayer
 
@@ -305,14 +306,14 @@ import XCTest
     try await wait { backend.videoPTS.count == 1 }
     return (backend, output, session, catalog)
   }
-  private func feed(_ session: PlaybackSession, catalog: PlaybackCatalog, serial: UInt64)
-    async throws
-  {
+  private func feed(
+    _ session: PlaybackSession, catalog: PlaybackCatalog, serial: UInt64, width: Int = 64
+  ) async throws {
     let generation = await session.generation
     _ = await session.receive(
       .media(
         OwnedMedia(
-          sample: try ImageSamples.video(), kind: .video,
+          sample: try ImageSamples.video(width: width), kind: .video,
           trackID: try XCTUnwrap(catalog.tracks.first?.id), nativeEpoch: 0, formatID: 1,
           bytes: 12288, workerGeneration: generation,
           sampleID: .init(serial: serial, decodedFrameSerial: serial, outputIndex: 0)),
@@ -471,6 +472,28 @@ import XCTest
     XCTAssertEqual(backend.audioFlushCount, audioFlushes)
     XCTAssertEqual(backend.currentTime, clock)
     XCTAssertEqual(backend.rate, 0)
+    await session.disconnectPictureInPicture(binding: binding)
+    await session.stop()
+  }
+
+  func testWaitingPictureInPictureIsToldWhenVideoBecomesUnsupported() async throws {
+    let (_, _, session, catalog) = try await preparedSession()
+    let (binding, _) = try await bind(session)
+    let changes = OSAllocatedUnfairLock(initialState: 0)
+    let gate = PictureInPictureBindingGate(notify: { _ in changes.withLock { $0 += 1 } })
+    inputAssertTrue(await session.setPictureInPictureBindingGate(gate, binding: binding))
+    try await feed(session, catalog: catalog, serial: 2)
+    let supported = changes.withLock { $0 }
+    inputAssertTrue(
+      await session.pictureInPicturePlaybackSnapshot(observingVideo: false).failure == nil)
+
+    try await feed(session, catalog: catalog, serial: 3, width: PiPVideoBranch.maximumWidth + 2)
+    inputAssertEqual(
+      await session.pictureInPicturePlaybackSnapshot(observingVideo: false).failure, .notSupported)
+    try await wait { changes.withLock { $0 } > supported }
+    try await feed(session, catalog: catalog, serial: 4, width: PiPVideoBranch.maximumWidth + 2)
+    try await Task.sleep(for: .milliseconds(50))
+    XCTAssertEqual(changes.withLock { $0 }, supported + 1, "an unchanged failure is not news")
     await session.disconnectPictureInPicture(binding: binding)
     await session.stop()
   }

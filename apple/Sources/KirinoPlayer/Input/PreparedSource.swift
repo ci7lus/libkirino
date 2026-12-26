@@ -91,7 +91,21 @@ public struct InputCapabilitySnapshot: Sendable, Equatable {
     self.recordingCache = recordingCache
     self.buffering = buffering
   }
-
+  /// Whether nothing an app can act on differs, only how far the input was read.
+  func differsOnlyInReadProgress(from other: Self) -> Bool {
+    let sameTime =
+      switch (recordingTime, other.recordingTime) {
+      case (nil, nil): true
+      case (let time?, let old?): time.differsOnlyInReadProgress(from: old)
+      default: false
+      }
+    return sameTime && sourceID == other.sourceID && finite == other.finite
+      && reopenable == other.reopenable && byteLength == other.byteLength
+      && byteSeek == other.byteSeek && timeSeek == other.timeSeek
+      && commercialSkip == other.commercialSkip && knownTimeRange == other.knownTimeRange
+      && identityEvidence == other.identityEvidence && evidence == other.evidence
+      && recordingCache == other.recordingCache && buffering == other.buffering
+  }
 }
 
 enum OpenPurpose: Sendable {

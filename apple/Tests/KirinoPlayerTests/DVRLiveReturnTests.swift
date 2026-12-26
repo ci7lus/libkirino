@@ -290,6 +290,48 @@ final class DVRLiveReturnTests: XCTestCase, @unchecked Sendable {
       inputAssertEqual(try await h.dvr.snapshot().window, .rolling)
     }
   }
+  func testCatchingUpJudgesWaitingAudioAtItsOwnRate() async throws {
+    let h = try await DVRPlaybackHarness()
+    addTeardownBlock {
+      await h.session.stop()
+      _ = await h.dvr.cancel()
+      h.server.stop()
+    }
+    try await h.session.play()
+    let shown = ContinuousClock.now + .seconds(3)
+    while await h.session.presentationInformation().identity == nil, ContinuousClock.now < shown {
+      await Task.yield()
+    }
+    let snapshot = try await h.session.enterDVR(h.dvr)
+    // 300 ms of audio last 150 ms at double speed, too little to leave the renderer alone.
+    let backend = await OutputActor.run {
+      let backend = h.output.backend as! FakeOutput
+      backend.onVideoSample = { [weak backend] sample in
+        guard let backend, backend.displayedSample == nil else { return }
+        backend.displayedSample = sample
+        backend.currentTime = CMSampleBufferGetPresentationTimeStamp(sample)
+      }
+      backend.maximumAudioLead = CMTime(value: 300, timescale: 1000)
+      return backend
+    }
+    _ = try await h.session.seekDVR(to: try XCTUnwrap(snapshot.ranges.first?.begin))
+    let start = await backend.currentTime
+    let task = Task { try await h.session.returnToLive(mode: .catchUp(rate: 2)) }
+    let deadline = ContinuousClock.now + .seconds(2)
+    while await backend.rate != 2, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    inputAssertEqual(await backend.rate, 2)
+    try await Task.sleep(for: .milliseconds(150))
+    let before = await backend.audioAttempts
+    try await Task.sleep(for: .milliseconds(500))
+    let attempts = await backend.audioAttempts - before
+    inputAssertEqual(await backend.currentTime, start)
+    inputAssertEqual(await backend.rate, 2)
+    XCTAssertGreaterThan(attempts, 9, "the renderer runs dry before it is asked again")
+    task.cancel()
+    _ = try? await task.value
+  }
   func testCancellationAndReplacementCannotRestoreOldRate() async throws {
     let h = try await DVRPlaybackHarness()
     addTeardownBlock {

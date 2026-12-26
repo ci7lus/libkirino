@@ -247,6 +247,21 @@ public actor PlaybackSession {
       self.scope == scope && position.epoch == epoch && self.nativeEpoch == nativeEpoch
         && self.videoRevision == videoRevision
     }
+
+    /// Whether this request still answers for `position`, less than `limit` after its own.
+    func covers(
+      _ position: PlaybackTime, within limit: Duration, scope: CaptionScope,
+      nativeEpoch: UInt64?, videoRevision: UInt64
+    ) -> Bool {
+      guard
+        matches(
+          scope: scope, epoch: position.epoch, nativeEpoch: nativeEpoch,
+          videoRevision: videoRevision)
+      else { return false }
+      let elapsed = CMTimeSubtract(position.cmTime, self.position.cmTime)
+      return elapsed.isNumeric && CMTimeCompare(elapsed, .zero) >= 0
+        && Duration.seconds(elapsed.seconds) < limit
+    }
   }
 
   private struct Run: Sendable {
@@ -1099,7 +1114,11 @@ public actor PlaybackSession {
   private var captionRevision: UInt64 = 0
   private var normalCaptionGeometryRevision: UInt64 = 0
   private var captionResults: [CaptionPlane: CaptionRenderResult] = [:]
-  private var captionClockRequest: CaptionClockRequest?
+  private var captionClockRequest: CaptionClockRequest? {
+    didSet { if captionClockRequest == nil, captionPump == nil { latestCaptionRequest = nil } }
+  }
+  private var latestCaptionRequest: CaptionClockRequest?
+  private var audioRefusedAt: ContinuousClock.Instant?
   private var captionPump: Task<Void, Never>?
   private lazy var captionCoordinator = CaptionCoordinator(
     budget: captionBudget,
@@ -5183,7 +5202,7 @@ public actor PlaybackSession {
       prefetchDisplayForm(media)
       if seeking != nil {
         await finishSeekIfReady()
-      } else {
+      } else if media.kind == .video || !holdsAudio(at: positionClock.cmTime) {
         _ = await pump()
       }
     case .diagnostic(let diagnostic, _):
@@ -5426,9 +5445,12 @@ public actor PlaybackSession {
     await pumpPiPHandover(at: currentPosition)
     guard token == generation, outputEpoch == epoch else { return .progress }
     if state == .paused && !pausedSeekVideo { return .backpressure }
-    var backpressured = false
+    let audioHeld = holdsAudio(at: currentPosition)
+    var backpressured = audioHeld
     var audioBackpressured = false
-    let audio = state == .paused ? nil : replay.first { $0.kind == .audio } ?? pending.first(.audio)
+    let audio =
+      state == .paused || audioHeld
+      ? nil : replay.first { $0.kind == .audio } ?? pending.first(.audio)
     let video =
       pipTransition?.enabled == true
       ? nil
@@ -5463,7 +5485,7 @@ public actor PlaybackSession {
     positionClock = PlaybackTime(position, epoch: epoch)
     if anchored { captions?.advance(at: positionClock, nativeEpoch: nativeEpoch) }
     publishPosition()
-    requestCaptions(at: position)
+    if !captionRequestIsCurrent(at: position) { requestCaptions(at: position) }
     guard token == generation else { return .stopped }
     if state == .paused { return .backpressure }
     if inputEnded, pending.isEmpty, replay.isEmpty,
@@ -5542,6 +5564,16 @@ public actor PlaybackSession {
     }
     lateAudioRefusedSince = nil
     return true
+  }
+
+  /// Whether queued audio should wait because the renderer has just refused some.
+  private func holdsAudio(at position: CMTime) -> Bool {
+    guard let audioRefusedAt, audioRefusedAt.duration(to: .now) < limits.audioRefusalPause,
+      steadyPlayback, replay.isEmpty, !inputEnded, audioSupply.phase == .submitted,
+      pending.first(.audio) != nil
+    else { return false }
+    return limits.audioCanWait(
+      lead: CMTimeSubtract(audioSupply.submittedEnd, position), rate: playbackRate)
   }
 
   private var hasPendingAudio: Bool {
@@ -5729,6 +5761,9 @@ public actor PlaybackSession {
     if !accepts(media) || media.kind == .video && route != outputRouteRevision {
       return .progress
     }
+    if media.kind == .audio {
+      audioRefusedAt = result == .backpressure ? .now : nil
+    }
     switch result {
     case .accepted:
       if replaying {
@@ -5768,12 +5803,21 @@ public actor PlaybackSession {
     return .progress
   }
 
+  /// Steady pumping runs several times per display refresh, but captions follow the screen.
+  private func captionRequestIsCurrent(at position: CMTime) -> Bool {
+    guard steadyPlayback, let latestCaptionRequest else { return false }
+    return latestCaptionRequest.covers(
+      PlaybackTime(position, epoch: epoch), within: limits.steadyDisplayedReuse,
+      scope: pipCaptionScope, nativeEpoch: nativeEpoch, videoRevision: videoRevision)
+  }
   private func requestCaptions(at position: CMTime) {
     guard position.isNumeric, normalActivity == .active else { return }
-    captionClockRequest = CaptionClockRequest(
+    let request = CaptionClockRequest(
       position: PlaybackTime(position, epoch: epoch), source: catalog?.sourceID,
       scope: pipCaptionScope, nativeEpoch: nativeEpoch, videoRevision: videoRevision,
       history: evidence)
+    captionClockRequest = request
+    latestCaptionRequest = request
     guard captionPump == nil else { return }
     captionPump = Task { [weak self] in await self?.pumpCaptions() }
   }

@@ -182,6 +182,7 @@ import IOSurface
   private(set) var isFlushing = false
   private(set) var videoPTS: [CMTime] = []
   private(set) var audioPTS: [CMTime] = []
+  private(set) var audioAttempts = 0
   private(set) var mediaKinds: [PlaybackTrack.Kind] = []
   var audioResult = EnqueueResult.accepted
   var maximumAudioLead: CMTime?
@@ -242,6 +243,7 @@ import IOSurface
     return videoResult
   }
   func enqueueAudio(_ sample: CMSampleBuffer) -> EnqueueResult {
+    audioAttempts += 1
     if let maximumAudioLead,
       CMTimeCompare(
         CMSampleBufferGetPresentationTimeStamp(sample),

@@ -95,6 +95,7 @@ actor PiPVideoBranch {
   private let limits: PlaybackLimits
   private let composer: @Sendable (PresentationBudget) async throws -> YUVCaptionCompositor
   private let capacity: @Sendable (Bool) async -> Void
+  private let failureChanged: @Sendable () async -> Void
   private var compositor: YUVCaptionCompositor?
   private var active = false
   private var revision: UInt64 = 0
@@ -111,7 +112,13 @@ actor PiPVideoBranch {
   private var lastOffered: VideoSampleIdentity?
   private var confirmed: PresentationIdentity?
   private var dropped = 0
-  private(set) var lastFailure: PictureInPictureFailure?
+  /// A waiting PiP window reads this only when told, so every change is reported.
+  private(set) var lastFailure: PictureInPictureFailure? {
+    didSet {
+      guard lastFailure != oldValue else { return }
+      Task { [failureChanged] in await failureChanged() }
+    }
+  }
   private var pumping = false
   private var lastEnqueued = CMTime.invalid
   private var displayedSurface: UInt32?
@@ -141,7 +148,8 @@ actor PiPVideoBranch {
     limits: PlaybackLimits = PlaybackLimits(),
     composer: @escaping @Sendable (PresentationBudget) async throws -> YUVCaptionCompositor = {
       try await YUVCaptionCompositor.make(outputBudget: $0)
-    }, capacity: @escaping @Sendable (Bool) async -> Void = { _ in }
+    }, capacity: @escaping @Sendable (Bool) async -> Void = { _ in },
+    failureChanged: @escaping @Sendable () async -> Void = {}
   ) {
     self.limits = limits
     budget = PresentationBudget(maxOwners: 32, maxBytes: limits.maxPiPYUVBytes)
@@ -149,6 +157,7 @@ actor PiPVideoBranch {
     self.captions = captions
     self.composer = composer
     self.capacity = capacity
+    self.failureChanged = failureChanged
   }
   private var prepared = false
   private var rendererRecovery: UUID?

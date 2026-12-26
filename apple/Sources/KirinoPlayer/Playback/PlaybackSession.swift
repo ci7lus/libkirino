@@ -1855,7 +1855,9 @@ public actor PlaybackSession {
   private var pipReady = true
   private lazy var pipBranch = PiPVideoBranch(
     output: output, captions: captionCoordinator, limits: limits,
-    capacity: { [weak self] ready in await self?.pipCapacityChanged(ready) })
+    capacity: { [weak self] ready in await self?.pipCapacityChanged(ready) },
+    failureChanged: { [weak self] in await self?.pipFailureChanged() })
+  private func pipFailureChanged() { pipBindingGate?.signal() }
   func setPictureInPictureEnabled(_ enabled: Bool) async {
     if pipTransition?.enabled == enabled { return }
     guard pipEnabled != enabled || pipTransition != nil else { return }

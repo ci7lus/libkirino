@@ -47,10 +47,10 @@ struct PlaybackLimits: Sendable {
   let maxPacketCount: Int
   let maxKDFrames = 8
   let maxKDBytes = 128 * 1024 * 1024
-  let monitorMilliseconds = 10
+  var monitorMilliseconds = 10
   /// Steady playback is also pumped by every delivered media unit and the output keeps
   /// a lead of many frames, so the monitor only needs about one 29.97 Hz frame period.
-  let steadyMonitorMilliseconds = 33
+  var steadyMonitorMilliseconds = 33
   /// A backpressured renderer can accept just one field on its next wake.
   /// Retry sooner while queued video has at most two monitor periods of headroom.
   func steadyMonitorInterval(videoLead: CMTime, rate: Double) -> PlaybackMonitorInterval {

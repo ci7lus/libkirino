@@ -82,6 +82,11 @@ final class DVRPreserveDelayTests: XCTestCase, @unchecked Sendable {
       }
     }
     _ = try await h.session.playDVR(h.dvr, at: try XCTUnwrap(result.actual))
+    // The first picture can be on screen just before the output starts running.
+    let resumed = ContinuousClock.now + .seconds(3)
+    while await OutputActor.run({ (h.output.backend as! FakeOutput).rate }) != 1,
+      ContinuousClock.now < resumed
+    { await Task.yield() }
     inputAssertEqual(await OutputActor.run { (h.output.backend as! FakeOutput).rate }, 1)
     XCTAssertEqual(h.server.requests.count, 1)
   }

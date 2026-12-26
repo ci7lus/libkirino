@@ -192,10 +192,17 @@ final class MultichannelOutputTests: XCTestCase, @unchecked Sendable {
     let start = CMSampleBufferGetPresentationTimeStamp(samples[0])
     for sample in samples { renderer.enqueue(sample) }
     synchronizer.setRate(1, time: start)
-    try await Task.sleep(nanoseconds: 500_000_000)
+    // The renderer can take a while to start its clock.
+    func elapsed() -> Double {
+      CMTimeGetSeconds(CMTimeSubtract(synchronizer.currentTime(), start))
+    }
+    let deadline = ContinuousClock.now + .seconds(5)
+    while elapsed() <= 0.2, renderer.status != .failed, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
     XCTAssertNotEqual(renderer.status, .failed, "\(String(describing: renderer.error))")
     XCTAssertNil(renderer.error)
-    XCTAssertGreaterThan(CMTimeGetSeconds(CMTimeSubtract(synchronizer.currentTime(), start)), 0.2)
+    XCTAssertGreaterThan(elapsed(), 0.2)
     synchronizer.setRate(0, time: synchronizer.currentTime())
     renderer.flush()
   }

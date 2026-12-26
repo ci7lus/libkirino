@@ -14,7 +14,8 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     backend.autoComplete = true
     let worker = FakeMediaWorker(kinds: kinds)
     let session = PlaybackSession(
-      output: AppleOutput(backend: backend), limits: limits, workerFactory: { worker })
+      output: AppleOutput(backend: backend), limits: limits.withoutPeriodicPump(),
+      workerFactory: { worker })
     _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     return (session, backend, await session.generation)
   }

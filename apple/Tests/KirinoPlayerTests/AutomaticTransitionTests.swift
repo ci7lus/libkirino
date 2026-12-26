@@ -14,7 +14,8 @@ final class AutomaticTransitionTests: XCTestCase, @unchecked Sendable {
     let worker = FakeMediaWorker()
     worker.automaticallyAcknowledgeSelection = false
     let session = PlaybackSession(
-      output: AppleOutput(backend: backend), workerFactory: { worker })
+      output: AppleOutput(backend: backend), limits: PlaybackLimits().withoutPeriodicPump(),
+      workerFactory: { worker })
     let catalog = try await session.prepare(
       PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
@@ -141,9 +142,10 @@ final class AutomaticTransitionTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(worker.events.admission.bytes, 4 * 19200)
     backend.audioResult = .accepted
     backend.videoResult = .accepted
-    _ = await session.pump()
+    // A renderer that refused audio is not asked again until `audioRefusalPause` has passed.
     let deadline = ContinuousClock.now + .seconds(1)
     while worker.events.admission.bytes != 0, ContinuousClock.now < deadline {
+      _ = await session.pump()
       try await Task.sleep(for: .milliseconds(1))
     }
     let expected = (1...5).map { CMTime(value: Int64($0), timescale: 1) }

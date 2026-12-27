@@ -3,6 +3,7 @@
 #include "telecine_image.hpp"
 #include "timing/clock_map.hpp"
 #include <algorithm>
+#include <cmath>
 
 namespace kirino::apple {
 namespace {
@@ -56,9 +57,31 @@ bool same_layout(const KirinoFrame &a, const KirinoFrame &b) {
 }
 } // namespace
 
-InverseTelecine::Cycle InverseTelecine::inspect(telecine::Phase pattern) const {
-  if (pattern == telecine::Phase::none)
-    return Cycle::invalid;
+bool InverseTelecine::on_known_grid() const {
+  if (known.phase == telecine::Phase::none || known.epoch != epoch)
+    return false;
+  // Coded film pictures can leave timestamps rounded by a tick.
+  const auto elapsed = CMTimeGetSeconds(CMTimeSubtract(start, known.start));
+  return std::abs(std::remainder(elapsed, 5 * 1001 / 30000.0)) < 0.001;
+}
+
+// Count a cycle on the known grid as agreeing or contradicting. Still cycles
+// agree, but only motion can complete the trust that an interruption cost.
+bool InverseTelecine::agrees() {
+  const auto support = telecine::support(differences, known.phase);
+  // Fine lines within a drawing resemble combing. They are harmless when no
+  // drawing changes inside a picture.
+  if (support == telecine::Support::none ||
+      (!telecine::changes_between_pictures(differences, known.phase) && !intact(known.phase))) {
+    known.agreed = 0;
+    return false;
+  }
+  if (known.agreed + 1 < trusted || support == telecine::Support::motion)
+    known.agreed = std::min(known.agreed + 1, trusted);
+  return known.agreed == trusted;
+}
+
+bool InverseTelecine::intact(telecine::Phase pattern) const {
   const bool bottom = frames.front()->view.field_order == KIRINO_FIELD_BOTTOM_FIRST;
   size_t i = 0;
   for (size_t n = 0; n < 4; ++n) {
@@ -66,10 +89,10 @@ InverseTelecine::Cycle InverseTelecine::inspect(telecine::Phase pattern) const {
     TelecineImage a, b;
     if (!a.read(*frames[i]) || (count == 2 && !b.read(*frames[i + 1])) ||
         !telecine::clean(a.picture(), count == 2 ? b.picture() : a.picture(), bottom))
-      return Cycle::invalid;
+      return false;
     i += count;
   }
-  return pattern == expected ? Cycle::restore : Cycle::fallback;
+  return true;
 }
 
 bool InverseTelecine::bind_clocks(telecine::Phase pattern) {
@@ -96,14 +119,18 @@ void InverseTelecine::push(Frame frame, size_t max_bytes) {
   using telecine::Phase;
   const auto &v = frame->view;
   if (!eligible(*frame, max_bytes / 5)) {
+    // Coded film pictures interrupt the interlaced run, not its cadence.
+    if (v.field_order != KIRINO_FIELD_PROGRESSIVE)
+      known.agreed = 0;
     frames.push_back(std::move(frame));
-    finish();
+    release();
     return;
   }
   auto pts = CMTimeMake(v.pts.value, v.pts.timescale);
   // The decoder changes format_id for field order, geometry, color and layout.
-  bool continuous = epoch == v.epoch && format == v.format_id && CMTIME_IS_NUMERIC(next) &&
-                    CMTimeCompare(pts, next) == 0;
+  const bool interrupted = !CMTIME_IS_NUMERIC(next);
+  bool continuous =
+      !interrupted && epoch == v.epoch && format == v.format_id && CMTimeCompare(pts, next) == 0;
   if (continuous && !frames.empty()) {
     TelecineImage previous, current;
     continuous = same_layout(*frames.back(), *frame) && previous.read(*frames.back()) &&
@@ -112,8 +139,11 @@ void InverseTelecine::push(Frame frame, size_t max_bytes) {
       differences[frames.size() - 1] = telecine::compare(
           previous.picture(), current.picture(), v.field_order == KIRINO_FIELD_BOTTOM_FIRST);
   }
-  if (!continuous)
-    finish();
+  if (!continuous) {
+    if (!interrupted)
+      known.agreed = 0;
+    release();
+  }
   next = CMTimeAdd(pts, CMTimeMake(1001, 30000));
   epoch = v.epoch;
   format = v.format_id;
@@ -128,19 +158,32 @@ void InverseTelecine::push(Frame frame, size_t max_bytes) {
   const bool aligned = CMTIME_IS_NUMERIC(end) && CMTIME_IS_NUMERIC(next) &&
                        !CMTIME_HAS_BEEN_ROUNDED(end) && !CMTIME_HAS_BEEN_ROUNDED(next) &&
                        CMTimeCompare(end, next) == 0;
-  const auto cycle = aligned ? inspect(pattern) : Cycle::invalid;
-  if (cycle == Cycle::invalid) {
-    expected = Phase::none;
-    remaining = 1;
-    std::rotate(differences.begin(), differences.begin() + 1, differences.end());
-    return;
+  bool confirmed = aligned && on_known_grid() && agrees();
+  if (confirmed) {
+    pattern = known.phase;
+  } else {
+    if (!aligned || pattern == Phase::none || !intact(pattern)) {
+      expected = Phase::none;
+      remaining = 1;
+      std::rotate(differences.begin(), differences.begin() + 1, differences.end());
+      return;
+    }
+    confirmed = pattern == expected;
   }
-  restoring = cycle == Cycle::restore && bind_clocks(pattern);
+  restoring = confirmed && bind_clocks(pattern);
   remaining = restoring ? 4 : 5;
   expected = pattern;
+  if (restoring)
+    known = {pattern, start, epoch, trusted};
 }
 
 void InverseTelecine::finish() {
+  // This can follow damaged or missing pictures, which may hide an edit.
+  known.agreed = 0;
+  release();
+}
+
+void InverseTelecine::release() {
   remaining = frames.size();
   expected = telecine::Phase::none;
   next = kCMTimeInvalid;

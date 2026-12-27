@@ -42,13 +42,77 @@ struct Cycle {
       frames[i].set(sequence[2 * i], sequence[2 * i + 1], bottom, nv12);
   }
 
-  Phase detect(Phase expected = Phase::none) const {
+  std::array<Difference, 4> differences() const {
     std::array<Difference, 4> comparisons;
     for (size_t i = 0; i < comparisons.size(); ++i)
       comparisons[i] = compare(frames[i].picture, frames[i + 1].picture, bottom);
-    return phase(comparisons, expected);
+    return comparisons;
   }
+
+  Phase detect(Phase expected = Phase::none) const { return phase(differences(), expected); }
+
+  Support supports(Phase known) const { return support(differences(), known); }
 };
+
+void known_phase(bool bff, bool nv12) {
+  struct Case {
+    std::array<int, 10> fields;
+    Support two_three, three_two;
+  };
+
+  constexpr auto none = Support::none, still = Support::still, motion = Support::motion;
+  for (const auto &test : std::array<Case, 8>{{
+           // Every picture differs, so only one phase fits.
+           {{0, 0, 1, 1, 1, 2, 2, 3, 3, 3}, motion, none},
+           {{0, 0, 0, 1, 1, 2, 2, 2, 3, 3}, none, motion},
+           // Held drawings change at some of the picture boundaries.
+           {{0, 0, 1, 1, 1, 1, 1, 1, 1, 1}, motion, none},
+           {{0, 0, 0, 0, 0, 1, 1, 1, 1, 1}, motion, motion},
+           {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, still, still},
+           // Interlaced motion and 30 pictures per second fit neither.
+           {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, none, none},
+           {{0, 0, 1, 1, 2, 2, 3, 3, 4, 4}, none, none},
+           // A change inside a picture can miss the repeated fields.
+           {{0, 0, 0, 0, 1, 1, 1, 1, 1, 1}, none, motion},
+       }}) {
+    Cycle cycle(test.fields, bff, nv12);
+    CHECK(cycle.supports(Phase::two_three) == test.two_three);
+    CHECK(cycle.supports(Phase::three_two) == test.three_two);
+    CHECK(cycle.supports(Phase::none) == Support::none);
+  }
+  for (int change = 1; change < 10; ++change) {
+    std::array<int, 10> fields{};
+    std::fill(fields.begin() + change, fields.end(), 1);
+    const auto differences = Cycle(fields, bff, nv12).differences();
+    // The repeated fields catch a change that this comparison cannot see.
+    auto accepts = [&](Phase known) {
+      return support(differences, known) != none && changes_between_pictures(differences, known);
+    };
+    CHECK(accepts(Phase::two_three) == (change == 2 || change == 5 || change == 7));
+    CHECK(accepts(Phase::three_two) == (change == 3 || change == 5 || change == 8));
+    CHECK(!accepts(Phase::none));
+  }
+  // A fade in every field moves no edge, but the repeated fields change too.
+  std::array<Difference, 4> fade;
+  for (auto &comparison : fade)
+    comparison = {Field{4}, Field{4}};
+  CHECK(support(fade, Phase::two_three) == Support::none);
+  CHECK(support(fade, Phase::three_two) == Support::none);
+  // Compression noise is not motion. A small moving patch in a field that
+  // should repeat is, although it barely changes the mean.
+  Cycle held({0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, bff, nv12);
+  auto &repeated = held.frames[2];
+  for (size_t c = 0; c < repeated.picture.count; ++c) {
+    size_t offset = bff ? repeated.picture.planes[c].stride : 0;
+    repeated.storage[c][offset] ^= 3;
+    CHECK(held.supports(Phase::two_three) == Support::still);
+    for (int j = 0; j < 6; ++j)
+      repeated.storage[c][offset + j] ^= 128;
+    CHECK(held.supports(Phase::two_three) == Support::none);
+    for (int j = 0; j < 6; ++j)
+      repeated.storage[c][offset + j] ^= 128;
+  }
+}
 
 void faint_combing(bool bff, bool nv12) {
   Image a, b;
@@ -117,6 +181,7 @@ void missing_lines() {
 void exercise(bool bff, bool nv12) {
   faint_combing(bff, nv12);
   field_choice(bff, nv12);
+  known_phase(bff, nv12);
   Cycle two({0, 0, 1, 1, 1, 2, 2, 3, 3, 3}, bff, nv12);
   Cycle three({0, 0, 0, 1, 1, 2, 2, 2, 3, 3}, bff, nv12);
   CHECK(two.detect() == Phase::two_three);

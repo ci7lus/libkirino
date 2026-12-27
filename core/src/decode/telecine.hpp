@@ -79,6 +79,51 @@ inline Phase phase(const std::array<Difference, 4> &differences, Phase expected)
   return Phase::none;
 }
 
+// Held drawings leave most fields still, which hides a phase from the test
+// above but does not contradict one that is already known. Only the repeated
+// fields must stay the same: any motion there belongs to another cadence.
+enum class Support { none, still, motion };
+
+inline Support support(const std::array<Difference, 4> &differences, Phase known) {
+  if (known == Phase::none)
+    return Support::none;
+  const size_t first = known == Phase::two_three ? 2 : 0;
+  double repeat = 0, moved = 0;
+  bool local_motion = false;
+  for (size_t i = 0; i < 8; ++i) {
+    const auto &field = differences[i / 2][i % 2];
+    if (i == first || i == first + 5) {
+      if (field.local_motion)
+        return Support::none;
+      repeat = std::max(repeat, field.difference);
+    } else {
+      moved = std::max(moved, field.difference);
+      local_motion |= field.local_motion;
+    }
+  }
+  if (repeat > 8 || repeat > moved / 2 + 0.5)
+    return Support::none;
+  return local_motion || moved > 2 * repeat + 0.5 ? Support::motion : Support::still;
+}
+
+// Whether drawings change only between the pictures of a known phase. Both
+// parities then see each change alike, so no input or weave mixes two drawings.
+inline bool changes_between_pictures(const std::array<Difference, 4> &differences, Phase known) {
+  auto alike = [&](size_t i) {
+    const auto [low, high] = std::minmax(differences[i / 2][i % 2].difference,
+                                         differences[(i + 1) / 2][(i + 1) % 2].difference);
+    return high <= 1.5 * low + 0.5;
+  };
+  switch (known) {
+  case Phase::two_three:
+    return alike(0) && alike(3) && alike(5);
+  case Phase::three_two:
+    return alike(1) && alike(3) && alike(6);
+  case Phase::none:
+    return false;
+  }
+}
+
 // Three pictures have both original fields in one input. Only the middle
 // split picture needs the later field of a and the earlier field of b.
 inline size_t inputs(Phase pattern, size_t output) {

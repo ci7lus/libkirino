@@ -91,6 +91,9 @@ typedef struct {
   /* Fixed for the worker. Unknown values fail open with INVALID_DATA. */
   KirinoAppleDeinterlace deinterlace;
   size_t max_video_packet_bytes, max_audio_packet_bytes, max_packet_count;
+  /* Compressed video sent after INVALID_DATA before a frame must come out.
+   * Zero selects 32 MiB. Audio uses demux.max_recovery_bytes. */
+  uint64_t max_video_recovery_bytes;
   KirinoCaptionBudget *caption_budget; /* Borrowed at open; worker retains. */
   KirinoVideoBudget *video_budget; /* Borrowed at open; one scope retained across worker output. */
   /* Borrowed; must outlive the worker. Fed the decoded audio of an MPEG-2 TS

@@ -10,6 +10,8 @@ final class NativeLimitDetailTests: XCTestCase, @unchecked Sendable {
   private struct Outcome {
     var status = KIRINO_AGAIN
     var failure = KirinoAppleFailureDetail()
+    var invalidData = 0
+    var videoAfterInvalidData = 0
     var limit: KirinoAppleLimitDetail { failure.limit }
   }
 
@@ -19,7 +21,16 @@ final class NativeLimitDetailTests: XCTestCase, @unchecked Sendable {
   ) async throws -> Outcome {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    let input = FileInput(url: root.appendingPathComponent(".local/fixtures/\(fixture)"))
+    return try await run(
+      root.appendingPathComponent(".local/fixtures/\(fixture)"), audio: audio, video: video,
+      configure: configure)
+  }
+
+  private func run(
+    _ url: URL, audio: Bool = true, video: Bool = true,
+    configure: (inout KirinoAppleWorkerConfig) -> Void = { _ in }
+  ) async throws -> Outcome {
+    let input = FileInput(url: url)
     _ = try await input.open()
     defer { input.cancel() }
     let native = try NativeInput(input)
@@ -39,11 +50,19 @@ final class NativeLimitDetailTests: XCTestCase, @unchecked Sendable {
       var view = KirinoAppleStepView()
       outcome.status = kirino_apple_worker_step(worker, &demand, &view)
       outcome.failure = view.failure
+      if outcome.status == KIRINO_INVALID_DATA {
+        outcome.invalidData += 1
+        outcome.videoAfterInvalidData = 0
+        continue
+      }
       if outcome.status != KIRINO_OK && outcome.status != KIRINO_AGAIN { break }
       for offer in [view.audio, view.video] where offer.available {
         var media: OpaquePointer?
         XCTAssertEqual(
           kirino_apple_worker_receive(worker, offer.media.kind, offer.sequence, &media), KIRINO_OK)
+        if media != nil && offer.media.kind == KIRINO_MEDIA_VIDEO {
+          outcome.videoAfterInvalidData += 1
+        }
         if let media { kirino_apple_media_release(media) }
       }
     }
@@ -156,6 +175,49 @@ final class NativeLimitDetailTests: XCTestCase, @unchecked Sendable {
       XCTAssertEqual(outcome.limit.limit, 1)
       XCTAssertGreaterThanOrEqual(outcome.limit.requested, 1920 * 1080 * 3 / 2)
     }
+  }
+
+  /// Overwrites the start of every picture in the middle third, past its PES
+  /// header, so the decoder takes about 300 KB before the next frame.
+  private func damagedVideo() throws -> URL {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    var data = try Data(contentsOf: root.appendingPathComponent(".local/fixtures/group3-images.ts"))
+    for offset in stride(from: 0, to: data.count - 187, by: 188)
+    where (data.count / 3..<data.count * 2 / 3).contains(offset)
+      && data[offset + 1] & 0x5f == 0x41 && data[offset + 2] == 0
+    {
+      let adaptation = data[offset + 3] & 0x20 != 0 ? Int(data[offset + 4]) + 1 : 0
+      let start = min(offset + 4 + adaptation + 26, offset + 188)
+      for index in start..<offset + 188 { data[index] = 0xff }
+    }
+    let url = FileManager.default.temporaryDirectory
+      .appendingPathComponent("damaged-video-\(UUID().uuidString).ts")
+    try data.write(to: url)
+    addTeardownBlock { try FileManager.default.removeItem(at: url) }
+    return url
+  }
+
+  func testDamagedVideoReportsItsRecoveryByteBound() async throws {
+    let bounded = try await run(damagedVideo()) {
+      $0.decode.video_path = KIRINO_DECODE_SOFTWARE
+      $0.max_video_recovery_bytes = 32 * 1024
+    }
+    XCTAssertEqual(bounded.status, KIRINO_LIMIT)
+    XCTAssertEqual(bounded.limit.budget, KIRINO_APPLE_BUDGET_CODEC_RECOVERY)
+    XCTAssertEqual(bounded.limit.kind, KIRINO_MEDIA_VIDEO)
+    XCTAssertEqual(bounded.limit.reason, KIRINO_APPLE_CODEC_RECOVERY_BYTES.rawValue)
+    XCTAssertEqual(bounded.limit.limit, 32 * 1024)
+  }
+
+  func testDamagedVideoRecoveryIgnoresTheSharedRecoveryBound() async throws {
+    let recovered = try await run(damagedVideo()) {
+      $0.decode.video_path = KIRINO_DECODE_SOFTWARE
+      $0.demux.max_recovery_bytes = 32 * 1024
+    }
+    XCTAssertEqual(recovered.status, KIRINO_END)
+    XCTAssertGreaterThan(recovered.invalidData, 0)
+    XCTAssertGreaterThan(recovered.videoAfterInvalidData, 0)
   }
 
   func testDecoderFrameBoundReportsTheDecoderReason() async throws {

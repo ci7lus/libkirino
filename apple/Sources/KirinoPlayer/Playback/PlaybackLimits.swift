@@ -36,6 +36,10 @@ struct PlaybackLimits: Sendable {
   // 4.2 MB; preparation covers a lost context plus demux initialization.
   let maxPrepareBytes: UInt64 = 32 * 1024 * 1024
   let maxRecoveryBytes: UInt64
+  /// Compressed video the decoder may take after damage before a frame comes
+  /// out. High-bitrate video needs several megabytes to reach the next random
+  /// access point, and more when that one is damaged too.
+  let maxVideoRecoveryBytes: UInt64
   let maxPrepareMilliseconds: UInt32
   let maxRecoveryMilliseconds: UInt32
   /// How long the audio renderer may refuse audio the buffering clock has passed.
@@ -107,6 +111,7 @@ struct PlaybackLimits: Sendable {
     maxPrepareMilliseconds: UInt32 = 60000, maxRecoveryMilliseconds: UInt32 = 5000,
     maxLateAudioRefusalMilliseconds: UInt32 = 1000,
     maxRecoveryBytes: UInt64 = 8 * 1024 * 1024,
+    maxVideoRecoveryBytes: UInt64 = 32 * 1024 * 1024,
     maxRetainedOutputFrames: Int = 256,
     maxRetainedOutputBytes: Int = 3 * Int(kirino_video_default_limits().max_image_bytes),
     maxSDRDisplayBytes: Int = 384 * 1024 * 1024,
@@ -136,8 +141,9 @@ struct PlaybackLimits: Sendable {
     self.maxPrepareMilliseconds = maxPrepareMilliseconds
     self.maxRecoveryMilliseconds = maxRecoveryMilliseconds
     self.maxLateAudioRefusalMilliseconds = maxLateAudioRefusalMilliseconds
-    precondition(maxRecoveryBytes > 0)
+    precondition(maxRecoveryBytes > 0 && maxVideoRecoveryBytes > 0)
     self.maxRecoveryBytes = maxRecoveryBytes
+    self.maxVideoRecoveryBytes = maxVideoRecoveryBytes
     precondition(maxVideoPacketBytes > 0 && maxAudioPacketBytes > 0 && maxPacketCount > 0)
     self.maxVideoPacketBytes = maxVideoPacketBytes
     self.maxAudioPacketBytes = maxAudioPacketBytes

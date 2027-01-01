@@ -2099,6 +2099,27 @@ static void b62_large_sidecar_renders_within_budget() {
   CHECK_GT(kirino_caption_image_view(image.get())->region_count, 0u);
 }
 
+// BS8K lays out every line in its own 2480 x 1928 region of the 3840 x 2160
+// plane, whatever the text needs. At 7680 x 4320 each region takes about 74 MiB.
+static void b62_broadcast_regions_render_at_8k() {
+  KirinoCaptionBudget *budget = nullptr;
+  CHECK_EQ(kirino_caption_budget_create(nullptr, &budget), KIRINO_OK);
+  std::unique_ptr<KirinoCaptionBudget, decltype(&kirino_caption_budget_release)> owned(
+      budget, kirino_caption_budget_release);
+  auto u = b62::unit(b62::head + R"(ttp:extent="3840px 2160px">
+ <head><layout><region xml:id="upper" tts:origin="680px 1556px" tts:extent="2480px 1928px"/>
+  <region xml:id="lower" tts:origin="680px 1796px" tts:extent="2480px 1928px"/></layout></head>
+ <body><div><p region="upper" begin="0s" end="2s">一行目</p>
+  <p region="lower" begin="0s" end="2s">二行目</p></div></body></tt>)");
+  auto c = b62::store(budget);
+  CHECK_EQ(kirino_caption_feed_at(c.get(), &u->packet, nullptr), KIRINO_OK);
+  auto s = b62::select(c.get(), 500);
+  CHECK_EQ(kirino_caption_snapshot_view(s.get())->state, KIRINO_CAPTION_AVAILABLE);
+  Image image(nullptr, kirino_caption_image_release);
+  CHECK_EQ(b62::render(s.get(), 7680, 4320, image), KIRINO_OK);
+  CHECK_EQ(kirino_caption_image_view(image.get())->region_count, 2u);
+}
+
 // A re-sent document neither restores cues that advance reclaimed nor
 // changes the content revision; a cue that differs only in geometry or
 // sidecar is new content and is selected over the one at its start.
@@ -2313,6 +2334,7 @@ int main() {
            {"b62_resources_scope_to_their_mpu", b62_resources_scope_to_their_mpu},
            {"b62_selection_ignores_b24_language_tag", b62_selection_ignores_b24_language_tag},
            {"b62_large_sidecar_renders_within_budget", b62_large_sidecar_renders_within_budget},
+           {"b62_broadcast_regions_render_at_8k", b62_broadcast_regions_render_at_8k},
            {"b62_duplicates_compare_geometry_sidecar_and_history",
             b62_duplicates_compare_geometry_sidecar_and_history}}) {
     try {

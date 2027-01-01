@@ -9,6 +9,29 @@ namespace {
 // An SVG background or font is parsed whole before use; larger sources are
 // refused rather than parsed.
 constexpr size_t kMaxSVGBytes = 1024 * 1024;
+
+struct RegionSize {
+  int width, height;
+};
+
+// The part of a region that holds its text, never more than declared: a
+// broadcast region can be far larger than its text and reach off the screen.
+// Strokes and glyphs may extend past the character box, so one more character
+// is kept. The origin stays, which leaves every glyph on the same pixels.
+RegionSize fitted_size(const CaptionRegion &region) {
+  double right = 0, bottom = 0;
+  for (const auto &c : region.chars) {
+    const double w =
+        std::max(double(c.section_width()), double(c.char_width) * double(c.char_horizontal_scale));
+    const double h =
+        std::max(double(c.section_height()), double(c.char_height) * double(c.char_vertical_scale));
+    const double margin = std::max(w, h);
+    right = std::max(right, double(c.x) - region.x + w + margin);
+    bottom = std::max(bottom, double(c.y) - region.y + h + margin);
+  }
+  return {int(std::min(std::ceil(right), double(region.width))),
+          int(std::min(std::ceil(bottom), double(region.height)))};
+}
 } // namespace
 
 KirinoStatus KirinoCaptionRenderer::set_fonts(const KirinoCaptionFonts &fonts) {
@@ -115,8 +138,9 @@ KirinoStatus KirinoCaptionRenderer::render(const KirinoCaptionSnapshot &snapshot
   for (const auto &r : caption.regions) {
     if (r.width < 0 || r.height < 0)
       return KIRINO_INVALID_DATA;
-    auto rw = uint64_t(std::ceil(double(r.width) * vw / caption.plane_width)) + 32;
-    auto rh = uint64_t(std::ceil(double(r.height) * vh / caption.plane_height)) + 32;
+    const auto size = fitted_size(r);
+    auto rw = uint64_t(std::ceil(double(size.width) * vw / caption.plane_width)) + 32;
+    auto rh = uint64_t(std::ceil(double(size.height) * vh / caption.plane_height)) + 32;
     auto bytes = rw * rh * 4;
     if (bytes > image_limit || estimate > image_limit - bytes)
       return KIRINO_LIMIT;
@@ -224,14 +248,20 @@ KirinoStatus KirinoCaptionRenderer::render(const KirinoCaptionSnapshot &snapshot
     return KIRINO_INVALID_DATA;
   // Only the selected cue is submitted, with its document's shared sidecar
   // (ruby, font faces, backgrounds); competing cues are not appended.
+  Caption cue = caption;
+  for (auto &r : cue.regions) {
+    const auto size = fitted_size(r);
+    r.width = size.width;
+    r.height = size.height;
+  }
   bool appended = false;
   if (b62) {
     B62DocumentDecodeResult submission;
-    submission.captions.push_back(caption);
+    submission.captions.push_back(std::move(cue));
     submission.sidecar = b62->value;
     appended = renderer.AppendB62Document(std::move(submission));
   } else {
-    appended = renderer.AppendCaption(caption);
+    appended = renderer.AppendCaption(std::move(cue));
   }
   if (!appended)
     return KIRINO_INVALID_DATA;

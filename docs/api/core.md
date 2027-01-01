@@ -48,7 +48,7 @@ nullに対する破棄、保持、解放は何も起こさず、ビュー取得�
 | `kirino_caption_advance` | 共有再生時計の時刻を受け取ります。 | 全言語の置換済み過去文書を回収し、現在と将来の文書を保ちます。時刻の逆行や異なるエポックには`CANCELLED`、無効な時刻には`INVALID_DATA`を返し、文書を回収しません。 |
 | `kirino_caption_snapshot_view`, `kirino_caption_snapshot_retain`, `kirino_caption_snapshot_release` | 順にビューを借用し、所有参照を追加し、所有参照を解放します。 | 生成側をリセット・破棄したあとも保持済みの文書を読めます。 |
 | `kirino_caption_renderer_create`, `kirino_caption_renderer_set_fonts`, `kirino_caption_renderer_destroy` | 順に独立したレンダラーを作成し、フォントを設定し、破棄します。 | レンダラーごとに呼び出しを直列化します。文書の生成側とは独立しています。 |
-| `kirino_caption_snapshot_render` | 文書スナップショットと描画条件を借用し、呼び出し元が所有するプリマルチプライドRGBAの領域を返します。 | 領域数がゼロの`OK`は、表示する字幕がないことを示します。生成側の文書や共有時計の進行位置は変わりません。 |
+| `kirino_caption_snapshot_render` | 文書スナップショットと描画条件を借用し、呼び出し元が所有するプリマルチプライドRGBAの領域を返します。 | 領域数がゼロの`OK`は、表示する字幕がないことを示します。領域は左上の位置を保って文字が収まる範囲に縮めるため、放送で指定された寸法より小さいことがあります。生成側の文書や共有時計の進行位置は変わりません。 |
 | `kirino_caption_reset` | 新しいエポックを受け取ります。 | 内部の文書、組み立て途中のグループ、言語、DRCS、共有時計の進行位置を消去します。保持済みのスナップショットと画像は有効です。 |
 | `kirino_caption_destroy` | 生成側の状態を解放します。 | 呼び出し元が保持する字幕画像は有効です。 |
 | `kirino_caption_image_view`, `kirino_caption_image_retain`, `kirino_caption_image_release` | 順に画像ビューを借用し、所有参照を追加し、所有参照を解放します。 | 最後の参照を解放すると全領域のバッファーを解放します。 |

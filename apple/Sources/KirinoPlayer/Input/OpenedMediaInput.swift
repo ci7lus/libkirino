@@ -4,7 +4,7 @@ import KirinoAppleBridge
 
 enum MediaTransport: Sendable, Equatable {
   case ts, mmt
-  static let probePrefixBytes = 2 * 1024 * 1024
+  static let probePrefixBytes = kirino_apple_input_probe_bytes()
   init(_ info: KirinoInputInfo) throws {
     guard info.state == KIRINO_INPUT_IDENTIFIED else { throw InputFailure.unsupported }
     switch info.inner {

@@ -629,6 +629,10 @@ extern "C" KirinoStatus kirino_apple_open_input(const KirinoSource *source,
   });
 }
 
+extern "C" size_t kirino_apple_input_probe_bytes(void) {
+  return kirino::input_probe_mmt_context_bytes;
+}
+
 extern "C" void kirino_apple_open_input_info(const KirinoAppleOpenInput *input,
                                              KirinoAppleOpenInputInfo *out) {
   if (!out)

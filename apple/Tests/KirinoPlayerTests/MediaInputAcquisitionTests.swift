@@ -53,6 +53,38 @@ final class MediaInputAcquisitionTests: XCTestCase, @unchecked Sendable {
     let media = try OpenedMediaInput(raw: current, prepared: prepared, config: &config)
     XCTAssertEqual(media.transport, .ts)
   }
+  /// A recording may begin several megabytes before its first TLV context.
+  /// Buffering must not stop the probe earlier.
+  func testBufferedMMTRecordingIsIdentifiedByALateContext() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let null = Data([0x7f, 0xff, 0x0f, 0xfc]) + Data(repeating: 0xff, count: 4092)
+    var data = Data()
+    for _ in 0..<(5 * 1024 * 1024 / null.count) { data.append(null) }
+    let contextBegin = data.count
+    data.append(
+      try Data(contentsOf: root.appendingPathComponent(".local/fixtures/mmt-information.mmts")))
+    let server = try HTTPFixtureServer(.range, body: data)
+    defer { server.stop() }
+    let context = try PlaybackSourceContext(.http(.init(url: server.url, kind: .recording)))
+    let prepared = try PreparedSource(
+      context,
+      buffering: .init(
+        buffers: .init(
+          pastBufferBytes: 1024 * 1024, futureBufferBytes: 65536)))
+    let raw = try await prepared.open(purpose: .prepare)
+    defer { raw.driver.cancel() }
+    var config = KirinoAppleWorkerConfig()
+    let media = try OpenedMediaInput(raw: raw, prepared: prepared, config: &config)
+    XCTAssertEqual(media.transport, .mmt)
+    XCTAssertGreaterThan(media.info.input.observed_bytes, UInt64(contextBegin))
+    XCTAssertEqual(raw.driver.seek(0, whence: KIRINO_SEEK_SET).status, KIRINO_OK)
+    guard case .bytes(let first, let offset) = raw.driver.read(4096) else {
+      return XCTFail("the prefix is not readable")
+    }
+    XCTAssertEqual(offset, 0)
+    XCTAssertEqual(first, data.prefix(first.count))
+  }
   func testBufferedMMTRecordingReadsThroughWithoutCaching() async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

@@ -123,8 +123,7 @@ KirinoStatus kirino_caption_renderer_create(const KirinoCaptionRenderConfig *con
     auto c = config ? *config : KirinoCaptionRenderConfig{};
     if (c.max_width < 0 || c.max_height < 0)
       return KIRINO_INVALID_DATA;
-    // A BS8K caption renders at 7680 x 4320; its region images may need four times
-    // the 64 MiB a 4K raster was given.
+    // A BS8K caption renders at 7680 x 4320.
     if (!c.max_width)
       c.max_width = 8192;
     if (!c.max_height)
@@ -132,7 +131,7 @@ KirinoStatus kirino_caption_renderer_create(const KirinoCaptionRenderConfig *con
     if (!c.max_pixels)
       c.max_pixels = 8192 * 4320;
     if (!c.max_image_bytes)
-      c.max_image_bytes = 256 * 1024 * 1024;
+      c.max_image_bytes = kirino::caption::default_image_bytes;
     if (!c.max_regions)
       c.max_regions = 64;
     auto r = std::make_unique<KirinoCaptionRenderer>(c);

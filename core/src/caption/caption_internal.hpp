@@ -13,6 +13,11 @@
 #include <memory>
 
 namespace kirino::caption {
+// Default bound on the region images of one raster. The caption store and the
+// renderer both apply it, and the smaller of the two takes effect. A region that
+// needs the whole plane takes about 127 MiB at 7680 x 4320.
+inline constexpr size_t default_image_bytes = 256 * 1024 * 1024;
+
 // The sidecar of one B62 document (ruby, font faces, audio, backgrounds and
 // their resolved resource bytes). Every cue of that document shares it and
 // it is charged once, independent of how many cues or snapshots hold it.

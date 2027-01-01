@@ -2099,6 +2099,144 @@ static void b62_large_sidecar_renders_within_budget() {
   CHECK_GT(kirino_caption_image_view(image.get())->region_count, 0u);
 }
 
+// The caption store and the renderer bound region images alike. Text at the bottom
+// of a full-plane region needs all of it, about 127 MiB at 7680 x 4320.
+static void b62_full_plane_region_renders_at_8k() {
+  auto u = b62::unit(b62::head + R"(ttp:extent="3840px 2160px">
+ <head><layout><region xml:id="r" tts:origin="0px 0px" tts:extent="3840px 2160px"
+   tts:displayAlign="after" tts:textAlign="end"/></layout></head>
+ <body><div><p region="r" begin="0s" end="2s">字幕</p></div></body></tt>)");
+  auto c = b62::store();
+  CHECK_EQ(kirino_caption_feed_at(c.get(), &u->packet, nullptr), KIRINO_OK);
+  auto s = b62::select(c.get(), 500);
+  Image image(nullptr, kirino_caption_image_release);
+  CHECK_EQ(b62::render(s.get(), 7680, 4320, image), KIRINO_OK);
+  const auto &v = *kirino_caption_image_view(image.get());
+  CHECK_EQ(v.region_count, 1u);
+  CHECK_GT(v.regions[0].size, 64u * 1024 * 1024);
+}
+
+// BS8K lays out every line in its own 2480 x 1928 region of the 3840 x 2160
+// plane, whatever the text needs. Only the part that holds the text is drawn.
+static void b62_broadcast_regions_fit_their_text() {
+  auto u = b62::unit(b62::head + R"(ttp:extent="3840px 2160px">
+ <head><layout><region xml:id="a" tts:origin="680px 1076px" tts:extent="2480px 1928px"/>
+  <region xml:id="b" tts:origin="680px 1316px" tts:extent="2480px 1928px"/>
+  <region xml:id="c" tts:origin="680px 1556px" tts:extent="2480px 1928px"/>
+  <region xml:id="d" tts:origin="680px 1796px" tts:extent="2480px 1928px"/></layout></head>
+ <body><div tts:fontSize="144px"><p region="a" begin="0s" end="2s">一行目</p>
+  <p region="b" begin="0s" end="2s">二行目</p><p region="c" begin="0s" end="2s">三行目</p>
+  <p region="d" begin="0s" end="2s">四行目</p></div></body></tt>)");
+  auto c = b62::store();
+  CHECK_EQ(kirino_caption_feed_at(c.get(), &u->packet, nullptr), KIRINO_OK);
+  auto s = b62::select(c.get(), 500);
+  CHECK_EQ(kirino_caption_snapshot_view(s.get())->state, KIRINO_CAPTION_AVAILABLE);
+  Image image(nullptr, kirino_caption_image_release);
+  CHECK_EQ(b62::render(s.get(), 7680, 4320, image), KIRINO_OK);
+  const auto &v = *kirino_caption_image_view(image.get());
+  CHECK_EQ(v.region_count, 4u);
+  for (size_t n = 0; n < v.region_count; ++n) {
+    const auto &r = v.regions[n];
+    CHECK_EQ(r.x, 1360);
+    CHECK_EQ(r.y, int(2152 + 480 * n));
+    CHECK(r.height < 3856 / 4);
+    CHECK(std::any_of(r.rgba, r.rgba + r.size, [](auto value) { return value != 0; }));
+  }
+}
+
+namespace {
+// One frame of premultiplied RGBA. Region images are copied in order, so a pixel
+// that a region image no longer covers has to have been transparent.
+struct Frame {
+  int width, height;
+  std::vector<uint8_t> rgba = std::vector<uint8_t>(size_t(width) * size_t(height) * 4);
+
+  void draw(int x, int y, int w, int h, size_t stride, const uint8_t *source) {
+    for (int row = std::max(0, -y); row < h && y + row < height; ++row)
+      for (int column = std::max(0, -x); column < w && x + column < width; ++column) {
+        const auto *pixel = source + size_t(row) * stride + size_t(column) * 4;
+        if (pixel[3])
+          std::copy_n(pixel, 4, &rgba[(size_t(y + row) * size_t(width) + size_t(x + column)) * 4]);
+      }
+  }
+};
+
+// Compares the caption with the dependency's own output for the regions as broadcast.
+void check_matches_declared_regions(KirinoCaptionSnapshot *s, int w, int h) {
+  const auto &document = *s->document;
+  aribcaption::Context context;
+  aribcaption::Renderer renderer(context);
+  CHECK(renderer.Initialize(aribcaption::CaptionType::kCaption));
+  CHECK(renderer.SetFrameSize(w, h));
+  CHECK(renderer.SetMargins(0, 0, 0, 0));
+  if (document.b62) {
+    aribcaption::B62DocumentDecodeResult submission;
+    submission.captions.push_back(*document.caption);
+    submission.sidecar = document.b62->value;
+    CHECK(renderer.AppendB62Document(std::move(submission)));
+  } else {
+    CHECK(renderer.AppendCaption(*document.caption));
+  }
+  aribcaption::RenderResult declared;
+  CHECK(renderer.Render(document.caption->pts, declared) == aribcaption::RenderStatus::kGotImage);
+  Frame expected{w, h}, actual{w, h};
+  for (const auto &i : declared.images)
+    expected.draw(i.dst_x, i.dst_y, i.width, i.height, size_t(i.stride), i.bitmap.data());
+  CHECK(std::any_of(expected.rgba.begin(), expected.rgba.end(), [](auto v) { return v != 0; }));
+
+  Image image(nullptr, kirino_caption_image_release);
+  CHECK_EQ(b62::render(s, w, h, image), KIRINO_OK);
+  const auto &v = *kirino_caption_image_view(image.get());
+  for (size_t n = 0; n < v.region_count; ++n) {
+    const auto &r = v.regions[n];
+    actual.draw(r.x, r.y, r.width, r.height, r.stride, r.rgba);
+  }
+  // CoreGraphics places outlines from the bottom of the image, so their
+  // antialiasing may round differently by one step when its height changes.
+  CHECK(std::equal(actual.rgba.begin(), actual.rgba.end(), expected.rgba.begin(),
+                   [](int a, int b) { return std::abs(a - b) <= 1; }));
+}
+} // namespace
+
+// Fitting a region to its text cuts nothing off, including outlines, descenders
+// and sizes that are not a whole multiple of the plane.
+static void fitted_regions_keep_the_whole_text() {
+  const std::pair<int, int> sizes[] = {{3840, 2160}, {1920, 1080}, {1366, 768}};
+  for (const char *body : {
+           R"(<p region="r" begin="0s" end="2s">gjpqyÅ字幕</p>)",
+           R"(<p region="r" begin="0s" end="2s" tts:textOutline="#000000ff 12px">gjpqyÅ字幕</p>)",
+           R"(<p region="r" begin="0s" end="2s" tts:lineHeight="144px"
+               tts:textOutline="#000000ff 12px">██</p>)",
+           R"(<p region="r" begin="0s" end="2s" tts:textDecoration="underline">gjpqy字幕</p>)",
+           R"(<p region="r" begin="0s" end="2s" tts:lineHeight="100px">gjpqy<br/>字幕gjpqy</p>)",
+           R"(<p region="r" begin="0s" end="2s"><span tts:backgroundColor="#0000ff80"
+               tts:border="8px solid #ff0000ff">gjpqy字幕</span></p>)",
+           R"(<p region="r" begin="0s" end="2s"><span xml:id="base">本文</span><span
+               arib-tt:ruby="base">ほんぶん</span></p>)",
+           R"(<p region="v" begin="0s" end="2s">縦書きの字幕</p>)",
+       }) {
+    auto u = b62::unit(b62::head + R"(ttp:extent="3840px 2160px">
+ <head><layout><region xml:id="r" tts:origin="681px 1157px" tts:extent="2480px 1928px"
+    tts:textAlign="start"/>
+  <region xml:id="v" tts:origin="3161px 157px" tts:extent="2480px 1928px"
+    tts:writingMode="tbrl"/></layout></head>
+ <body><div tts:fontSize="144px">)" +
+                       body + "</div></body></tt>");
+    auto c = b62::store();
+    CHECK_EQ(kirino_caption_feed_at(c.get(), &u->packet, nullptr), KIRINO_OK);
+    auto s = b62::select(c.get(), 500);
+    CHECK_EQ(kirino_caption_snapshot_view(s.get())->state, KIRINO_CAPTION_AVAILABLE);
+    for (auto [w, h] : sizes)
+      check_matches_declared_regions(s.get(), w, h);
+  }
+  auto c = create();
+  display(c.get());
+  auto s = b62::select(c.get(), 1000);
+  CHECK_EQ(kirino_caption_snapshot_view(s.get())->state, KIRINO_CAPTION_AVAILABLE);
+  for (auto [w, h] : sizes)
+    check_matches_declared_regions(s.get(), w, h);
+}
+
 // A re-sent document neither restores cues that advance reclaimed nor
 // changes the content revision; a cue that differs only in geometry or
 // sidecar is new content and is selected over the one at its start.
@@ -2313,6 +2451,9 @@ int main() {
            {"b62_resources_scope_to_their_mpu", b62_resources_scope_to_their_mpu},
            {"b62_selection_ignores_b24_language_tag", b62_selection_ignores_b24_language_tag},
            {"b62_large_sidecar_renders_within_budget", b62_large_sidecar_renders_within_budget},
+           {"b62_full_plane_region_renders_at_8k", b62_full_plane_region_renders_at_8k},
+           {"b62_broadcast_regions_fit_their_text", b62_broadcast_regions_fit_their_text},
+           {"fitted_regions_keep_the_whole_text", fitted_regions_keep_the_whole_text},
            {"b62_duplicates_compare_geometry_sidecar_and_history",
             b62_duplicates_compare_geometry_sidecar_and_history}}) {
     try {

@@ -491,6 +491,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     config.max_video_packet_bytes = limits.maxVideoPacketBytes
     config.max_audio_packet_bytes = limits.maxAudioPacketBytes
     config.max_packet_count = limits.maxPacketCount
+    config.max_video_recovery_bytes = limits.maxVideoRecoveryBytes
     config.max_kd_frames = limits.maxKDFrames
     config.max_kd_bytes = limits.maxKDBytes
     config.deinterlace = deinterlace.native

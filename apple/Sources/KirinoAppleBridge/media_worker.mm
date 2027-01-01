@@ -629,6 +629,10 @@ extern "C" KirinoStatus kirino_apple_open_input(const KirinoSource *source,
   });
 }
 
+extern "C" size_t kirino_apple_input_probe_bytes(void) {
+  return kirino::input_probe_mmt_context_bytes;
+}
+
 extern "C" void kirino_apple_open_input_info(const KirinoAppleOpenInput *input,
                                              KirinoAppleOpenInputInfo *out) {
   if (!out)
@@ -764,6 +768,9 @@ struct KirinoAppleWorker {
   KirinoSelectionResult audio_result{}, video_result{};
   uint64_t audio_revision = 0, video_revision = 0;
   uint64_t audio_recovery_bytes = 8 * 1024 * 1024;
+  // High-bitrate video sends several megabytes between random access points, and
+  // losing one in a damaged recording leaves it undecodable until a later one.
+  uint64_t video_recovery_bytes = 32 * 1024 * 1024;
   uint32_t audio_recovery_milliseconds = 5000;
   uint32_t seek_read_milliseconds = 0;
 
@@ -2029,7 +2036,8 @@ struct KirinoAppleWorker {
     }
     Frame frame(nullptr, kirino_frame_release);
     auto outcome = slot.codec_recovery.advance(
-        payload_size, slot.input_closed || terminal != KIRINO_AGAIN, audio_recovery_bytes,
+        payload_size, slot.input_closed || terminal != KIRINO_AGAIN,
+        slot.kind == KIRINO_MEDIA_VIDEO ? video_recovery_bytes : audio_recovery_bytes,
         std::chrono::milliseconds(audio_recovery_milliseconds),
         [&](CodecOperation operation) -> CodecCallResult {
           if (demux->io.status() == KIRINO_CANCELLED)
@@ -2479,6 +2487,8 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
     worker->commercial_detector = config.commercial_detector;
     worker->audio_recovery_bytes =
         config.demux.max_recovery_bytes ? config.demux.max_recovery_bytes : 8 * 1024 * 1024;
+    if (config.max_video_recovery_bytes)
+      worker->video_recovery_bytes = config.max_video_recovery_bytes;
     worker->audio_recovery_milliseconds =
         config.demux.max_recovery_milliseconds ? config.demux.max_recovery_milliseconds : 5000;
     if (config.max_video_packet_bytes > worker->video_packet_limit ||
